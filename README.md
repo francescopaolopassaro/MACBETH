@@ -191,7 +191,7 @@ MACBETH/
 └── tests/
     ├── Macbeth.Storage.Tests/      Log, recovery, CRC, segment roll (7 tests passing)
     ├── Macbeth.Delivery.Tests/     Broker, queues, streams, topic matcher (33 tests passing)
-    └── Macbeth.Integration.Tests/  End-to-end tests: MQTT, HTTP API, login, secrets, platform, SDK, logs (39 tests passing)
+    └── Macbeth.Integration.Tests/  End-to-end tests: MQTT, HTTP API, login, secrets, platform, SDK, logs (40 tests passing)
 ```
 
 Rule: **dependencies point downward.** `Core` depends on nothing. `Storage.Log` and `State.Redis` depend on `Core`. `Delivery` depends on `Core` and `Storage.Log`. Protocol and ControlPlane depend on `Delivery`. Only `Server` and the samples compose everything.
@@ -243,7 +243,6 @@ Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra, 
 | `Macbeth.Samples.Client` | Scaffold | Console template only. |
 | `Macbeth.Aspire.Hosting` | Done (first version) | `AddMacbethServer` creates a container resource with `mqtt` (1883) and `http` (8080) endpoints. Not yet exercised in an AppHost. |
 | `Macbeth.Aspire.Client` | Done (first version) | `AddMacbethClient` binds options from a connection string and adds a TCP health check. Does not connect to the broker yet. |
-| Dashboard UI library (`wwwroot/dashboard`) | Copied | Vanilla JS / CSS, see section 8. Not yet wired to a page. |
 | Docker images and compose | Not started | `docker/` is empty. |
 | Rust libraries (MIT) | Not started | See section 9. |
 | Integration tests | Not started | |
@@ -259,7 +258,8 @@ Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra, 
 
 ### Milestone 2: Delivery engines
 - [ ] StreamEngine: consumer groups, cursor commit, `Seek` by offset and by time, replay.
-- [ ] QueueLeaseEngine: `LeaseToken`, ACK, NACK with delay, lease expiry reclaim, DLQ / DLX, committed watermark.
+- [x] QueueLeaseEngine: `LeaseToken`, ACK, NACK with delay, lease expiry reclaim, DLQ, committed watermark, replay. (DLX still open.)
+- [x] SDK queue client `MacbethQueueClient` (enqueue, dequeue, ack, nack, stats, DLQ replay), tested end-to-end.
 - [ ] Routing: exchanges (direct, topic, fanout) and routing keys with wildcards.
 - [ ] Durable state for leases and offsets (must survive `kill -9`).
 

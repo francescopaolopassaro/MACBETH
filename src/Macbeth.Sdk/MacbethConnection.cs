@@ -10,7 +10,7 @@ public sealed record MacbethMessage(string Topic, ReadOnlyMemory<byte> Payload)
 {
     public string Text => Encoding.UTF8.GetString(Payload.Span);
 
-    public T? Json<T>() => JsonSerializer.Deserialize<T>(Payload.Span);
+    public T? Json<T>() => JsonSerializer.Deserialize<T>(Payload.Span, MacbethJson.Options);
 }
 
 /// <summary>

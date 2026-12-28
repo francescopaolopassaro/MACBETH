@@ -7,7 +7,7 @@ namespace Macbeth.Sdk;
 /// <summary>A message leased from a queue. Ack it when done, or nack it to retry later.</summary>
 public sealed record QueueLease(string Token, long Offset, string Topic, string Payload, string? Key, int Attempt, long ExpiresAtMs)
 {
-    public T? Json<T>() => JsonSerializer.Deserialize<T>(Payload);
+    public T? Json<T>() => JsonSerializer.Deserialize<T>(Payload, MacbethJson.Options);
 }
 
 /// <summary>

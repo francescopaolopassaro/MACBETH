@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Queues - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Queues: work that must be processed once</h1>
+<p>A queue delivers each message to one worker at a time. The worker <em>leases</em> a message, processes it, and then <em>acknowledges</em> it. If the worker fails, the message comes back after the lease expires or when the worker <em>rejects</em> it.</p>
+<h2>Example (.NET)</h2>
+<pre>using var queue = new MacbethQueueClient("http://localhost:8080", apiKey);
+await queue.CreateAsync("orders", maxDeliveries: 5, leaseSeconds: 30);
+await queue.EnqueueAsync("orders/created", new { id = 42 });
+
+foreach (var lease in await queue.DequeueAsync("orders", max: 10))
+{
+    try
+    {
+        var order = lease.Json&lt;Order&gt;();
+        // ... process the order ...
+        await queue.AckAsync("orders", lease.Token);
+    }
+    catch
+    {
+        await queue.NackAsync("orders", lease.Token, delaySeconds: 10);
+    }
+}</pre>
+<h2>Delivery rules</h2>
+<table>
+<tr><th>Event</th><th>Result</th></tr>
+<tr><td>Ack</td><td>Message is done and removed from the queue.</td></tr>
+<tr><td>Nack with delay</td><td>Message is visible again after the delay.</td></tr>
+<tr><td>Lease expires without ack</td><td>Message is reclaimed and delivered again.</td></tr>
+<tr><td>Attempts reach <code>maxDeliveries</code></td><td>Message moves to the dead-letter queue (DLQ).</td></tr>
+</table>
+<h2>Dead letters</h2>
+<p>Inspect them with <code>GET /api/v1/queues/{name}/dlq</code>. After fixing the cause, <code>client.ReplayDeadLettersAsync("orders")</code> puts them back in the queue. Each dead letter is replayed once.</p>
+<h2>HTTP endpoints</h2>
+<table>
+<tr><th>Method and path</th><th>Purpose</th></tr>
+<tr><td><code>POST /api/v1/queues</code></td><td>Create a queue (admin).</td></tr>
+<tr><td><code>POST /api/v1/messages</code></td><td>Enqueue through the routing rules (admin).</td></tr>
+<tr><td><code>POST /api/v1/queues/{name}/dequeue?max=&amp;leaseSeconds=</code></td><td>Lease messages (admin).</td></tr>
+<tr><td><code>POST /api/v1/queues/{name}/ack</code> / <code>nack</code></td><td>Confirm or reject a lease (admin).</td></tr>
+<tr><td><code>GET /api/v1/queues/{name}/stats</code></td><td>Ready, leased and done counts (reader).</td></tr>
+<tr><td><code>GET /api/v1/queues/{name}/dlq</code>, <code>POST .../dlq/replay</code></td><td>Inspect and replay dead letters.</td></tr>
+</table>
+<h2>Limits</h2>
+<ul>
+<li>Delivery is at least once: a worker must be safe to run the same message twice.</li>
+<li>Only the .NET SDK has a queue client. The Rust crates do not have queues yet.</li>
+<li>Not yet implemented: per-message TTL, per-message priority, and dead-letter exchanges.</li>
+</ul>
+</main></body>
+</html>
