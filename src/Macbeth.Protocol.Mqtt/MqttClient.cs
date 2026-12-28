@@ -41,6 +41,9 @@ public sealed class MqttClient : IAsyncDisposable
         string? password = null,
         ushort keepAliveSeconds = 30,
         MqttWill? will = null,
+        bool useTls = false,
+        System.Security.Cryptography.X509Certificates.X509Certificate2? clientCertificate = null,
+        System.Net.Security.RemoteCertificateValidationCallback? serverCertificateValidation = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(clientId);
@@ -52,6 +55,23 @@ public sealed class MqttClient : IAsyncDisposable
         _tcp = new TcpClient { NoDelay = true };
         await _tcp.ConnectAsync(host, port, cancellationToken).ConfigureAwait(false);
         _stream = _tcp.GetStream();
+        if (useTls)
+        {
+            var tls = new System.Net.Security.SslStream(_stream, leaveInnerStreamOpen: false, serverCertificateValidation);
+            var collection = new System.Security.Cryptography.X509Certificates.X509CertificateCollection();
+            if (clientCertificate is not null)
+            {
+                collection.Add(clientCertificate);
+            }
+
+            await tls.AuthenticateAsClientAsync(new System.Net.Security.SslClientAuthenticationOptions
+            {
+                TargetHost = host,
+                ClientCertificates = collection,
+                EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls13 | System.Security.Authentication.SslProtocols.Tls12,
+            }, cancellationToken).ConfigureAwait(false);
+            _stream = tls;
+        }
 
         await WriteAsync(BuildConnect(clientId, username, password, keepAliveSeconds, will), cancellationToken).ConfigureAwait(false);
 

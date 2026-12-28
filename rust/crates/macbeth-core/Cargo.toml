@@ -1,0 +1,13 @@
+[package]
+name = "macbeth-core"
+version = "0.1.0"
+description = "Core types, topic matcher and storage frame codec for MACBETH (MQTT And Cloud Broker for Event Transport Handling)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["mqtt", "messaging", "iot", "broker"]
+categories = ["network-programming", "data-structures"]
+
+[dependencies]

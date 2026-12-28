@@ -1,3 +1,4 @@
+using System.Net.Security;
 using System.Threading.Channels;
 using System.Collections.Concurrent;
 using System.Net;
@@ -27,6 +28,18 @@ public sealed record MqttServerOptions
 
     /// <summary>Optional topic ACL enforced on PUBLISH (silently dropped when denied) and SUBSCRIBE (0x80 when denied).</summary>
     public Macbeth.Core.Security.TopicAcl? Acl { get; init; }
+
+    /// <summary>
+    /// Users with PBKDF2 password hashes (see <see cref="Macbeth.Core.Security.PasswordHasher"/>).
+    /// When non-empty, it takes precedence over <see cref="Username"/>/<see cref="Password"/>.
+    /// </summary>
+    public IReadOnlyDictionary<string, string> Users { get; init; } = new Dictionary<string, string>();
+
+    /// <summary>Server certificate. When set, the listener speaks TLS (MQTT over TLS, usually port 8883).</summary>
+    public System.Security.Cryptography.X509Certificates.X509Certificate2? Certificate { get; init; }
+
+    /// <summary>With TLS enabled, require a client certificate (mutual TLS).</summary>
+    public bool RequireClientCertificate { get; init; }
 }
 
 /// <summary>
@@ -121,6 +134,14 @@ public sealed class MqttServer : IAsyncDisposable
 
     internal bool Authenticate(string? username, string? password)
     {
+        if (_options.Users.Count > 0)
+        {
+            return username is not null
+                && password is not null
+                && _options.Users.TryGetValue(username, out var storedHash)
+                && Macbeth.Core.Security.PasswordHasher.Verify(password, storedHash);
+        }
+
         if (_options.Username is null)
         {
             return true;
@@ -191,12 +212,27 @@ internal sealed class MqttSession
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
-        var stream = _tcp.GetStream();
-        var writer = WriteLoopAsync(stream, cancellationToken);
+        Stream stream = _tcp.GetStream();
+        Task? writer = null;
         var clean = false;
 
         try
         {
+            if (_server.Options.Certificate is { } certificate)
+            {
+                // TLS handshake before any MQTT byte is read. Failures end the connection without a CONNACK.
+                var tls = new SslStream(stream, leaveInnerStreamOpen: false);
+                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    ClientCertificateRequired = _server.Options.RequireClientCertificate,
+                    EnabledSslProtocols = System.Security.Authentication.SslProtocols.Tls13 | System.Security.Authentication.SslProtocols.Tls12,
+                }, cancellationToken).ConfigureAwait(false);
+                stream = tls;
+            }
+
+            writer = WriteLoopAsync(stream, cancellationToken);
+
             using (var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
                 connectTimeout.CancelAfter(ConnectTimeout);
@@ -259,7 +295,10 @@ internal sealed class MqttSession
             _outbound.Writer.TryComplete();
             try
             {
-                await writer.ConfigureAwait(false);
+                if (writer is not null)
+                {
+                    await writer.ConfigureAwait(false);
+                }
             }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException)
             {

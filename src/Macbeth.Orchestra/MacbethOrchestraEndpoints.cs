@@ -5,6 +5,7 @@ using Macbeth.Delivery;
 using Macbeth.Protocol.Mqtt;
 using Macbeth.Storage.Log;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 
@@ -36,7 +37,25 @@ public static class MacbethOrchestraEndpoints
     {
         var api = app.MapGroup(prefix);
 
-        api.MapGet("/health", (MacbethBroker broker) => Safe(() => Results.Ok(new
+        // Every endpoint in the group needs an API key. Readers may GET; admins may also change state.
+        api.AddEndpointFilter(async (context, next) =>
+        {
+            var keys = context.HttpContext.RequestServices.GetRequiredService<ApiKeyStore>();
+            if (!keys.TryValidate(context.HttpContext.Request.Headers["X-Api-Key"].FirstOrDefault(), out var role))
+            {
+                return Results.Unauthorized();
+            }
+
+            var readOnly = HttpMethods.IsGet(context.HttpContext.Request.Method) || HttpMethods.IsHead(context.HttpContext.Request.Method);
+            if (!readOnly && role != ApiRole.Admin)
+            {
+                return Results.StatusCode(StatusCodes.Status403Forbidden);
+            }
+
+            return await next(context);
+        });
+
+        app.MapGet(prefix + "/health", ([FromServices] MacbethBroker broker) => Safe(() => Results.Ok(new
         {
             status = "ok",
             logNextOffset = broker.Log.NextOffset,
@@ -44,10 +63,10 @@ public static class MacbethOrchestraEndpoints
             queues = broker.ListQueues(),
         })));
 
-        api.MapGet("/metrics", (MacbethBroker broker, MqttServer? mqtt) => Results.Text(BuildMetrics(broker, mqtt), "text/plain; version=0.0.4"));
+        api.MapGet("/metrics", ([FromServices] MacbethBroker broker, IServiceProvider services) => Results.Text(BuildMetrics(broker, services.GetService<MqttServer>()), "text/plain; version=0.0.4"));
 
         // ---- messages ----
-        api.MapPost("/messages", (MacbethBroker broker, PublishRequest request) => Safe(() =>
+        api.MapPost("/messages", ([FromServices] MacbethBroker broker, PublishRequest request) => Safe(() =>
         {
             var envelope = new MessageEnvelope(
                 request.Topic,
@@ -58,40 +77,40 @@ public static class MacbethOrchestraEndpoints
             return Results.Accepted(value: new { offset });
         }));
 
-        api.MapGet("/retained", (MacbethBroker broker, string? filter) => Safe(() =>
+        api.MapGet("/retained", ([FromServices] MacbethBroker broker, string? filter) => Safe(() =>
             Results.Ok(broker.GetRetained(filter ?? "#").Select(MapEnvelope))));
 
         // ---- streams ----
-        api.MapPost("/streams", (MacbethBroker broker, CreateStreamRequest request) => Safe(() =>
+        api.MapPost("/streams", ([FromServices] MacbethBroker broker, CreateStreamRequest request) => Safe(() =>
         {
             broker.CreateStream(request.Name, request.Rules);
             return Results.Created($"{prefix}/streams/{request.Name}", new { request.Name });
         }));
 
-        api.MapGet("/streams", (MacbethBroker broker) => Safe(() => Results.Ok(broker.ListStreams())));
+        api.MapGet("/streams", ([FromServices] MacbethBroker broker) => Safe(() => Results.Ok(broker.ListStreams())));
 
-        api.MapGet("/streams/{name}/read", (MacbethBroker broker, string name, string group, int? max) => Safe(() =>
+        api.MapGet("/streams/{name}/read", ([FromServices] MacbethBroker broker, string name, string group, int? max) => Safe(() =>
         {
             var stream = broker.GetStream(name) ?? throw new KeyNotFoundException($"Stream '{name}' does not exist.");
             var batch = stream.Read(group, max ?? 100);
             return Results.Ok(new { records = batch.Records.Select(MapRecord), nextOffset = batch.NextOffset });
         }));
 
-        api.MapPost("/streams/{name}/commit", (MacbethBroker broker, string name, CommitRequest request) => Safe(() =>
+        api.MapPost("/streams/{name}/commit", ([FromServices] MacbethBroker broker, string name, CommitRequest request) => Safe(() =>
         {
             var stream = broker.GetStream(name) ?? throw new KeyNotFoundException($"Stream '{name}' does not exist.");
             stream.Commit(request.Group, request.NextOffset);
             return Results.Ok(new { committed = request.NextOffset });
         }));
 
-        api.MapPost("/streams/{name}/seek", (MacbethBroker broker, string name, SeekRequest request) => Safe(() =>
+        api.MapPost("/streams/{name}/seek", ([FromServices] MacbethBroker broker, string name, SeekRequest request) => Safe(() =>
         {
             var stream = broker.GetStream(name) ?? throw new KeyNotFoundException($"Stream '{name}' does not exist.");
             return Results.Ok(new { offset = stream.SeekToTimestamp(request.Group, request.TimestampMs) });
         }));
 
         // ---- queues ----
-        api.MapPost("/queues", (MacbethBroker broker, CreateQueueRequest request) => Safe(() =>
+        api.MapPost("/queues", ([FromServices] MacbethBroker broker, CreateQueueRequest request) => Safe(() =>
         {
             var options = new QueueOptions
             {
@@ -102,15 +121,15 @@ public static class MacbethOrchestraEndpoints
             return Results.Created($"{prefix}/queues/{request.Name}", new { request.Name });
         }));
 
-        api.MapGet("/queues", (MacbethBroker broker) => Safe(() => Results.Ok(broker.ListQueues())));
+        api.MapGet("/queues", ([FromServices] MacbethBroker broker) => Safe(() => Results.Ok(broker.ListQueues())));
 
-        api.MapGet("/queues/{name}/stats", (MacbethBroker broker, string name) => Safe(() =>
+        api.MapGet("/queues/{name}/stats", ([FromServices] MacbethBroker broker, string name) => Safe(() =>
         {
             var queue = broker.GetQueue(name) ?? throw new KeyNotFoundException($"Queue '{name}' does not exist.");
             return Results.Ok(queue.Stats());
         }));
 
-        api.MapPost("/queues/{name}/dequeue", (MacbethBroker broker, string name, int? max, int? leaseSeconds) => Safe(() =>
+        api.MapPost("/queues/{name}/dequeue", ([FromServices] MacbethBroker broker, string name, int? max, int? leaseSeconds) => Safe(() =>
         {
             var queue = broker.GetQueue(name) ?? throw new KeyNotFoundException($"Queue '{name}' does not exist.");
             var leases = queue.Dequeue(max ?? 1, leaseSeconds.HasValue ? TimeSpan.FromSeconds(leaseSeconds.Value) : null);
@@ -126,38 +145,38 @@ public static class MacbethOrchestraEndpoints
             }));
         }));
 
-        api.MapPost("/queues/{name}/ack", (MacbethBroker broker, string name, AckRequest request) => Safe(() =>
+        api.MapPost("/queues/{name}/ack", ([FromServices] MacbethBroker broker, string name, AckRequest request) => Safe(() =>
         {
             var queue = broker.GetQueue(name) ?? throw new KeyNotFoundException($"Queue '{name}' does not exist.");
             return Results.Ok(new { acked = queue.Ack(request.Token) });
         }));
 
-        api.MapPost("/queues/{name}/nack", (MacbethBroker broker, string name, NackRequest request) => Safe(() =>
+        api.MapPost("/queues/{name}/nack", ([FromServices] MacbethBroker broker, string name, NackRequest request) => Safe(() =>
         {
             var queue = broker.GetQueue(name) ?? throw new KeyNotFoundException($"Queue '{name}' does not exist.");
             return Results.Ok(new { nacked = queue.Nack(request.Token, TimeSpan.FromSeconds(Math.Max(0, request.DelaySeconds))) });
         }));
 
-        api.MapGet("/queues/{name}/dlq", (MacbethBroker broker, string name, long? from, int? max) => Safe(() =>
+        api.MapGet("/queues/{name}/dlq", ([FromServices] MacbethBroker broker, string name, long? from, int? max) => Safe(() =>
             Results.Ok(broker.ReadDeadLetters(name, from ?? 0, max ?? 100).Select(MapRecord))));
 
-        api.MapPost("/queues/{name}/dlq/replay", (MacbethBroker broker, string name, int? max) => Safe(() =>
+        api.MapPost("/queues/{name}/dlq/replay", ([FromServices] MacbethBroker broker, string name, int? max) => Safe(() =>
             Results.Ok(new { replayed = broker.ReplayDeadLetters(name, max ?? 1000) })));
 
         // ---- ACL ----
-        api.MapGet("/acl", (TopicAcl acl) => Results.Ok(acl.List()));
+        api.MapGet("/acl", ([FromServices] TopicAcl acl) => Results.Ok(acl.List()));
 
-        api.MapPost("/acl", (TopicAcl acl, AclRequest request) => Safe(() =>
+        api.MapPost("/acl", ([FromServices] TopicAcl acl, AclRequest request) => Safe(() =>
         {
             acl.Add(new AclRule(request.User, request.Action, request.TopicFilter, request.Allow));
             return Results.Created($"{prefix}/acl", new { request.User, request.Action, request.TopicFilter });
         }));
 
-        api.MapDelete("/acl", (TopicAcl acl, string user, AclAction action, string topicFilter) =>
+        api.MapDelete("/acl", ([FromServices] TopicAcl acl, string user, AclAction action, string topicFilter) =>
             Results.Ok(new { removed = acl.Remove(user, action, topicFilter) }));
 
         // ---- maintenance ----
-        api.MapPost("/admin/maintenance", (MacbethBroker broker) => Safe(() =>
+        api.MapPost("/admin/maintenance", ([FromServices] MacbethBroker broker) => Safe(() =>
         {
             var reclaimed = broker.ReclaimExpiredLeases();
             var removed = broker.ApplyRetention();
@@ -204,7 +223,7 @@ public static class MacbethOrchestraEndpoints
         payload = Encoding.UTF8.GetString(envelope.Payload.Span),
     };
 
-    private static string BuildMetrics(MacbethBroker broker, MqttServer? mqtt)
+    private static string BuildMetrics([FromServices] MacbethBroker broker, MqttServer? mqtt)
     {
         var sb = new StringBuilder();
         sb.Append("# TYPE macbeth_log_next_offset gauge\n");

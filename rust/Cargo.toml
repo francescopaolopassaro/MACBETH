@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["crates/macbeth-core"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/fpassaro/MACBETH"
+rust-version = "1.75"

@@ -16,12 +16,37 @@ var retentionBytes = config.GetValue("Macbeth:RetentionMegabytes", 1024L) * 1024
 
 builder.Services.AddSingleton(_ => new MacbethBroker(dataDirectory, new BrokerOptions { RetentionMaxBytes = retentionBytes }));
 builder.Services.AddSingleton(new TopicAcl());
+
+// Orchestra API keys: the admin key comes from configuration; when absent, a random one is generated and printed once.
+var apiKeys = new ApiKeyStore();
+var configuredAdminKey = config["Macbeth:Orchestra:AdminKey"];
+if (!string.IsNullOrWhiteSpace(configuredAdminKey))
+{
+    apiKeys.Register(configuredAdminKey, ApiRole.Admin);
+}
+else
+{
+    Console.WriteLine($"MACBETH admin API key (shown once, store it now): {apiKeys.Create(ApiRole.Admin)}");
+}
+
+builder.Services.AddSingleton(apiKeys);
+
+// MQTT users (PBKDF2 hashes) and optional TLS / mutual TLS.
+var mqttUsers = config.GetSection("Macbeth:Mqtt:Users").GetChildren()
+    .ToDictionary(s => s.Key, s => s.Value ?? string.Empty, StringComparer.Ordinal);
+var certificatePath = config["Macbeth:Mqtt:Tls:CertificatePath"];
+var certificate = certificatePath is null
+    ? null
+    : System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadPkcs12FromFile(certificatePath, config["Macbeth:Mqtt:Tls:CertificatePassword"]);
 builder.Services.AddSingleton(sp => new MqttServer(sp.GetRequiredService<MacbethBroker>(), new MqttServerOptions
 {
     Port = mqttPort,
     Username = config["Macbeth:Mqtt:Username"],
     Password = config["Macbeth:Mqtt:Password"],
     Acl = sp.GetRequiredService<TopicAcl>(),
+    Users = mqttUsers,
+    Certificate = certificate,
+    RequireClientCertificate = config.GetValue("Macbeth:Mqtt:Tls:RequireClientCertificate", false),
 }));
 builder.Services.AddHostedService<MqttHostedService>();
 builder.Services.AddHostedService<MaintenanceService>();

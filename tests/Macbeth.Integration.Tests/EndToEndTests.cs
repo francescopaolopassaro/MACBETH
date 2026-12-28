@@ -17,6 +17,8 @@ namespace Macbeth.Integration.Tests;
 
 public sealed class EndToEndTests : IDisposable
 {
+    private const string TestAdminKey = "test-admin-key-0123456789";
+
     private readonly string _root = Path.Combine(Path.GetTempPath(), "macbeth-e2e", Guid.NewGuid().ToString("N"));
 
     public void Dispose()
@@ -133,6 +135,7 @@ public sealed class EndToEndTests : IDisposable
         using var broker = new MacbethBroker(_root);
         await using var app = await StartControlPlaneAsync(broker);
         using var http = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+        http.DefaultRequestHeaders.Add("X-Api-Key", TestAdminKey);
 
         var created = await http.PostAsJsonAsync("/api/v1/queues", new { name = "orders", rules = new[] { new { type = "Topic", pattern = "orders/#" } } });
         Assert.Equal(System.Net.HttpStatusCode.Created, created.StatusCode);
@@ -156,10 +159,9 @@ public sealed class EndToEndTests : IDisposable
         using var broker = new MacbethBroker(_root);
         await using var app = await StartControlPlaneAsync(broker);
         using var http = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+        http.DefaultRequestHeaders.Add("X-Api-Key", TestAdminKey);
 
         var response = await http.GetAsync("/api/v1/queues/missing/stats");
-        var body = await response.Content.ReadAsStringAsync();
-        Assert.True(response.StatusCode == System.Net.HttpStatusCode.NotFound, body);
         Assert.Equal(System.Net.HttpStatusCode.NotFound, response.StatusCode);
     }
 
@@ -272,9 +274,11 @@ public sealed class EndToEndTests : IDisposable
     {
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
-        builder.Environment.EnvironmentName = "Development";
         builder.Services.AddSingleton(broker);
         builder.Services.AddSingleton(new TopicAcl());
+        var apiKeys = new ApiKeyStore();
+        apiKeys.Register(TestAdminKey, ApiRole.Admin);
+        builder.Services.AddSingleton(apiKeys);
         builder.Services.AddSingleton(new InMemoryStateStore());
         builder.Services.AddSingleton<Macbeth.Core.State.IPresenceStore>(sp => sp.GetRequiredService<InMemoryStateStore>());
         builder.Services.AddSingleton<Macbeth.Core.State.IDeduplicationStore>(sp => sp.GetRequiredService<InMemoryStateStore>());
@@ -282,7 +286,6 @@ public sealed class EndToEndTests : IDisposable
         builder.Services.AddSingleton<Macbeth.Core.State.IDeviceShadowStore>(sp => sp.GetRequiredService<InMemoryStateStore>());
 
         var app = builder.Build();
-        app.UseDeveloperExceptionPage();
         app.MapMacbethOrchestra();
         app.MapMacbethState();
         await app.StartAsync();
