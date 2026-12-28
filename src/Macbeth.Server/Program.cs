@@ -81,10 +81,14 @@ builder.Services.AddSingleton(apiKeys);
 // MQTT users (PBKDF2 hashes) and optional TLS / mutual TLS.
 var mqttUsers = config.GetSection("Macbeth:Mqtt:Users").GetChildren()
     .ToDictionary(s => s.Key, s => s.Value ?? string.Empty, StringComparer.Ordinal);
+// TLS is optional. Without a certificate path the MQTT port is plain TCP, which is the simplest way to start a first project.
 var certificatePath = config["Macbeth:Mqtt:Tls:CertificatePath"];
-var certificate = certificatePath is null
+var certificate = string.IsNullOrWhiteSpace(certificatePath)
     ? null
     : System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadPkcs12FromFile(certificatePath, config["Macbeth:Mqtt:Tls:CertificatePassword"]);
+Console.WriteLine(certificate is null
+    ? $"MQTT on port {mqttPort}: plain TCP (no TLS). Set Macbeth:Mqtt:Tls:CertificatePath to enable TLS."
+    : $"MQTT on port {mqttPort}: TLS enabled.");
 builder.Services.AddSingleton(sp => new MqttServer(sp.GetRequiredService<MacbethBroker>(), new MqttServerOptions
 {
     Port = mqttPort,

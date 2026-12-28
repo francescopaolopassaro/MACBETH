@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Login and users - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Login and users</h1>
+<p>Orchestra accepts two kinds of credentials. An <strong>API key</strong> goes in the <code>X-Api-Key</code> header. A <strong>login session</strong> goes in <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+<h2>Default account</h2>
+<p>On first start the server creates the user <code>admin</code> with password <code>admin</code>. The account is flagged so that the password must be changed first.</p>
+<h2>Endpoints</h2>
+<table>
+<tr><th>Method and path</th><th>Purpose</th></tr>
+<tr><td><code>POST /api/v1/auth/login</code></td><td>Body <code>{"username","password"}</code>. Returns <code>token</code>, <code>role</code> and <code>mustChangePassword</code>. 401 if wrong.</td></tr>
+<tr><td><code>POST /api/v1/auth/password</code></td><td>Body <code>{"currentPassword","newPassword"}</code>. Needs a session. 204 on success, 400 if the new password is rejected.</td></tr>
+<tr><td><code>POST /api/v1/auth/logout</code></td><td>Ends the session.</td></tr>
+</table>
+<h2>Rules</h2>
+<ul>
+<li>While the password must be changed, every other API call returns <strong>423 Locked</strong>.</li>
+<li>The new password needs at least 12 characters.</li>
+<li>It cannot be <code>admin</code> or the user name.</li>
+<li>Sessions last 8 hours and are kept in memory, so a restart logs everyone out.</li>
+<li>Roles: <code>Admin</code> can change things; <code>Reader</code> can only read (GET).</li>
+</ul>
+<p class="note">Until the default password is changed, anyone who can reach the server can log in. Keep the server on a private network until then.</p>
+</main></body>
+</html>

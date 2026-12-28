@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Cluster and images - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Cluster and images</h1>
+<p>Orchestra manages nodes, pods and images through the <code>kubectl</code> or <code>oc</code> command line, and the <code>docker</code> command line for image push. Commands run without a shell, and names are validated.</p>
+<h2>Endpoints</h2>
+<table>
+<tr><th>Method and path</th><th>Purpose</th></tr>
+<tr><td><code>GET /api/v1/platform/nodes?cli=kubectl|oc</code></td><td>Nodes, with readiness, roles and kubelet version.</td></tr>
+<tr><td><code>GET /api/v1/platform/pods?namespace=default&amp;cli=kubectl|oc</code></td><td>Pods, with phase, node and images.</td></tr>
+<tr><td><code>POST /api/v1/platform/manifests?cli=...</code></td><td>Applies the YAML or JSON manifest sent as the body (1 MB limit). Admin only.</td></tr>
+<tr><td><code>DELETE /api/v1/platform/pods/{namespace}/{name}</code></td><td>Deletes a pod. Admin only.</td></tr>
+<tr><td><code>POST /api/v1/platform/images/push</code></td><td>Body <code>{"reference","registry","credentialSecret"}</code>. Logs in and pushes. Admin only.</td></tr>
+</table>
+<h2>Rules</h2>
+<ul>
+<li><code>cli</code> must be <code>kubectl</code> or <code>oc</code>.</li>
+<li>Namespace and pod names must be DNS labels.</li>
+<li>Image references may contain only letters, digits and <code>._:/@-</code>.</li>
+<li>Registry credentials are a secret named by <code>credentialSecret</code>, with the value <code>user:password</code>. The password is sent to <code>docker login --password-stdin</code>, never on the command line.</li>
+</ul>
+<h2>Status</h2>
+<p class="note">Tested with a fake command runner. Not yet run against a real cluster, OpenShift or a Docker daemon on this machine.</p>
+</main></body>
+</html>

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo-black.jpeg" alt="MACBETH logo" >
+  <img src="docs/banner-black.png" alt="MACBETH logo" width="100%">
 </p>
 
 # MACBETH
@@ -175,23 +175,23 @@ MACBETH/
 ├── MACBETH.sln
 ├── README.md                     ← this file (project memory)
 ├── LICENSE                       ← MIT
-├── docker/                       ← Dockerfile.server, Dockerfile.client, docker-compose.yml (planned)
+├── docker/                       ← Dockerfile.server, Dockerfile.client, docker-compose.yml (built, not yet run on a daemon)
 ├── src/
 │   ├── Macbeth.Core/               Canonical models, MessageEnvelope, TopicMatcher, policies, errors
 │   ├── Macbeth.Storage.Log/        PartitionLog, segments, recovery, CRC-32C, sparse index
-│   ├── Macbeth.Delivery/           StreamEngine, QueueLeaseEngine, routing (planned: implementation)
-│   ├── Macbeth.State.Redis/        Presence, dedup, rate limit, shadow, snapshots (planned)
-│   ├── Macbeth.Protocol.Mqtt/      MQTT listener and client adapter (planned)
-│   ├── Macbeth.Orchestra/   Minimal API: health, metrics, topics, ACL, DLQ, seek (scaffold)
+│   ├── Macbeth.Delivery/           StreamEngine, QueueLeaseEngine, routing
+│   ├── Macbeth.State.Redis/        Presence, dedup, rate limit, shadow (Redis and in-memory)
+│   ├── Macbeth.Protocol.Mqtt/      MQTT 3.1.1 listener, client, TLS
+│   ├── Macbeth.Orchestra/          Admin API: health, metrics, streams, queues, ACL, secrets, platform, logs, login, services
 │   │   └── wwwroot/dashboard/      Vanilla JS / CSS dashboard UI library for MACBETH
-│   ├── Macbeth.Server/             Worker host: MQTT + ControlPlane + background services (scaffold)
-│   ├── Macbeth.Samples.Client/     Sample .NET app: publisher, stream consumer, queue workers, DLQ test (scaffold)
+│   ├── Macbeth.Server/             Host: MQTT, Orchestra API, state services, background maintenance
+│   ├── Macbeth.Samples.Client/     Sample .NET app: publisher, stream consumer, queue workers, DLQ test
 │   ├── Macbeth.Aspire.Hosting/     AppHost extensions: AddMacbethServer(...)
 │   └── Macbeth.Aspire.Client/      Application extensions: AddMacbethClient(...), health check
 └── tests/
     ├── Macbeth.Storage.Tests/      Log, recovery, CRC, segment roll (7 tests passing)
-    ├── Macbeth.Delivery.Tests/     Topic matcher (21 tests passing)
-    └── Macbeth.Integration.Tests/  End-to-end tests (planned)
+    ├── Macbeth.Delivery.Tests/     Broker, queues, streams, topic matcher (33 tests passing)
+    └── Macbeth.Integration.Tests/  End-to-end tests: MQTT, HTTP API, login, secrets, platform, SDK, logs (39 tests passing)
 ```
 
 Rule: **dependencies point downward.** `Core` depends on nothing. `Storage.Log` and `State.Redis` depend on `Core`. `Delivery` depends on `Core` and `Storage.Log`. Protocol and ControlPlane depend on `Delivery`. Only `Server` and the samples compose everything.
@@ -208,13 +208,17 @@ Setup wizard (done): `Macbeth.Server --setup` lets you choose memory, PostgreSQL
 
 Aspire AppHost (done): `src/Macbeth.Aspire.AppHost` starts a MACBETH server (MQTT 1883, HTTP 8080) and the sample client with `dotnet run --project src/Macbeth.Aspire.AppHost`. It builds; the run itself has not been checked in the Aspire dashboard yet. Tests: 62 of 62 .NET passing, 16 of 16 Rust passing.
 
-Cluster and image management in Orchestra (done, unit-tested with a fake runner): `GET /api/v1/platform/nodes?cli=kubectl|oc`, `GET /api/v1/platform/pods?namespace=...`, `POST /api/v1/platform/manifests` (apply YAML or JSON from the body), `DELETE /api/v1/platform/pods/{namespace}/{name}`, and `POST /api/v1/platform/images/push` (registry credentials read from the secret store as `user:password`, sent to `docker login --password-stdin`). The CLI is chosen from an allow-list (`kubectl` or `oc`), commands run without a shell, and names are validated. Not yet run against a real cluster or OpenShift; that needs a live environment. Tests: 69 of 69 .NET passing (7 storage, 33 delivery, 29 integration).
+Cluster and image management in Orchestra (done, unit-tested with a fake runner): `GET /api/v1/platform/nodes?cli=kubectl|oc`, `GET /api/v1/platform/pods?namespace=...`, `POST /api/v1/platform/manifests` (apply YAML or JSON from the body), `DELETE /api/v1/platform/pods/{namespace}/{name}`, and `POST /api/v1/platform/images/push` (registry credentials read from the secret store as `user:password`, sent to `docker login --password-stdin`). The CLI is chosen from an allow-list (`kubectl` or `oc`), commands run without a shell, and names are validated. Not yet run against a real cluster or OpenShift; that needs a live environment. Tests: 74 of 74 .NET passing (7 storage, 33 delivery, 34 integration).
 
 Developer SDK (done): `Macbeth.Sdk` connects a service in a few lines: `await using var mb = await MacbethConnection.ConnectAsync("mqtt://localhost:1883", "orders");`, then `PublishAsync`, `SubscribeAsync` with MQTT wildcards, and automatic presence. Each instance publishes a retained status on `services/{service}/{instance}/status` with a heartbeat every 10 seconds; if it crashes, the last-will marks it offline. `GET /api/v1/services` lists services and their live instances.
 
 Orchestra login (done): the default account is `admin` / `admin`. The first login reports `mustChangePassword`, and the API answers 423 to every other call until the password is changed. The new password needs at least 12 characters and cannot be the default or the user name. Sessions last 8 hours and are kept in memory. Users are stored as encrypted secrets, so the changed password survives restarts. Security note: anyone who can reach the server before the change can log in with the default; keep the server on a private network until then.
 
 Dashboard theme: dark only (decided). The cluster page and the existing KPI widgets are not yet wired to the login; that is pending.
+
+Multi-pod logs (done): `GET /api/v1/platform/logs` streams the logs of every pod and container matching a label selector, as server-sent events, and the cluster page has a log panel. Attribution: the behaviour was studied from the MIT-licensed Lens extension `andrea-falco/lens-multi-pod-logs`; the implementation is MACBETH's own. Not yet run against a live cluster.
+
+Rust parity (rule: updated at every step): `macbeth-core` now has tenant scoping with the same rules as .NET (18 of 18 Rust tests passing). Still missing in Rust: the client SDK, bulk publish, state services, and MQTT on the server.
 
 Validation status (this machine):
 - `docker/docker-compose.yml`: `docker compose config` passes.
@@ -312,7 +316,7 @@ builder.Build().Run();
 What `AddMacbethServer` does:
 
 - Creates a `MacbethServerResource`, which is a container resource.
-- Uses the image `macbeth/server:latest`, built from `docker/Dockerfile.server` (planned).
+- Uses the image `macbeth/server:latest`, built from `docker/Dockerfile.server` (not yet built, see section 12).
 - Exposes endpoint `mqtt` (scheme `mqtt`, container port 1883) and endpoint `http` (container port 8080).
 - Parameters `mqttPort` and `httpPort` set host ports; when omitted, Aspire chooses them.
 
@@ -346,9 +350,9 @@ What `AddMacbethClient` does:
 - Applies the optional `configure` callback after the connection string.
 - Registers a health check named `macbeth` with tag `macbeth`. It opens a TCP connection to the endpoint within `HealthCheckTimeout` and reports Healthy or Unhealthy.
 
-Limitation: the client does not yet publish or subscribe. Those calls arrive with `Macbeth.Protocol.Mqtt` and the client SDK (milestone 4).
+The client publishes and subscribes through `Macbeth.Sdk` and the MQTT adapter; the Aspire client only checks that the endpoint is reachable.
 
-### 7.3 Planned Aspire work
+### 7.3 Aspire work still open
 
 - `Macbeth.Aspire.AppHost` sample (milestone 7).
 - Health endpoint for the server resource, using `WithHttpHealthCheck`.
@@ -371,7 +375,7 @@ Each file starts with a comment identifying it as a MACBETH library.
 
 Known points:
 
-- The JavaScript global namespace is still `DashBoardManager` (for example `root.DashBoardManager.mount(...)`). Renaming it to `Macbeth` is a coordinated refactor of all four files and is **not done yet**. Do it in a single commit when a stable public API is agreed.
+- The JavaScript global namespace is `MacbethDashboard` (for example `root.MacbethDashboard.mount(...)`), and the container is `MacbethDashboardContainer`. The rename is done in all files; no third-party names remain in the code.
 - The files are not yet referenced by any page in this repository.
 - The JSON schema used by the original widgets (`kpi-response.schema.json`) was intentionally **not** copied. Decide whether MACBETH will adopt it before copying it.
 
@@ -379,15 +383,15 @@ Known points:
 
 ## 9. Rust libraries and server (in progress)
 
-The project will provide Rust client libraries, **licensed under MIT**, so that Rust applications can speak the MACBETH protocol and reuse the storage record format.
+The Rust libraries are **licensed under MIT**, so that Rust applications can reuse the storage record format and, later, speak the MACBETH protocol.
 
-Planned crates (Cargo workspace under `rust/`, not created yet):
+Crates (Cargo workspace under `rust/`):
 
-- `macbeth-core`: envelope, topic matcher, record codec (must match `Macbeth.Core` and the frame format in section 3).
-- `macbeth-client`: MQTT facade client, depends on `macbeth-core`.
-- `macbeth-storage` (optional): read-only reader for the segment files, for tooling.
+- `macbeth-core`: envelope, topic matcher, record codec, tenant scoping (matches `Macbeth.Core` and the frame format in section 3).
+- `macbeth-client`: not created yet (open).
+- `macbeth-log` and `macbeth-server`: built (see section 9.1).
 
-Every crate will carry the MIT license text and a `README.md`. Interoperability tests will check that Rust and .NET produce byte-identical frames for the same input.
+Every crate carries the MIT license text and a `README.md`. An interoperability vector checks that Rust and .NET produce the same frame bytes for the same input.
 
 ---
 
@@ -400,6 +404,10 @@ Every crate will carry the MIT license text and a `README.md`. Interoperability 
 | `macbeth-server` | Early, 3 tests | Linux and Windows TCP server with a line protocol: `PUB <topic> <base64>`, `READ <from> <max>`, `PING` |
 
 The Rust server uses the standard library only, so it builds and runs the same way on Linux and Windows. It is a first slice: no MQTT, no auth, no TLS yet. The .NET server remains the full-featured one. Verified: `dotnet publish -r win-x64` and `dotnet publish -r linux-x64` both produce a server build (`Macbeth.Server.exe` and `Macbeth.Server`). Cross-compiling the Rust server to Linux was not run on this machine; the code uses no OS-specific APIs but needs a Linux run to confirm.
+
+## Manual
+
+The HTML manual is in [`docs/manual/`](docs/manual/index.html). Every feature has its own page; new features must add one before they are considered done.
 
 ## 10. Getting started
 
@@ -461,9 +469,9 @@ Testing rules:
 
 ## 12. Docker
 
-Planned files in `docker/`:
+Files in `docker/`:
 
-- `Dockerfile.server`: multi-stage build of `Macbeth.Server`, image `macbeth/server`. Used by `AddMacbethServer`.
+- `Dockerfile.server`: multi-stage build of `Macbeth.Server`, image `macbeth/server`. Not yet built: the Docker daemon was not running on the development machine.
 - `Dockerfile.client`: image for `Macbeth.Samples.Client`.
 - `docker-compose.yml`: MACBETH server, sample client, Redis, with the MQTT and HTTP ports exposed.
 
@@ -498,7 +506,8 @@ Each decision has an ID. When a decision changes, add a new entry that supersede
 | D-007 | 2026-12-28 | Aspire hosting is a library (`Macbeth.Aspire.Hosting`), the AppHost sample is separate. | Applications can reference only the client package, and only AppHosts need the hosting package. |
 | D-008 | 2026-12-28 | Aspire server resource runs as a container from the `macbeth/server` image. | Makes the same artifact run locally in Aspire and in Docker compose. |
 | D-009 | 2026-12-28 | The dashboard UI is vanilla JavaScript and CSS. | Requirement: no framework. |
-| D-010 | 2026-12-28 | Dashboard JavaScript global namespace stays `DashBoardManager` for now. | Renaming is a coordinated refactor; deferred to a single later commit. |
+| D-010 | 2026-12-28 | Dashboard JavaScript global namespace kept for now. | Superseded by D-012. |
+| D-012 | 2026-12-28 | The dashboard global namespace is renamed to `MacbethDashboard` (and `MacbethDashboardContainer`). | Requirement: no third-party names in the code. The CSS class prefix `dbm-` is kept for now. |
 | D-011 | 2026-12-28 | Rust libraries will be MIT and live in `rust/`. | Requirement: MIT licence for Rust libraries, to attract contributors. |
 
 ---
@@ -554,7 +563,7 @@ Areas where we especially need help: **storage durability and crash testing**, *
 
 ## 18. Packages
 
-Every library is packable. NuGet packages carry this README, the MIT license and symbol packages (`.snupkg`). Publishing to NuGet.org is planned; the packages build with `dotnet pack`.
+Every library is packable. NuGet packages carry this README, the MIT license and symbol packages (`.snupkg`). The packages build with `dotnet pack`; publishing to NuGet.org has not been done yet.
 
 | Package | Purpose |
 |---|---|

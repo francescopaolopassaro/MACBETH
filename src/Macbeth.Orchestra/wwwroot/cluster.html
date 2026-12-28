@@ -16,8 +16,17 @@
   <main>
     <section class="panel" aria-labelledby="connect-title">
       <h2 id="connect-title">Connection</h2>
+      <div id="loginBox" class="row">
+        <label>User <input id="user" autocomplete="username" value="admin"></label>
+        <label>Password <input id="password" type="password" autocomplete="current-password"></label>
+        <button id="login" type="button">Log in</button>
+      </div>
+      <div id="changeBox" class="row" hidden>
+        <label>Current password <input id="currentPassword" type="password" autocomplete="current-password"></label>
+        <label>New password (12+ characters) <input id="newPassword" type="password" autocomplete="new-password"></label>
+        <button id="changePassword" type="button">Change password</button>
+      </div>
       <div class="row">
-        <label>API key <input id="apiKey" type="password" autocomplete="off" placeholder="mbk_..."></label>
         <label>CLI
           <select id="cli"><option value="kubectl">kubectl (Kubernetes)</option><option value="oc">oc (OpenShift)</option></select>
         </label>
@@ -41,6 +50,17 @@
     <section class="panel" aria-labelledby="pods-title">
       <h2 id="pods-title">Pods</h2>
       <table><thead><tr><th>Name</th><th>Phase</th><th>Node</th><th>Images</th><th></th></tr></thead><tbody id="pods"></tbody></table>
+    </section>
+
+    <section class="panel" aria-labelledby="logs-title">
+      <h2 id="logs-title">Logs <small>(all matching pods and containers)</small></h2>
+      <div class="row">
+        <label>Label selector <input id="selector" placeholder="app=shop,tier!=db"></label>
+        <label>Tail lines <input id="tail" type="number" min="0" max="10000" value="100"></label>
+        <button id="followLogs" type="button">Follow</button>
+        <button id="stopLogs" type="button" class="danger">Stop</button>
+      </div>
+      <pre id="logs" class="logs" aria-live="off"></pre>
     </section>
 
     <section class="panel" aria-labelledby="apply-title">

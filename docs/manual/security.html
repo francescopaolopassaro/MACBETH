@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Security - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Security</h1>
+<h2>In place</h2>
+<table>
+<tr><th>Area</th><th>Mechanism</th></tr>
+<tr><td>MQTT passwords</td><td>PBKDF2-SHA256, 210,000 iterations, fixed-time comparison.</td></tr>
+<tr><td>API keys</td><td>Shown once; only the SHA-256 hash is kept. Roles Reader and Admin.</td></tr>
+<tr><td>Login</td><td>Default password must be changed; 12-character minimum; session tokens stored as hashes.</td></tr>
+<tr><td>Secrets at rest</td><td>AES-256-GCM with a random nonce for every value.</td></tr>
+<tr><td>Transport</td><td>TLS and optional mutual TLS for MQTT.</td></tr>
+<tr><td>Topic ACL</td><td>Per-user rules for publish and subscribe.</td></tr>
+<tr><td>Commands</td><td>No shell. Executables are chosen from an allow-list.</td></tr>
+</table>
+<h2>Not yet in place</h2>
+<ul>
+<li>Login rate limiting and account lockout.</li>
+<li>Session storage that survives a restart.</li>
+<li>HTTPS in front of the HTTP API.</li>
+<li>Key rotation for the master key.</li>
+</ul>
+<p class="note">The default <code>admin</code> / <code>admin</code> account is a known credential. Change it before exposing the server.</p>
+</main></body>
+</html>

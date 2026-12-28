@@ -3,7 +3,7 @@
  * Vanilla JS, nessuna dipendenza esterna.
  */
 /*!
- * DashBoardManager - elenchi e griglie dati (estensione della libreria, non modifica gli stili esistenti).
+ * MacbethDashboard - elenchi e griglie dati (estensione della libreria, non modifica gli stili esistenti).
  * Stili aggiunti: datalist (36) e datatable (37).
  * Il chiamante fornisce l'array di righe (`rows`) e le colonne (`columns`), nel JSON dell'endpoint oppure
  * direttamente nella configurazione del widget (`widget.columns`, `widget.rows`, `widget.pageSize`).
@@ -12,7 +12,7 @@
  */
 (function (root) {
   'use strict';
-  var DBM = root.DashBoardManager;
+  var DBM = root.MacbethDashboard;
   if (!DBM || !DBM.registerStyle) { return; }
   var k = DBM.kit, el = k.el, fmt = k.fmt, icon = k.icon, hasIcon = k.hasIcon;
 

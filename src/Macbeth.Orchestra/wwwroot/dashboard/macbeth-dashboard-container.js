@@ -3,7 +3,7 @@
  * Vanilla JS, nessuna dipendenza esterna.
  */
 /*!
- * DashBoardManager · contenitore dashboard
+ * MacbethDashboard · contenitore dashboard
  * Il chiamante ottiene css/js e lo scheletro vuoto con GET /api/v1/{chiave}/containers/{codice} (passo 1),
  * poi fornisce LUI i dati di tutti i widget decisi dall'amministratore (e, se vuole, titoli ed eventi) con un solo populate() (passo 2).
  * In modifica l'utente sposta, ridimensiona e nasconde; il layout si salva solo se l'ambiente lo consente.
@@ -60,7 +60,7 @@
       var given = {};
       (model.widgets || []).forEach(function (g) { if (g && g.id) given[g.id] = g; });
       var served = boot.widgets || [];
-      Object.keys(given).forEach(function (id) { if (!served.some(function (s) { return s.id === id; })) { try { console.warn('DashBoardContainer: il widget «' + id + '» non è previsto in questo contenitore'); } catch (e) { } } });
+      Object.keys(given).forEach(function (id) { if (!served.some(function (s) { return s.id === id; })) { try { console.warn('MacbethDashboardContainer: il widget «' + id + '» non è previsto in questo contenitore'); } catch (e) { } } });
       widgets = served.filter(function (s) { return given[s.id]; }).map(function (s) {
         var m = Object.assign({}, s, given[s.id]); m.id = s.id; return m;       // titolo, stile, misure: quelli dell'amministratore, sovrascrivibili dal chiamante
       });
@@ -81,7 +81,7 @@
       var cfg = clone(e.w);
       ['width', 'height', 'visible'].forEach(function (k) { delete cfg[k]; });
       cfg.style = String(cfg.style || 'counter').toLowerCase();
-      ctrls.push(root.DashBoardManager.mount(body, { baseUrl: opts.baseUrl, getToken: opts.getToken, getEndpointToken: opts.getEndpointToken, on: opts.on, actions: opts.actions, widget: cfg }));
+      ctrls.push(root.MacbethDashboard.mount(body, { baseUrl: opts.baseUrl, getToken: opts.getToken, getEndpointToken: opts.getEndpointToken, on: opts.on, actions: opts.actions, widget: cfg }));
       if (perms.edit) {
         var grip = el('div', 'dbmc-grip'); grip.setAttribute('data-drag', ''); grip.title = 'Trascina per spostare'; grip.innerHTML = '<i></i><i></i><i></i><i></i><i></i><i></i>'; c.appendChild(grip);
         var hide = el('button', 'dbmc-hide'); hide.type = 'button'; hide.title = 'Nascondi'; hide.textContent = '×'; hide.addEventListener('click', function () { setVisible(e.w.id, false); }); c.appendChild(hide);
@@ -295,5 +295,5 @@
     return api;
   }
 
-  root.DashBoardContainer = { version: '1.0.0', attach: attach };
+  root.MacbethDashboardContainer = { version: '1.0.0', attach: attach };
 })(typeof window !== 'undefined' ? window : this);

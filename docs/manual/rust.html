@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Rust crates and server - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Rust crates and server</h1>
+<p>The Rust workspace is in <code>rust/</code>. All crates are MIT licensed.</p>
+<h2>Crates</h2>
+<table>
+<tr><th>Crate</th><th>Purpose</th></tr>
+<tr><td><code>macbeth-core</code></td><td>Envelope, MQTT topic matcher, CRC-32C, the record frame (byte-compatible with .NET) and tenant scoping (<code>tenants/{tenant}/...</code>, same rules as the .NET SDK).</td></tr>
+<tr><td><code>macbeth-log</code></td><td>Append-only segmented log. Recovers a torn tail on open. Standard library only.</td></tr>
+<tr><td><code>macbeth-server</code></td><td>A small TCP server for Linux and Windows, built on the log.</td></tr>
+</table>
+<h2>Server protocol</h2>
+<p>One command per line, one TCP connection per client:</p>
+<pre>PUB &lt;topic&gt; &lt;base64 payload&gt;     -&gt; OK &lt;offset&gt;
+READ &lt;from offset&gt; &lt;max records&gt; -&gt; one line per record, then END
+PING                        -&gt; PONG</pre>
+<p>Each record line is <code>offset timestampMs topic base64payload</code>.</p>
+<h2>Run it</h2>
+<pre>cargo run -p macbeth-server -- --data ./data --bind 127.0.0.1 --port 1884</pre>
+<h2>Limits</h2>
+<p class="note">Parity with .NET: tenant scoping is in place. Not yet in Rust: the SDK client, bulk publish (<code>PublishManyAsync</code>), the state services and the MQTT server. The Rust server has no MQTT, authentication or TLS yet. It is a first slice. Linux has not yet been tested on this machine.</p>
+</main></body>
+</html>

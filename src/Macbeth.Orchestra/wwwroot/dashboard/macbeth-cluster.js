@@ -1,11 +1,10 @@
 // MACBETH Orchestra cluster view. Vanilla JavaScript; talks only to /api/v1 on the same origin.
-// The API key lives in sessionStorage for this tab only and is never written to the page.
+// The session token lives in sessionStorage for this tab only.
 (function () {
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-  const state = { apiKey: sessionStorage.getItem("macbeth.apiKey") || "" };
-  $("apiKey").value = state.apiKey;
+  const state = { token: sessionStorage.getItem("macbeth.token") || "" };
 
   function setStatus(text, isError) {
     const el = $("status");
@@ -20,10 +19,19 @@
   }
 
   async function api(path, options) {
-    const headers = Object.assign({ "X-Api-Key": $("apiKey").value.trim() }, (options && options.headers) || {});
+    const headers = Object.assign({}, (options && options.headers) || {});
+    if (state.token) headers.Authorization = "Bearer " + state.token;
     const response = await fetch("/api/v1" + path, Object.assign({}, options, { headers }));
-    const body = response.headers.get("content-type", "").includes("json") ? await response.json() : await response.text();
+    const isJson = (response.headers.get("content-type") || "").includes("json");
+    const body = isJson ? await response.json() : await response.text();
     if (!response.ok) {
+      if (response.status === 423) {
+        $("changeBox").hidden = false;
+        throw new Error("You must change the default password first.");
+      }
+      if (response.status === 401) {
+        throw new Error("Log in to continue.");
+      }
       const message = body && body.detail ? body.detail : body && body.error ? body.error : response.status + " " + response.statusText;
       throw new Error(message);
     }
@@ -66,7 +74,45 @@
     }
   }
 
-  $("apiKey").addEventListener("change", () => sessionStorage.setItem("macbeth.apiKey", $("apiKey").value.trim()));
+  $("login").addEventListener("click", async () => {
+    try {
+      const session = await api("/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: $("user").value.trim(), password: $("password").value }),
+      });
+      state.token = session.token;
+      sessionStorage.setItem("macbeth.token", session.token);
+      $("password").value = "";
+      if (session.mustChangePassword) {
+        $("changeBox").hidden = false;
+        setStatus("Change the default password to continue.", true);
+        return;
+      }
+      setStatus("Logged in as " + $("user").value.trim());
+      refresh();
+    } catch (error) {
+      setStatus(error.message, true);
+    }
+  });
+
+  $("changePassword").addEventListener("click", async () => {
+    try {
+      await api("/auth/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPassword: $("currentPassword").value, newPassword: $("newPassword").value }),
+      });
+      $("currentPassword").value = "";
+      $("newPassword").value = "";
+      $("changeBox").hidden = true;
+      setStatus("Password changed.");
+      refresh();
+    } catch (error) {
+      setStatus(error.message, true);
+    }
+  });
+
   $("refresh").addEventListener("click", refresh);
 
   $("pods").addEventListener("click", async (event) => {
@@ -98,5 +144,56 @@
     }
   });
 
-  refresh();
+  // Live logs: reads the server-sent event stream with fetch so the session token can be sent.
+  let logController = null;
+  $("followLogs").addEventListener("click", async () => {
+    if (logController) logController.abort();
+    logController = new AbortController();
+    const out = $("logs");
+    out.textContent = "";
+    const params = new URLSearchParams({
+      namespace: currentNamespace(),
+      selector: $("selector").value.trim(),
+      tail: String(Math.min(10000, Math.max(0, parseInt($("tail").value, 10) || 0))),
+      cli: currentCli(),
+    });
+    try {
+      const response = await fetch("/api/v1/platform/logs?" + params.toString(), {
+        headers: state.token ? { Authorization: "Bearer " + state.token } : {},
+        signal: logController.signal,
+      });
+      if (!response.ok) {
+        const problem = await response.json().catch(() => ({}));
+        throw new Error(problem.error || problem.detail || ("HTTP " + response.status));
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let end;
+        while ((end = buffer.indexOf("\n\n")) !== -1) {
+          const event = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          const data = event.split("\n").filter((l) => l.startsWith("data: ")).map((l) => l.slice(6)).join("\n");
+          if (data) {
+            out.textContent += data + "\n";
+            out.scrollTop = out.scrollHeight;
+          }
+        }
+      }
+      setStatus("Log stream ended.");
+    } catch (error) {
+      if (error.name !== "AbortError") setStatus(error.message, true);
+    }
+  });
+
+  $("stopLogs").addEventListener("click", () => {
+    if (logController) logController.abort();
+    setStatus("Log stream stopped.");
+  });
+
+  if (state.token) refresh();
 })();

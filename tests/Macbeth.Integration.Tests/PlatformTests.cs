@@ -13,6 +13,16 @@ public sealed class PlatformTests
             Calls.Add((file, arguments.ToArray(), standardInput));
             return Task.FromResult(respond(file, arguments));
         }
+
+        public async IAsyncEnumerable<string> StreamLinesAsync(string file, IReadOnlyList<string> arguments, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            Calls.Add((file, arguments.ToArray(), null));
+            foreach (var line in respond(file, arguments).Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                await Task.Yield();
+                yield return line;
+            }
+        }
     }
 
     private const string NodesJson = """

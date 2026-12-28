@@ -2,7 +2,7 @@
  * MACBETH · libreria dashboard (stili widget KPI, grafici, contenitore, viste dati)
  * CSS puro.
  */
-/* DashBoardManager · contenitore dashboard */
+/* MacbethDashboard · contenitore dashboard */
 .dbmc { position: relative; font-family: Inter, "Titillium Web", system-ui, -apple-system, "Segoe UI", sans-serif; }
 .dbmc-title { margin: 0 0 14px; font-size: 1.25rem; font-weight: 700; color: #1e293b; }
 .dbmc-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; }

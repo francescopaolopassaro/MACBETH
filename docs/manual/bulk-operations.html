@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Bulk writes and heavy operations - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Bulk writes and heavy operations</h1>
+<p>Sending thousands of messages one by one is slow, and sending them all at once can exhaust memory or overload the broker. Use <code>PublishManyAsync</code>, which keeps a fixed number of publishes in flight.</p>
+<h2>Example</h2>
+<pre>await using var writer = await MacbethConnection.ConnectAsync("mqtt://localhost:1883", "meter-writer");
+
+var messages = Enumerable.Range(0, 100_000)
+    .Select(i =&gt; ($"meters/{i % 50}/reading", (object)new { id = i, kwh = i * 0.1 }));
+
+int sent = await writer.PublishManyAsync(messages, maxInFlight: 64);
+Console.WriteLine($"published {sent}");</pre>
+<p>The messages are produced lazily, so the list never sits in memory. At most <code>maxInFlight</code> publishes wait for their acknowledgement at the same time.</p>
+<h2>Choosing maxInFlight</h2>
+<table>
+<tr><th>Situation</th><th>Suggested value</th></tr>
+<tr><td>Small device or slow link</td><td>8 to 16</td></tr>
+<tr><td>Service on the same network</td><td>64 (the default)</td></tr>
+<tr><td>Large bulk load on a fast link</td><td>128 to 256, then measure</td></tr>
+</table>
+<h2>Errors</h2>
+<p>If one publish fails, the rest still finish, and the first error is thrown when the batch ends. The return value is the number that succeeded only when no error occurred, so treat an exception as "some messages may be missing" and retry the failed topics.</p>
+<h2>Heavy operations in general</h2>
+<ul>
+<li>Use one connection per process; it can carry many publishes at once.</li>
+<li>Give each batch a <code>CancellationToken</code> with a deadline, so a stalled broker cannot block forever.</li>
+<li>Keep payloads small. Put large files in storage and publish a reference.</li>
+<li>Retained messages overwrite the previous value on each publish; avoid retaining bulk data.</li>
+</ul>
+<p class="note">Tested with 2000 messages in the integration suite. The throughput on a real network has not been measured yet.</p>
+</main></body>
+</html>

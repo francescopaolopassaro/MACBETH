@@ -52,7 +52,39 @@ public sealed class SdkTests : IDisposable
     [Fact]
     public void Status_topic_follows_the_service_convention()
     {
-        Assert.Equal("services/orders/orders-1/status", MacbethConnection.StatusTopic("orders", "orders-1"));
-        Assert.True(TopicMatcher.Matches("services/+/+/status", MacbethConnection.StatusTopic("billing", "b-7")));
+        Assert.Equal("tenants/default/services/orders/orders-1/status", MacbethConnection.StatusTopic("orders", "orders-1"));
+        Assert.True(TopicMatcher.Matches("tenants/+/services/+/+/status", MacbethConnection.StatusTopic("billing", "b-7", "acme")));
+    }
+
+    [Fact]
+    public async Task Tenants_are_isolated_on_the_same_topic_and_tenant_names_are_checked()
+    {
+        using var broker = new MacbethBroker(_root);
+        await using var server = new MqttServer(broker, new MqttServerOptions { Port = 0, IpAddress = "127.0.0.1" });
+        await server.StartAsync();
+        var url = $"mqtt://127.0.0.1:{server.LocalPort}";
+
+        var acmeGot = new List<string>();
+        var globexGot = new List<string>();
+        var acmeSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var acme = await MacbethConnection.ConnectAsync(url, "billing", "acme-1", tenant: "acme");
+        await using var globex = await MacbethConnection.ConnectAsync(url, "billing", "globex-1", tenant: "globex");
+        await acme.SubscribeAsync("invoices/#", m => { lock (acmeGot) acmeGot.Add(m.Text); acmeSeen.TrySetResult(); return Task.CompletedTask; });
+        await globex.SubscribeAsync("invoices/#", m => { lock (globexGot) globexGot.Add(m.Text); return Task.CompletedTask; });
+
+        await globex.PublishAsync("invoices/created", "globex-42");
+        await acme.PublishAsync("invoices/created", "acme-7");
+        await acmeSeen.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.Delay(300);
+
+        Assert.Equal(["acme-7"], acmeGot);
+        Assert.Equal(["globex-42"], globexGot);
+
+        // The broker keeps the two tenants apart on disk too.
+        var acmeRetained = broker.GetRetained("tenants/acme/services/+/+/status");
+        Assert.Single(acmeRetained);
+        Assert.Contains("\"tenant\":\"acme\"", System.Text.Encoding.UTF8.GetString(acmeRetained[0].Payload.Span));
+
+        await Assert.ThrowsAsync<ArgumentException>(() => MacbethConnection.ConnectAsync(url, "billing", "x", tenant: "Bad Tenant"));
     }
 }

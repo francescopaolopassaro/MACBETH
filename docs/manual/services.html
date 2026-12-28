@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Services and presence - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Services and presence</h1>
+<p>Each running service instance announces itself on MACBETH. Orchestra then shows which services are live.</p>
+<h2>Presence topic</h2>
+<p><code>services/{service}/{instance}/status</code>, retained. The payload is JSON with <code>service</code>, <code>instance</code>, <code>status</code> (<code>online</code> or <code>offline</code>) and <code>lastSeenUtc</code>.</p>
+<h2>Heartbeat and last-will</h2>
+<p>The <a href="sdk.html">SDK</a> sends a heartbeat every 10 seconds. When the connection drops, the broker publishes the last-will message, which marks the instance <code>offline</code>. A clean disconnect does the same.</p>
+<h2>Live rule</h2>
+<p>An instance is live when its status is <code>online</code> and it was seen in the last 30 seconds.</p>
+<h2>Endpoint</h2>
+<table>
+<tr><th>Method and path</th><th>Purpose</th></tr>
+<tr><td><code>GET /api/v1/services</code></td><td>Lists services, with the count of live instances and each instance's status.</td></tr>
+</table>
+</main></body>
+</html>

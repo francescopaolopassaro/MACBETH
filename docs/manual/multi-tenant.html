@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Multi-tenant services - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Multi-tenant services</h1>
+<p>One MACBETH server can serve many tenants, such as customers or sites. Each tenant has its own topics and its own service presence, so one tenant never sees another tenant's messages.</p>
+<h2>How the SDK isolates tenants</h2>
+<p>Pass a tenant name when you connect. Every topic the application uses is stored under <code>tenants/{tenant}/...</code>, and presence is announced under <code>tenants/{tenant}/services/{service}/{instance}/status</code>.</p>
+<pre>await using var acme = await MacbethConnection.ConnectAsync("mqtt://localhost:1883", "billing", tenant: "acme");
+await acme.SubscribeAsync("invoices/#", m =&gt; { Console.WriteLine(m.Text); return Task.CompletedTask; });
+await acme.PublishAsync("invoices/created", new { id = 7 });</pre>
+<p>The handler receives the topic without the tenant prefix, so <code>invoices/created</code> is the same string for every tenant.</p>
+<h2>Rules</h2>
+<table>
+<tr><th>Item</th><th>Rule</th></tr>
+<tr><td>Tenant name</td><td>1 to 63 lowercase letters, digits or <code>-</code>. Anything else is refused with an error.</td></tr>
+<tr><td>Default tenant</td><td><code>default</code>, used when no tenant is given.</td></tr>
+<tr><td>Presence</td><td>Each instance carries its <code>tenant</code> in the retained status message.</td></tr>
+</table>
+<h2>Listing live services per tenant</h2>
+<table>
+<tr><th>Method and path</th><th>Purpose</th></tr>
+<tr><td><code>GET /api/v1/services</code></td><td>All tenants and services.</td></tr>
+<tr><td><code>GET /api/v1/services?tenant=acme</code></td><td>Only the services of one tenant.</td></tr>
+</table>
+<h2>Limits</h2>
+<p class="note">Tenant isolation is enforced by the SDK's topic scoping. A client that connects with raw MQTT and subscribes to <code>tenants/#</code> can read every tenant. For a hard boundary, combine tenant scoping with the topic ACL (see <a href="mqtt-broker.html">MQTT broker</a>), so each tenant's user may only use its own <code>tenants/{tenant}/#</code> filter.</p>
+</main></body>
+</html>

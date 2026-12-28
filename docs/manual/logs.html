@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Multi-pod logs - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Multi-pod logs</h1>
+<p>Orchestra follows the logs of every pod and container that matches a Kubernetes label selector, in one stream. Each line starts with its pod and container, so you can see the whole service at once.</p>
+<h2>Endpoint</h2>
+<table>
+<tr><th>Method and path</th><th>Purpose</th></tr>
+<tr><td><code>GET /api/v1/platform/logs?namespace=default&amp;selector=app=shop&amp;tail=100&amp;cli=kubectl</code></td><td>Server-sent events. Each event is one log line prefixed with <code>pod/container</code>. Readers may watch.</td></tr>
+</table>
+<h2>Parameters</h2>
+<table>
+<tr><th>Name</th><th>Rule</th></tr>
+<tr><td><code>namespace</code></td><td>A DNS label.</td></tr>
+<tr><td><code>selector</code></td><td>A label selector such as <code>app=shop,tier!=db</code>. Letters, digits and <code>_./=,!-</code>, up to 256 characters.</td></tr>
+<tr><td><code>tail</code></td><td>Lines to read first, 0 to 10000.</td></tr>
+<tr><td><code>cli</code></td><td><code>kubectl</code> or <code>oc</code>.</td></tr>
+</table>
+<h2>How it works</h2>
+<p>The server runs <code>kubectl logs</code> (or <code>oc logs</code>) with <code>--all-containers</code>, <code>--prefix</code>, <code>--follow</code> and a limit of 20 parallel log requests. It sends each line as it arrives. Stop the stream by closing the page or pressing <strong>Stop</strong> in the cluster view.</p>
+<h2>Attribution</h2>
+<p>The behaviour of following many pods at once was studied from the MIT-licensed Lens extension <em>lens-multi-pod-logs</em>. The implementation in MACBETH is its own code.</p>
+<p class="note">Not yet run against a live cluster on this machine.</p>
+</main></body>
+</html>

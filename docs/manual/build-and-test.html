@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Build and test - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Build and test</h1>
+<h2>.NET</h2>
+<pre>dotnet build MACBETH.sln
+dotnet test MACBETH.sln</pre>
+<p>Test projects: <code>Macbeth.Storage.Tests</code> (log), <code>Macbeth.Delivery.Tests</code> (broker, queues, streams) and <code>Macbeth.Integration.Tests</code> (MQTT, HTTP API, login, secrets, platform, SDK, setup wizard).</p>
+<h2>Rust</h2>
+<pre>cd rust
+cargo test</pre>
+<h2>Publish the server</h2>
+<pre>dotnet publish src/Macbeth.Server -r win-x64 --self-contained false
+dotnet publish src/Macbeth.Server -r linux-x64 --self-contained false</pre>
+<h2>Docker and Kubernetes</h2>
+<p>The Compose file is <code>docker/docker-compose.yml</code>. Check it with <code>docker compose -f docker/docker-compose.yml config</code>. The Kubernetes manifest is <code>k8s/macbeth.yaml</code>. Neither has been run on a live daemon or cluster yet.</p>
+<h2>Documentation rule</h2>
+<p class="note">Every feature has a page in <code>docs/manual/</code>. Add the page with the feature, and link it from the index.</p>
+</main></body>
+</html>

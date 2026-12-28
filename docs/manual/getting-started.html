@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Getting started - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Getting started</h1>
+<p>MACBETH is built with the .NET 10 SDK. The repository has one solution, <code>MACBETH.sln</code>.</p>
+<h2>1. Build</h2>
+<pre>dotnet build MACBETH.sln</pre>
+<h2>2. First run: setup wizard</h2>
+<p>Run the wizard once. It asks which database to use and creates the first admin key. See <a href="setup-wizard.html">Setup wizard</a>.</p>
+<pre>dotnet run --project src/Macbeth.Server -- --setup</pre>
+<h2>3. Start the server</h2>
+<pre>dotnet run --project src/Macbeth.Server</pre>
+<p>The server listens for MQTT on port <code>1883</code> (setting <code>Macbeth:MqttPort</code>). The HTTP API listens on the address that ASP.NET Core prints at start. Without a setup file the server runs in memory, which is for development only.</p>
+<h2>4. Log in</h2>
+<p>Log in as <code>admin</code> with password <code>admin</code>. You must change the password before any other call. See <a href="login-and-users.html">Login and users</a>.</p>
+<h2>5. Run the local environment with Aspire</h2>
+<pre>dotnet run --project src/Macbeth.Aspire.AppHost</pre>
+<p class="note">The AppHost builds. A full Aspire run has not yet been checked on this machine.</p>
+</main></body>
+</html>

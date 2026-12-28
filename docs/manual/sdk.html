@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Developer SDK - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Developer SDK</h1>
+<p>The <code>Macbeth.Sdk</code> package connects a .NET service to MACBETH in a few lines.</p>
+<h2>Connect, publish and subscribe</h2>
+<pre>await using var mb = await MacbethConnection.ConnectAsync("mqtt://localhost:1883", "orders");
+
+await mb.SubscribeAsync("shop/orders/#", m =&gt; { Console.WriteLine(m.Text); return Task.CompletedTask; });
+await mb.PublishAsync("shop/orders/created", new { id = 42 });</pre>
+<h2>Members</h2>
+<table>
+<tr><th>Member</th><th>Purpose</th></tr>
+<tr><td><code>ConnectAsync(url, service, instance?)</code></td><td>Opens the connection. The URL is <code>mqtt://user:password@host:port</code>; user and password are optional.</td></tr>
+<tr><td><code>PublishAsync(topic, payload, retain?)</code></td><td>Strings and byte arrays are sent as-is. Other objects are sent as JSON.</td></tr>
+<tr><td><code>SubscribeAsync(filter, handler)</code></td><td>Calls the handler for each matching message. Wildcards <code>+</code> and <code>#</code> work.</td></tr>
+<tr><td><code>MacbethMessage</code></td><td><code>Topic</code>, <code>Payload</code>, <code>Text</code>, and <code>Json&lt;T&gt;()</code>.</td></tr>
+<tr><td><code>StatusTopic(service, instance)</code></td><td>The presence topic for an instance.</td></tr>
+</table>
+<h2>Presence</h2>
+<p>The connection announces itself on <code>services/{service}/{instance}/status</code> and sends a heartbeat every 10 seconds. Disposing it announces <code>offline</code>. See <a href="services.html">Services and presence</a>.</p>
+<p class="note">Publishing uses QoS 1. Subscriptions also use QoS 1.</p>
+</main></body>
+</html>

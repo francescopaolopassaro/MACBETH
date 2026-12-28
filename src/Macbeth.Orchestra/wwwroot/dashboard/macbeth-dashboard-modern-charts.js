@@ -3,13 +3,13 @@
  * Vanilla JS, nessuna dipendenza esterna.
  */
 /*!
- * DashBoardManager - grafici moderni (estensione della libreria, non modifica gli stili esistenti).
+ * MacbethDashboard - grafici moderni (estensione della libreria, non modifica gli stili esistenti).
  * Stili aggiunti: capsule, ringset, spotlight, areaflow, bar3d, donut3d.
  * Colori: per serie/valore tramite format.color (blue, green, purple, orange, teal, cyan, red, gold, indigo, pink, slate).
  */
 (function (root) {
   'use strict';
-  var DBM = root.DashBoardManager;
+  var DBM = root.MacbethDashboard;
   if (!DBM || !DBM.registerStyle) { return; }
   var k = DBM.kit, el = k.el, svg = k.svg, fmt = k.fmt, shortNum = k.shortNum;
 

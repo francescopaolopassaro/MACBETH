@@ -6,6 +6,7 @@
 
 pub mod crc;
 pub mod frame;
+pub mod tenant;
 pub mod topic;
 
 pub use frame::{decode_frame, encode_frame, Envelope, Error, Record};

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MQTT broker - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>MQTT broker</h1>
+<p>The MQTT server speaks MQTT 3.1.1 on top of MACBETH's own log. Published messages are stored before they are delivered.</p>
+<h2>Supported features</h2>
+<ul>
+<li>CONNECT, CONNACK, PINGREQ, DISCONNECT.</li>
+<li>PUBLISH at QoS 0, 1 and 2. QoS 2 is handled once, into the log (exactly once).</li>
+<li>SUBSCRIBE and UNSUBSCRIBE with <code>+</code> and <code>#</code> wildcards. Topics starting with <code>$</code> are not matched by root wildcards.</li>
+<li>Retained messages, last-will messages, and slow-consumer disconnection.</li>
+<li>Outbound delivery is capped at QoS 1.</li>
+</ul>
+<h2>Users and passwords</h2>
+<p>Configure users under <code>Macbeth:Mqtt:Users</code> with PBKDF2 hashes. The format is <code>pbkdf2-sha256$iterations$salt$hash</code>. A single <code>Username</code> and <code>Password</code> pair is also accepted, but the hashed users take precedence.</p>
+<h2>Access control</h2>
+<p>A topic ACL decides who may publish or subscribe. Rules are checked in order and the first match wins. The default can be set to allow or deny. Rules are managed through <code>/api/v1/acl</code> (admin).</p>
+<h2>TLS and mutual TLS</h2>
+<table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>Macbeth:Mqtt:Tls:CertificatePath</code></td><td>PKCS#12 file with the server certificate.</td></tr>
+<tr><td><code>Macbeth:Mqtt:Tls:CertificatePassword</code></td><td>Password of that file.</td></tr>
+<tr><td><code>Macbeth:Mqtt:Tls:RequireClientCertificate</code></td><td>When true, clients must present a certificate.</td></tr>
+</table>
+<p class="note">TLS is tested with a self-signed certificate in the test suite. A production certificate must come from your own authority.</p>
+</main></body>
+</html>

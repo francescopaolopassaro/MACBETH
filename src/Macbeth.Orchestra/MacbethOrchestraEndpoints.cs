@@ -37,38 +37,8 @@ public static class MacbethOrchestraEndpoints
     {
         var api = app.MapGroup(prefix);
 
-        // Every endpoint in the group needs an API key. Readers may GET; admins may also change state.
-        api.AddEndpointFilter(async (context, next) =>
-        {
-            var services = context.HttpContext.RequestServices;
-            var keys = services.GetRequiredService<ApiKeyStore>();
-            var request = context.HttpContext.Request;
-            if (!keys.TryValidate(request.Headers["X-Api-Key"].FirstOrDefault(), out var role))
-            {
-                // Otherwise accept a UI login session (Authorization: Bearer ...).
-                var sessions = services.GetService<SessionStore>();
-                if (sessions is null || !Macbeth.Orchestra.Auth.MacbethAuthEndpoints.TryBearer(request, sessions, out var session))
-                {
-                    return Results.Unauthorized();
-                }
-
-                var users = services.GetService<Macbeth.Orchestra.Auth.LocalUserService>();
-                if (users is not null && await users.MustChangePasswordAsync(session.User, context.HttpContext.RequestAborted))
-                {
-                    return Results.Problem(detail: "The default password must be changed before using the API.", statusCode: 423);
-                }
-
-                role = session.Role;
-            }
-
-            var readOnly = HttpMethods.IsGet(context.HttpContext.Request.Method) || HttpMethods.IsHead(context.HttpContext.Request.Method);
-            if (!readOnly && role != ApiRole.Admin)
-            {
-                return Results.StatusCode(StatusCodes.Status403Forbidden);
-            }
-
-            return await next(context);
-        });
+        // Every endpoint in the group needs an API key or a login session. Readers may GET; admins may change state.
+        api.AddEndpointFilter(MacbethAuthFilter.AuthorizeAsync);
 
         api.MapMacbethSecrets();
         api.MapMacbethPlatform();

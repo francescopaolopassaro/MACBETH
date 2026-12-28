@@ -91,6 +91,33 @@ public sealed partial class KubernetesPlatform(ICommandRunner runner, string cli
         return RunAsync(["delete", "pod", name, "-n", @namespace, "--ignore-not-found"], null, cancellationToken);
     }
 
+    /// <summary>
+    /// Follows the logs of every pod and container that matches a label selector (like stern or Lens multi-pod logs).
+    /// Each line is prefixed with its pod and container. The stream runs until the caller stops reading.
+    /// </summary>
+    public IAsyncEnumerable<string> StreamPodLogsAsync(string @namespace, string selector, int tail, CancellationToken cancellationToken = default)
+    {
+        ValidateName(@namespace, "namespace");
+        if (string.IsNullOrWhiteSpace(selector) || !LabelSelector().IsMatch(selector))
+        {
+            throw new ArgumentException("selector must be a label selector such as app=shop,tier!=db.", nameof(selector));
+        }
+
+        if (tail is < 0 or > 10000)
+        {
+            throw new ArgumentException("tail must be between 0 and 10000.", nameof(tail));
+        }
+
+        return runner.StreamLinesAsync(ValidateCli(cli), [
+            "logs", "-n", @namespace, "-l", selector,
+            "--all-containers=true", "--prefix=true", "--follow=true", "--ignore-errors=true",
+            "--max-log-requests=20", $"--tail={tail}",
+        ], cancellationToken);
+    }
+
+    [GeneratedRegex("^[A-Za-z0-9_./=,!\\-]{1,256}$")]
+    private static partial Regex LabelSelector();
+
     private async Task<string> RunAsync(IReadOnlyList<string> arguments, string? stdin, CancellationToken cancellationToken)
     {
         var result = await runner.RunAsync(ValidateCli(cli), arguments, stdin, cancellationToken);

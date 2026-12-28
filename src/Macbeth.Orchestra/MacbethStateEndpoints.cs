@@ -19,6 +19,7 @@ public static class MacbethStateEndpoints
     public static IEndpointRouteBuilder MapMacbethState(this IEndpointRouteBuilder app, string prefix = "/api/v1/state")
     {
         var state = app.MapGroup(prefix);
+        state.AddEndpointFilter(MacbethAuthFilter.AuthorizeAsync);
 
         state.MapPost("/presence/{device}", async (IPresenceStore presence, string device, PresenceRequest request) =>
         {

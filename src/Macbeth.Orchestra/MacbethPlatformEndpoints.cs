@@ -37,6 +37,42 @@ public static class MacbethPlatformEndpoints
             return await Guarded(async () => Results.Ok(new { output = await new KubernetesPlatform(runner, cli).ApplyManifestAsync(manifest, ct) }));
         });
 
+        // Live logs of every matching pod and container, as server-sent events. Readers may watch.
+        api.MapGet("/platform/logs", async (HttpContext http, [FromServices] ICommandRunner runner, string @namespace = "default", string selector = "", int tail = 100, string cli = "kubectl") =>
+        {
+            IAsyncEnumerable<string> lines;
+            try
+            {
+                lines = new KubernetesPlatform(runner, cli).StreamPodLogsAsync(@namespace, selector, tail, http.RequestAborted);
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = ex.Message });
+            }
+
+            http.Response.ContentType = "text/event-stream";
+            http.Response.Headers.CacheControl = "no-cache";
+            await http.Response.StartAsync();
+            try
+            {
+                await foreach (var line in lines.WithCancellation(http.RequestAborted))
+                {
+                    await http.Response.WriteAsync("data: " + line.Replace("\r", string.Empty).Replace("\n", " ") + "\n\n", http.RequestAborted);
+                    await http.Response.Body.FlushAsync(http.RequestAborted);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // The viewer closed the page.
+            }
+            catch (InvalidOperationException ex)
+            {
+                await http.Response.WriteAsync("event: error\ndata: " + ex.Message.Replace("\n", " ") + "\n\n");
+            }
+
+            return Results.Empty;
+        });
+
         api.MapDelete("/platform/pods/{namespace}/{name}", async ([FromServices] ICommandRunner runner, string @namespace, string name, string cli = "kubectl", CancellationToken ct = default) =>
             await Guarded(async () => Results.Ok(new { output = await new KubernetesPlatform(runner, cli).DeletePodAsync(@namespace, name, ct) })));
 

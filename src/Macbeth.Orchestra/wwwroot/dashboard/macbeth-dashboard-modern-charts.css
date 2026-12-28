@@ -2,7 +2,7 @@
  * MACBETH · libreria dashboard (stili widget KPI, grafici, contenitore, viste dati)
  * CSS puro.
  */
-/* DashBoardManager - grafici moderni (capsule, ringset, spotlight, areaflow, bar3d, donut3d). Estende dashboard-widgets.css. */
+/* MacbethDashboard - grafici moderni (capsule, ringset, spotlight, areaflow, bar3d, donut3d). Estende dashboard-widgets.css. */
 .dbm-m-axis{font-size:11px;fill:#94a3b8;font-weight:600}
 .dbm-m-grid{stroke:#eef2f7;stroke-width:1}
 .dbm-m-track{fill:#eef1f5}

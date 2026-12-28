@@ -98,8 +98,8 @@
 
   // ---- Interazioni: ogni elemento disegnato e' registrato (bind) con i suoi dati; gli eventi sono delegati ----
   var BOUND = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
-  var globalHandlers = {};   // DashBoardManager.on(nome, fn): tutti i widget della pagina
-  var actionRegistry = {};   // DashBoardManager.actions.register(nome, fn): azioni dichiarate nel JSON
+  var globalHandlers = {};   // MacbethDashboard.on(nome, fn): tutti i widget della pagina
+  var actionRegistry = {};   // MacbethDashboard.actions.register(nome, fn): azioni dichiarate nel JSON
   var STYLE_KIND = {
     list: 'row', table: 'row', progress: 'row', statuslist: 'row', segbar: 'row', trendstat: 'row', sparkrows: 'row',
     counter: 'value', gauge: 'value', ringset: 'value', spotlight: 'value', hero: 'value',
@@ -720,7 +720,7 @@
     return (base || '').replace(/\/+$/, '') + (endpoint.charAt(0) === '/' ? '' : '/') + endpoint;
   }
 
-  // Il token di DashBoardManager (getToken) viaggia SOLO verso l'origine di baseUrl. Un endpoint esterno riceve
+  // Il token di MacbethDashboard (getToken) viaggia SOLO verso l'origine di baseUrl. Un endpoint esterno riceve
   // il token di getEndpointToken (se c'e'), altrimenti nessun header Authorization.
   function sameOrigin(url, base) {
     try {
@@ -1112,9 +1112,9 @@
     });
   }
 
-  root.DashBoardManager = {
+  root.MacbethDashboard = {
     version: '1.0.0',
-    configure: function (opts) { for (var k in opts) { defaults[k] = opts[k]; } return root.DashBoardManager; },
+    configure: function (opts) { for (var k in opts) { defaults[k] = opts[k]; } return root.MacbethDashboard; },
     mount: mount,
     mountArea: mountArea,
     render: render,
@@ -1123,13 +1123,13 @@
     // Punto di estensione: altri file (es. modern-charts.js) aggiungono stili senza modificare quelli esistenti.
     // `order` e' la posizione dello stile nell'enum WidgetStyle (valore numerico inviato dall'API).
     // Gestori globali (tutti i widget della pagina) e azioni dichiarate nel JSON.
-    on: function (name, fn) { (globalHandlers[name] = globalHandlers[name] || []).push(fn); return root.DashBoardManager; },
-    off: function (name, fn) { globalHandlers[name] = fn ? (globalHandlers[name] || []).filter(function (f) { return f !== fn; }) : []; return root.DashBoardManager; },
-    actions: { register: function (name, fn) { actionRegistry[name] = fn; return root.DashBoardManager; }, unregister: function (name) { delete actionRegistry[name]; } },
+    on: function (name, fn) { (globalHandlers[name] = globalHandlers[name] || []).push(fn); return root.MacbethDashboard; },
+    off: function (name, fn) { globalHandlers[name] = fn ? (globalHandlers[name] || []).filter(function (f) { return f !== fn; }) : []; return root.MacbethDashboard; },
+    actions: { register: function (name, fn) { actionRegistry[name] = fn; return root.MacbethDashboard; }, unregister: function (name) { delete actionRegistry[name]; } },
     registerStyle: function (name, order, fn) {
       renderers[name] = fn;
       if (order !== null && order !== undefined) { extraNames[order - 14] = name; }
-      root.DashBoardManager.styles = Object.keys(renderers);
+      root.MacbethDashboard.styles = Object.keys(renderers);
     },
     kit: {
       el: el, svg: svg, fmt: fmt, shortNum: shortNum, niceMax: niceMax, Tooltip: Tooltip, legend: legend,
