@@ -7,7 +7,7 @@
 <h2>Crates</h2>
 <table>
 <tr><th>Crate</th><th>Purpose</th></tr>
-<tr><td><code>macbeth-core</code></td><td>Envelope, MQTT topic matcher, CRC-32C, the record frame (byte-compatible with .NET) and tenant scoping (<code>tenants/{tenant}/...</code>, same rules as the .NET SDK).</td></tr>
+<tr><td><code>macbeth-core</code></td><td>Envelope, MQTT topic matcher, CRC-32C, the record frame (byte-compatible with .NET) and tenant scoping (<code>tenants/{tenant}/...</code>, same rules as the .NET SDK) and the work queue engine (leases, ack, nack with delay, reclaim, dead letters, replay; same rules as .NET, 17 core tests).</td></tr>
 <tr><td><code>macbeth-log</code></td><td>Append-only segmented log. Recovers a torn tail on open. Standard library only.</td></tr>
 <tr><td><code>macbeth-server</code></td><td>A small TCP server for Linux and Windows, built on the log.</td></tr>
 </table>

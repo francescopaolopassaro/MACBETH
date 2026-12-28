@@ -218,7 +218,7 @@ Dashboard theme: dark only (decided). The cluster page and the existing KPI widg
 
 Multi-pod logs (done): `GET /api/v1/platform/logs` streams the logs of every pod and container matching a label selector, as server-sent events, and the cluster page has a log panel. Attribution: the behaviour was studied from the MIT-licensed Lens extension `andrea-falco/lens-multi-pod-logs`; the implementation is MACBETH's own. Not yet run against a live cluster.
 
-Rust parity (rule: updated at every step): `macbeth-core` now has tenant scoping with the same rules as .NET (18 of 18 Rust tests passing). Still missing in Rust: the client SDK, bulk publish, state services, and MQTT on the server.
+Rust parity (rule: updated at every step): `macbeth-core` now has tenant scoping with the same rules as .NET (18 of 18 Rust tests passing). The work queue engine (leases, ack, nack, dead letters, replay) is in `macbeth-core` with 17 tests. Still missing in Rust: the queue and stream HTTP client, bulk publish, state services, and MQTT on the server.
 
 Validation status (this machine):
 - `docker/docker-compose.yml`: `docker compose config` passes.

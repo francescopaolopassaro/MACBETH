@@ -5,6 +5,7 @@
 //! Licensed under the MIT license.
 
 pub mod crc;
+pub mod queue;
 pub mod frame;
 pub mod tenant;
 pub mod topic;
