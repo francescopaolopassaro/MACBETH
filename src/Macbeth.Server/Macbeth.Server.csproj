@@ -21,4 +21,5 @@
     <ProjectReference Include="..\Macbeth.Iot\Macbeth.Iot.csproj" />
     <ProjectReference Include="..\Macbeth.Services\Macbeth.Services.csproj" />
   </ItemGroup>
+
 </Project>

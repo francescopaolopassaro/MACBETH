@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>true</IsPackable>
+    <PackageId>Macbeth.Sdk</PackageId>
+    <Description>MACBETH SDK - connect a service to MACBETH in a few lines: publish, subscribe, and live presence.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Macbeth.Core\Macbeth.Core.csproj" />
+    <ProjectReference Include="..\Macbeth.Protocol.Mqtt\Macbeth.Protocol.Mqtt.csproj" />
+  </ItemGroup>
+
+</Project>

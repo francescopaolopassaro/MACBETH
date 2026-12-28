@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MACBETH Orchestra - Cluster</title>
+  <link rel="stylesheet" href="/dashboard/macbeth-cluster.css">
+</head>
+<body>
+  <!-- MACBETH Orchestra cluster view. Vanilla HTML, CSS and JavaScript; no external libraries. -->
+  <header class="top">
+    <h1>MACBETH <span>Orchestra</span></h1>
+    <nav><a href="/cluster.html" aria-current="page">Cluster</a></nav>
+  </header>
+
+  <main>
+    <section class="panel" aria-labelledby="connect-title">
+      <h2 id="connect-title">Connection</h2>
+      <div class="row">
+        <label>API key <input id="apiKey" type="password" autocomplete="off" placeholder="mbk_..."></label>
+        <label>CLI
+          <select id="cli"><option value="kubectl">kubectl (Kubernetes)</option><option value="oc">oc (OpenShift)</option></select>
+        </label>
+        <label>Namespace <input id="namespace" value="default"></label>
+        <button id="refresh" type="button">Refresh</button>
+      </div>
+      <p id="status" class="status" role="status"></p>
+    </section>
+
+    <section class="cards" aria-label="Summary">
+      <div class="card"><span class="label">Nodes ready</span><strong id="nodesReady">-</strong></div>
+      <div class="card"><span class="label">Pods running</span><strong id="podsRunning">-</strong></div>
+      <div class="card"><span class="label">Pods total</span><strong id="podsTotal">-</strong></div>
+    </section>
+
+    <section class="panel" aria-labelledby="nodes-title">
+      <h2 id="nodes-title">Nodes</h2>
+      <table><thead><tr><th>Name</th><th>Ready</th><th>Roles</th><th>Version</th></tr></thead><tbody id="nodes"></tbody></table>
+    </section>
+
+    <section class="panel" aria-labelledby="pods-title">
+      <h2 id="pods-title">Pods</h2>
+      <table><thead><tr><th>Name</th><th>Phase</th><th>Node</th><th>Images</th><th></th></tr></thead><tbody id="pods"></tbody></table>
+    </section>
+
+    <section class="panel" aria-labelledby="apply-title">
+      <h2 id="apply-title">Apply manifest <small>(admin)</small></h2>
+      <textarea id="manifest" rows="8" spellcheck="false" placeholder="apiVersion: v1&#10;kind: Pod&#10;..."></textarea>
+      <button id="apply" type="button">Apply</button>
+    </section>
+  </main>
+
+  <script src="/dashboard/macbeth-cluster.js"></script>
+</body>
+</html>

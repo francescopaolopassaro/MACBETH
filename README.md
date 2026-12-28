@@ -206,6 +206,22 @@ New since the previous update: MQTT 3.1.1 server with TLS and mutual TLS; PBKDF2
 
 Setup wizard (done): `Macbeth.Server --setup` lets you choose memory, PostgreSQL or Redis, tests the connection, applies the EF Core migrations, creates the first admin API key (shown once, stored as a hash) and writes `macbeth.setup.json`. The connection string is encrypted with AES-GCM under a master key taken from `MACBETH_MASTER_KEY` or `master.key` in the data directory. Secret endpoints (done): `GET /api/v1/secrets` lists names, `PUT /api/v1/secrets/{name}` stores a value and `DELETE` removes it. Admin key only; values are never returned, and names are validated. Tests: 62 of 62 passing (7 storage, 33 delivery, 22 integration).
 
+Aspire AppHost (done): `src/Macbeth.Aspire.AppHost` starts a MACBETH server (MQTT 1883, HTTP 8080) and the sample client with `dotnet run --project src/Macbeth.Aspire.AppHost`. It builds; the run itself has not been checked in the Aspire dashboard yet. Tests: 62 of 62 .NET passing, 16 of 16 Rust passing.
+
+Cluster and image management in Orchestra (done, unit-tested with a fake runner): `GET /api/v1/platform/nodes?cli=kubectl|oc`, `GET /api/v1/platform/pods?namespace=...`, `POST /api/v1/platform/manifests` (apply YAML or JSON from the body), `DELETE /api/v1/platform/pods/{namespace}/{name}`, and `POST /api/v1/platform/images/push` (registry credentials read from the secret store as `user:password`, sent to `docker login --password-stdin`). The CLI is chosen from an allow-list (`kubectl` or `oc`), commands run without a shell, and names are validated. Not yet run against a real cluster or OpenShift; that needs a live environment. Tests: 69 of 69 .NET passing (7 storage, 33 delivery, 29 integration).
+
+Developer SDK (done): `Macbeth.Sdk` connects a service in a few lines: `await using var mb = await MacbethConnection.ConnectAsync("mqtt://localhost:1883", "orders");`, then `PublishAsync`, `SubscribeAsync` with MQTT wildcards, and automatic presence. Each instance publishes a retained status on `services/{service}/{instance}/status` with a heartbeat every 10 seconds; if it crashes, the last-will marks it offline. `GET /api/v1/services` lists services and their live instances.
+
+Orchestra login (done): the default account is `admin` / `admin`. The first login reports `mustChangePassword`, and the API answers 423 to every other call until the password is changed. The new password needs at least 12 characters and cannot be the default or the user name. Sessions last 8 hours and are kept in memory. Users are stored as encrypted secrets, so the changed password survives restarts. Security note: anyone who can reach the server before the change can log in with the default; keep the server on a private network until then.
+
+Dashboard theme: dark only (decided). The cluster page and the existing KPI widgets are not yet wired to the login; that is pending.
+
+Validation status (this machine):
+- `docker/docker-compose.yml`: `docker compose config` passes.
+- `k8s/macbeth.yaml`: YAML parses into 8 resources. Schema validation against a cluster was not run (no cluster here).
+- Docker images: not built, because the Docker daemon is not running on this machine.
+- Terraform under `deploy/cloud/`: not validated, because Terraform is not installed here.
+
 Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra, the `macbeth` CLI, the Aspire AppHost sample, and NuGet publishing.
 
 | Area | Status | Notes |

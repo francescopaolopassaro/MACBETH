@@ -56,6 +56,7 @@ else
 }
 
 builder.Services.AddSingleton(secrets);
+builder.Services.AddSingleton<Macbeth.Orchestra.Platform.ICommandRunner>(new Macbeth.Orchestra.Platform.ProcessCommandRunner());
 builder.Services.AddSingleton(_ => new MacbethBroker(dataDirectory, new BrokerOptions { RetentionMaxBytes = retentionBytes }));
 builder.Services.AddSingleton(new TopicAcl());
 
