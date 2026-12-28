@@ -1,0 +1,12 @@
+# Sample client image. Build from the repository root:
+#   docker build -f docker/Dockerfile.client -t macbeth/sample-client:latest .
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+COPY . .
+RUN dotnet publish src/Macbeth.Samples.Client/Macbeth.Samples.Client.csproj -c Release -o /app/publish
+
+FROM mcr.microsoft.com/dotnet/runtime:10.0 AS runtime
+WORKDIR /app
+COPY --from=build /app/publish .
+USER app
+ENTRYPOINT ["dotnet", "Macbeth.Samples.Client.dll"]

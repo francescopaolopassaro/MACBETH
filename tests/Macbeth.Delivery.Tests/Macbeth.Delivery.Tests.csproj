@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Macbeth.Delivery\Macbeth.Delivery.csproj" />
+    <ProjectReference Include="..\..\src\Macbeth.Protocol.Mqtt\Macbeth.Protocol.Mqtt.csproj" />
   </ItemGroup>
 
 </Project>

@@ -5,7 +5,7 @@ VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "src", "src", "{827E0CD3-B72D-47B6-A68D-7590B98EB39B}"
 EndProject
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Macbeth.ControlPlane.Api", "src\Macbeth.ControlPlane.Api\Macbeth.ControlPlane.Api.csproj", "{04DE102C-F64F-4F3B-A732-8E48D43D0868}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Macbeth.Orchestra", "src\Macbeth.Orchestra\Macbeth.Orchestra.csproj", "{04DE102C-F64F-4F3B-A732-8E48D43D0868}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Macbeth.Core", "src\Macbeth.Core\Macbeth.Core.csproj", "{B7A235D0-25B3-4F78-8120-7B76A5D767FD}"
 EndProject
@@ -32,6 +32,10 @@ EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Macbeth.Aspire.Client", "src\Macbeth.Aspire.Client\Macbeth.Aspire.Client.csproj", "{0B7CD07A-3B8C-43E2-BB9A-0D521F6D9105}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Macbeth.Aspire.Hosting", "src\Macbeth.Aspire.Hosting\Macbeth.Aspire.Hosting.csproj", "{3FC466C9-D1CF-4722-A5AC-06FFD916030F}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Macbeth.Iot", "src\Macbeth.Iot\Macbeth.Iot.csproj", "{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Macbeth.Services", "src\Macbeth.Services\Macbeth.Services.csproj", "{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -199,6 +203,30 @@ Global
 		{3FC466C9-D1CF-4722-A5AC-06FFD916030F}.Release|x64.Build.0 = Release|Any CPU
 		{3FC466C9-D1CF-4722-A5AC-06FFD916030F}.Release|x86.ActiveCfg = Release|Any CPU
 		{3FC466C9-D1CF-4722-A5AC-06FFD916030F}.Release|x86.Build.0 = Release|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Debug|x64.Build.0 = Debug|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Debug|x86.Build.0 = Debug|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Release|Any CPU.Build.0 = Release|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Release|x64.ActiveCfg = Release|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Release|x64.Build.0 = Release|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Release|x86.ActiveCfg = Release|Any CPU
+		{CC08F2F2-F9AC-469D-9FC4-AA2830600C6E}.Release|x86.Build.0 = Release|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Debug|x64.Build.0 = Debug|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Debug|x86.Build.0 = Debug|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Release|Any CPU.Build.0 = Release|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Release|x64.ActiveCfg = Release|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Release|x64.Build.0 = Release|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Release|x86.ActiveCfg = Release|Any CPU
+		{F4AB992E-4DCB-4CA9-8E89-7B0A282E35BC}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

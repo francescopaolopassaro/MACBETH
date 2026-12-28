@@ -1,0 +1,52 @@
+# Local stack: Redis + MACBETH server, plus the sample client under the "sample" profile.
+#   docker compose -f docker/docker-compose.yml up -d --build          # broker + Redis
+#   docker compose -f docker/docker-compose.yml --profile sample up     # also run the sample app
+name: macbeth
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  macbeth:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.server
+    image: macbeth/server:latest
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      ConnectionStrings__redis: "redis:6379"
+      Macbeth__Mqtt__Username: "${MACBETH_MQTT_USER:-}"
+      Macbeth__Mqtt__Password: "${MACBETH_MQTT_PASSWORD:-}"
+    ports:
+      - "1883:1883"   # MQTT
+      - "8080:8080"   # HTTP Control Plane
+    volumes:
+      - macbeth-data:/data
+
+  sample-client:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.client
+    image: macbeth/sample-client:latest
+    profiles: ["sample"]
+    depends_on:
+      - macbeth
+    environment:
+      ConnectionStrings__macbeth: "mqtt://macbeth:1883"
+      MACBETH_HTTP: "http://macbeth:8080"
+
+volumes:
+  redis-data:
+  macbeth-data:

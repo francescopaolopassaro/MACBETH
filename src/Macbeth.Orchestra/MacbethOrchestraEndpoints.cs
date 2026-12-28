@@ -1,0 +1,237 @@
+using System.Text;
+using Macbeth.Core;
+using Macbeth.Core.Security;
+using Macbeth.Delivery;
+using Macbeth.Protocol.Mqtt;
+using Macbeth.Storage.Log;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+
+namespace Macbeth.Orchestra;
+
+public sealed record PublishRequest(string Topic, string? Payload, string? Key, bool Retain);
+
+public sealed record CreateStreamRequest(string Name, List<RoutingRule>? Rules);
+
+public sealed record CreateQueueRequest(string Name, List<RoutingRule>? Rules, int? MaxDeliveries, int? LeaseSeconds);
+
+public sealed record CommitRequest(string Group, long NextOffset);
+
+public sealed record SeekRequest(string Group, long TimestampMs);
+
+public sealed record AckRequest(string Token);
+
+public sealed record NackRequest(string Token, int DelaySeconds);
+
+public sealed record AclRequest(string User, AclAction Action, string TopicFilter, bool Allow);
+
+/// <summary>
+/// HTTP Control Plane for MACBETH, mapped with <c>app.MapMacbethOrchestra()</c>.
+/// Payloads are UTF-8 text in this version; binary payloads will use base64 in a later release.
+/// </summary>
+public static class MacbethOrchestraEndpoints
+{
+    public static IEndpointRouteBuilder MapMacbethOrchestra(this IEndpointRouteBuilder app, string prefix = "/api/v1")
+    {
+        var api = app.MapGroup(prefix);
+
+        api.MapGet("/health", (MacbethBroker broker) => Safe(() => Results.Ok(new
+        {
+            status = "ok",
+            logNextOffset = broker.Log.NextOffset,
+            streams = broker.ListStreams(),
+            queues = broker.ListQueues(),
+        })));
+
+        api.MapGet("/metrics", (MacbethBroker broker, MqttServer? mqtt) => Results.Text(BuildMetrics(broker, mqtt), "text/plain; version=0.0.4"));
+
+        // ---- messages ----
+        api.MapPost("/messages", (MacbethBroker broker, PublishRequest request) => Safe(() =>
+        {
+            var envelope = new MessageEnvelope(
+                request.Topic,
+                Encoding.UTF8.GetBytes(request.Payload ?? string.Empty),
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                request.Key);
+            var offset = broker.Publish(envelope, request.Retain);
+            return Results.Accepted(value: new { offset });
+        }));
+
+        api.MapGet("/retained", (MacbethBroker broker, string? filter) => Safe(() =>
+            Results.Ok(broker.GetRetained(filter ?? "#").Select(MapEnvelope))));
+
+        // ---- streams ----
+        api.MapPost("/streams", (MacbethBroker broker, CreateStreamRequest request) => Safe(() =>
+        {
+            broker.CreateStream(request.Name, request.Rules);
+            return Results.Created($"{prefix}/streams/{request.Name}", new { request.Name });
+        }));
+
+        api.MapGet("/streams", (MacbethBroker broker) => Safe(() => Results.Ok(broker.ListStreams())));
+
+        api.MapGet("/streams/{name}/read", (MacbethBroker broker, string name, string group, int? max) => Safe(() =>
+        {
+            var stream = broker.GetStream(name) ?? throw new KeyNotFoundException($"Stream '{name}' does not exist.");
+            var batch = stream.Read(group, max ?? 100);
+            return Results.Ok(new { records = batch.Records.Select(MapRecord), nextOffset = batch.NextOffset });
+        }));
+
+        api.MapPost("/streams/{name}/commit", (MacbethBroker broker, string name, CommitRequest request) => Safe(() =>
+        {
+            var stream = broker.GetStream(name) ?? throw new KeyNotFoundException($"Stream '{name}' does not exist.");
+            stream.Commit(request.Group, request.NextOffset);
+            return Results.Ok(new { committed = request.NextOffset });
+        }));
+
+        api.MapPost("/streams/{name}/seek", (MacbethBroker broker, string name, SeekRequest request) => Safe(() =>
+        {
+            var stream = broker.GetStream(name) ?? throw new KeyNotFoundException($"Stream '{name}' does not exist.");
+            return Results.Ok(new { offset = stream.SeekToTimestamp(request.Group, request.TimestampMs) });
+        }));
+
+        // ---- queues ----
+        api.MapPost("/queues", (MacbethBroker broker, CreateQueueRequest request) => Safe(() =>
+        {
+            var options = new QueueOptions
+            {
+                MaxDeliveries = request.MaxDeliveries ?? 5,
+                DefaultLeaseDuration = TimeSpan.FromSeconds(request.LeaseSeconds ?? 30),
+            };
+            broker.CreateQueue(request.Name, request.Rules, options);
+            return Results.Created($"{prefix}/queues/{request.Name}", new { request.Name });
+        }));
+
+        api.MapGet("/queues", (MacbethBroker broker) => Safe(() => Results.Ok(broker.ListQueues())));
+
+        api.MapGet("/queues/{name}/stats", (MacbethBroker broker, string name) => Safe(() =>
+        {
+            var queue = broker.GetQueue(name) ?? throw new KeyNotFoundException($"Queue '{name}' does not exist.");
+            return Results.Ok(queue.Stats());
+        }));
+
+        api.MapPost("/queues/{name}/dequeue", (MacbethBroker broker, string name, int? max, int? leaseSeconds) => Safe(() =>
+        {
+            var queue = broker.GetQueue(name) ?? throw new KeyNotFoundException($"Queue '{name}' does not exist.");
+            var leases = queue.Dequeue(max ?? 1, leaseSeconds.HasValue ? TimeSpan.FromSeconds(leaseSeconds.Value) : null);
+            return Results.Ok(leases.Select(l => new
+            {
+                token = l.Token,
+                offset = l.Offset,
+                topic = l.Message.Topic,
+                payload = Encoding.UTF8.GetString(l.Message.Payload.Span),
+                key = l.Message.Key,
+                attempt = l.Attempt,
+                expiresAtMs = l.ExpiresAtMs,
+            }));
+        }));
+
+        api.MapPost("/queues/{name}/ack", (MacbethBroker broker, string name, AckRequest request) => Safe(() =>
+        {
+            var queue = broker.GetQueue(name) ?? throw new KeyNotFoundException($"Queue '{name}' does not exist.");
+            return Results.Ok(new { acked = queue.Ack(request.Token) });
+        }));
+
+        api.MapPost("/queues/{name}/nack", (MacbethBroker broker, string name, NackRequest request) => Safe(() =>
+        {
+            var queue = broker.GetQueue(name) ?? throw new KeyNotFoundException($"Queue '{name}' does not exist.");
+            return Results.Ok(new { nacked = queue.Nack(request.Token, TimeSpan.FromSeconds(Math.Max(0, request.DelaySeconds))) });
+        }));
+
+        api.MapGet("/queues/{name}/dlq", (MacbethBroker broker, string name, long? from, int? max) => Safe(() =>
+            Results.Ok(broker.ReadDeadLetters(name, from ?? 0, max ?? 100).Select(MapRecord))));
+
+        api.MapPost("/queues/{name}/dlq/replay", (MacbethBroker broker, string name, int? max) => Safe(() =>
+            Results.Ok(new { replayed = broker.ReplayDeadLetters(name, max ?? 1000) })));
+
+        // ---- ACL ----
+        api.MapGet("/acl", (TopicAcl acl) => Results.Ok(acl.List()));
+
+        api.MapPost("/acl", (TopicAcl acl, AclRequest request) => Safe(() =>
+        {
+            acl.Add(new AclRule(request.User, request.Action, request.TopicFilter, request.Allow));
+            return Results.Created($"{prefix}/acl", new { request.User, request.Action, request.TopicFilter });
+        }));
+
+        api.MapDelete("/acl", (TopicAcl acl, string user, AclAction action, string topicFilter) =>
+            Results.Ok(new { removed = acl.Remove(user, action, topicFilter) }));
+
+        // ---- maintenance ----
+        api.MapPost("/admin/maintenance", (MacbethBroker broker) => Safe(() =>
+        {
+            var reclaimed = broker.ReclaimExpiredLeases();
+            var removed = broker.ApplyRetention();
+            return Results.Ok(new { reclaimedLeases = reclaimed, segmentsRemoved = removed });
+        }));
+
+        return app;
+    }
+
+    private static IResult Safe(Func<IResult> action)
+    {
+        try
+        {
+            return action();
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return Results.NotFound(new { error = ex.Message });
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+        catch (ObjectDisposedException)
+        {
+            return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+        }
+    }
+
+    private static object MapRecord(LogRecord record) => new
+    {
+        offset = record.Offset,
+        topic = record.Envelope.Topic,
+        key = record.Envelope.Key,
+        timestampMs = record.Envelope.TimestampMs,
+        payload = Encoding.UTF8.GetString(record.Envelope.Payload.Span),
+    };
+
+    private static object MapEnvelope(MessageEnvelope envelope) => new
+    {
+        topic = envelope.Topic,
+        key = envelope.Key,
+        timestampMs = envelope.TimestampMs,
+        payload = Encoding.UTF8.GetString(envelope.Payload.Span),
+    };
+
+    private static string BuildMetrics(MacbethBroker broker, MqttServer? mqtt)
+    {
+        var sb = new StringBuilder();
+        sb.Append("# TYPE macbeth_log_next_offset gauge\n");
+        sb.Append("macbeth_log_next_offset ").Append(broker.Log.NextOffset).Append('\n');
+        sb.Append("# TYPE macbeth_streams gauge\n");
+        sb.Append("macbeth_streams ").Append(broker.ListStreams().Count).Append('\n');
+
+        foreach (var name in broker.ListQueues())
+        {
+            var queue = broker.GetQueue(name);
+            if (queue is null)
+            {
+                continue;
+            }
+
+            var stats = queue.Stats();
+            sb.Append("macbeth_queue_ready{queue=\"").Append(name).Append("\"} ").Append(stats.Ready).Append('\n');
+            sb.Append("macbeth_queue_inflight{queue=\"").Append(name).Append("\"} ").Append(stats.InFlight).Append('\n');
+            sb.Append("macbeth_queue_delayed{queue=\"").Append(name).Append("\"} ").Append(stats.Delayed).Append('\n');
+            sb.Append("macbeth_queue_watermark{queue=\"").Append(name).Append("\"} ").Append(stats.Watermark).Append('\n');
+        }
+
+        if (mqtt is not null)
+        {
+            sb.Append("macbeth_mqtt_sessions ").Append(mqtt.ActiveSessions).Append('\n');
+        }
+
+        return sb.ToString();
+    }
+}

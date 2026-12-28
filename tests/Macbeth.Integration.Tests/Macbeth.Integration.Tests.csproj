@@ -1,13 +1,22 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
   </PropertyGroup>
 
   <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <PropertyGroup>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="coverlet.collector" Version="6.0.4" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.3" />
@@ -15,11 +24,12 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Using Include="Xunit" />
-  </ItemGroup>
-
-  <ItemGroup>
     <ProjectReference Include="..\..\src\Macbeth.Server\Macbeth.Server.csproj" />
+    <ProjectReference Include="..\..\src\Macbeth.Protocol.Mqtt\Macbeth.Protocol.Mqtt.csproj" />
+    <ProjectReference Include="..\..\src\Macbeth.Orchestra\Macbeth.Orchestra.csproj" />
+    <ProjectReference Include="..\..\src\Macbeth.Iot\Macbeth.Iot.csproj" />
+    <ProjectReference Include="..\..\src\Macbeth.Services\Macbeth.Services.csproj" />
+    <ProjectReference Include="..\..\src\Macbeth.State.Redis\Macbeth.State.Redis.csproj" />
   </ItemGroup>
 
 </Project>

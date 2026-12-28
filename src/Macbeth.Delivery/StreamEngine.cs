@@ -1,0 +1,143 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
+using Macbeth.Storage.Log;
+
+namespace Macbeth.Delivery;
+
+/// <summary>A batch returned by <see cref="StreamEngine.Read"/>. Commit <see cref="NextOffset"/> to advance the group.</summary>
+public sealed record StreamBatch(IReadOnlyList<LogRecord> Records, long NextOffset);
+
+/// <summary>
+/// Kafka-style stream semantics over a partition log.
+/// Reading never mutates the log. Each consumer group owns a committed offset that is persisted atomically.
+/// </summary>
+public sealed partial class StreamEngine
+{
+    private const int ScanBatchSize = 256;
+
+    private readonly PartitionLog _log;
+    private readonly string _stateDirectory;
+    private readonly object _gate = new();
+
+    public StreamEngine(string name, PartitionLog log, string stateDirectory, IReadOnlyList<RoutingRule>? rules = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        _log = log ?? throw new ArgumentNullException(nameof(log));
+        _stateDirectory = stateDirectory ?? throw new ArgumentNullException(nameof(stateDirectory));
+        Name = name;
+        Rules = rules ?? [];
+        Directory.CreateDirectory(_stateDirectory);
+    }
+
+    public string Name { get; }
+
+    public IReadOnlyList<RoutingRule> Rules { get; }
+
+    /// <summary>Reads up to <paramref name="maxCount"/> matching records after the group's committed offset.</summary>
+    public StreamBatch Read(string group, int maxCount)
+    {
+        ValidateGroup(group);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxCount);
+
+        lock (_gate)
+        {
+            var cursor = GetCommittedUnlocked(group);
+            var records = new List<LogRecord>();
+
+            while (records.Count < maxCount)
+            {
+                var batch = _log.Read(cursor, ScanBatchSize);
+                if (batch.Count == 0)
+                {
+                    break;
+                }
+
+                foreach (var record in batch)
+                {
+                    cursor = record.Offset + 1;
+                    if (!RoutingRule.AnyMatches(Rules, record.Envelope.Topic))
+                    {
+                        continue;
+                    }
+
+                    records.Add(record);
+                    if (records.Count == maxCount)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            return new StreamBatch(records, cursor);
+        }
+    }
+
+    /// <summary>Returns the committed offset of a group, or the earliest offset when the group has never committed.</summary>
+    public long GetCommitted(string group)
+    {
+        ValidateGroup(group);
+        lock (_gate)
+        {
+            return GetCommittedUnlocked(group);
+        }
+    }
+
+    /// <summary>Persists the group's next offset atomically (write temp file, flush, rename).</summary>
+    public void Commit(string group, long nextOffset)
+    {
+        ValidateGroup(group);
+        ArgumentOutOfRangeException.ThrowIfNegative(nextOffset);
+
+        lock (_gate)
+        {
+            var path = OffsetPath(group);
+            var temp = path + ".tmp";
+            using (var fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(fs))
+            {
+                writer.Write(nextOffset.ToString(CultureInfo.InvariantCulture));
+                writer.Flush();
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(temp, path, overwrite: true);
+        }
+    }
+
+    /// <summary>Moves the group to the first record at or after <paramref name="timestampMs"/>.</summary>
+    public long SeekToTimestamp(string group, long timestampMs)
+    {
+        ValidateGroup(group);
+        lock (_gate)
+        {
+            var offset = _log.FindOffsetByTimestamp(timestampMs) ?? _log.NextOffset;
+            Commit(group, offset);
+            return offset;
+        }
+    }
+
+    private long GetCommittedUnlocked(string group)
+    {
+        var path = OffsetPath(group);
+        if (!File.Exists(path))
+        {
+            return _log.EarliestOffset;
+        }
+
+        var text = File.ReadAllText(path).Trim();
+        return long.Parse(text, NumberStyles.None, CultureInfo.InvariantCulture);
+    }
+
+    private string OffsetPath(string group) => Path.Combine(_stateDirectory, group + ".offset");
+
+    private static void ValidateGroup(string group)
+    {
+        if (group is null || !GroupNamePattern().IsMatch(group))
+        {
+            throw new ArgumentException("Consumer group names must be 1-128 characters: letters, digits, '.', '_' or '-', starting with a letter or digit.", nameof(group));
+        }
+    }
+
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+    private static partial Regex GroupNamePattern();
+}

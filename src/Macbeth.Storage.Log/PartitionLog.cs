@@ -52,7 +52,10 @@ public sealed class PartitionLog : IDisposable
     }
 
     /// <summary>Appends an envelope and returns the offset assigned to it.</summary>
-    public long Append(MessageEnvelope envelope)
+    public long Append(MessageEnvelope envelope) => AppendInternal(envelope, preservedOffset: null);
+
+    /// <summary>Appends with an explicit offset (used by compaction). The offset must not be below <see cref="NextOffset"/>.</summary>
+    private long AppendInternal(MessageEnvelope envelope, long? preservedOffset)
     {
         ArgumentNullException.ThrowIfNull(envelope);
         if (!TopicMatcher.IsValidTopicName(envelope.Topic))
@@ -79,14 +82,19 @@ public sealed class PartitionLog : IDisposable
         {
             ThrowIfDisposed();
 
+            if (preservedOffset is long po && po < _nextOffset)
+            {
+                throw new ArgumentOutOfRangeException(nameof(preservedOffset), "Preserved offset is below the next offset.");
+            }
+
             var active = _segments[^1];
+            var offset = preservedOffset ?? _nextOffset;
             if (active.Size > 0 && active.Size + frameLength > _options.SegmentMaxBytes)
             {
-                RollSegment(_nextOffset);
+                RollSegment(offset);
                 active = _segments[^1];
             }
 
-            var offset = _nextOffset;
             var frame = ArrayPool<byte>.Shared.Rent(frameLength);
             try
             {
@@ -127,7 +135,7 @@ public sealed class PartitionLog : IDisposable
 
             active.Size += frameLength;
             active.NextOffset = offset + 1;
-            _nextOffset = offset + 1;
+            _nextOffset = Math.Max(_nextOffset, offset + 1);
             return offset;
         }
     }
@@ -192,6 +200,99 @@ public sealed class PartitionLog : IDisposable
             }
 
             offset = batch[^1].Offset + 1;
+        }
+    }
+
+    /// <summary>
+    /// Log compaction by key: keeps only the latest record per key, removes keys whose latest record is a
+    /// tombstone (empty payload), and keeps every record without a key. Offsets are preserved.
+    /// The new log is built in a sibling directory and swapped in; a crash leaves <c>.compacting</c> or
+    /// <c>.old</c> siblings that must be inspected manually before the original is removed.
+    /// </summary>
+    public void Compact()
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+
+            var all = Read(0, int.MaxValue);
+            var latest = new Dictionary<string, long>(StringComparer.Ordinal);
+            foreach (var record in all)
+            {
+                if (record.Envelope.Key is { } key)
+                {
+                    latest[key] = record.Offset;
+                }
+            }
+
+            var survivors = all.Where(r =>
+                r.Envelope.Key is null ||
+                (latest[r.Envelope.Key] == r.Offset && r.Envelope.Payload.Length > 0));
+
+            var tempDirectory = _directory + ".compacting";
+            if (Directory.Exists(tempDirectory))
+            {
+                Directory.Delete(tempDirectory, recursive: true);
+            }
+
+            var nextOffset = _nextOffset;
+            using (var temp = new PartitionLog(tempDirectory, _options))
+            {
+                foreach (var record in survivors)
+                {
+                    temp.AppendInternal(record.Envelope, record.Offset);
+                }
+
+                temp.EnsureNextOffset(nextOffset);
+            }
+
+            _active?.Dispose();
+            _active = null;
+            _segments.Clear();
+
+            var oldDirectory = _directory + ".old";
+            if (Directory.Exists(oldDirectory))
+            {
+                Directory.Delete(oldDirectory, recursive: true);
+            }
+
+            Directory.Move(_directory, oldDirectory);
+            Directory.Move(tempDirectory, _directory);
+            Directory.Delete(oldDirectory, recursive: true);
+
+            Recover();
+        }
+    }
+
+    /// <summary>
+    /// Retention by size: deletes the oldest whole segments while the total size exceeds
+    /// <paramref name="maxTotalBytes"/>. The active segment is never deleted. Returns the number of segments removed.
+    /// </summary>
+    public int ApplyRetention(long maxTotalBytes)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+
+            var removed = 0;
+            while (_segments.Count > 1 && _segments.Sum(s => s.Size) > maxTotalBytes)
+            {
+                var oldest = _segments[0];
+                _segments.RemoveAt(0);
+                File.Delete(oldest.Path);
+                removed++;
+            }
+
+            return removed;
+        }
+    }
+
+    private void EnsureNextOffset(long nextOffset)
+    {
+        if (nextOffset > _nextOffset)
+        {
+            RollSegment(nextOffset);
+            _nextOffset = nextOffset;
         }
     }
 
@@ -291,7 +392,8 @@ public sealed class PartitionLog : IDisposable
                     break;
                 }
 
-                if (record.Offset != expected)
+                // Offsets must be strictly increasing; gaps are allowed (left behind by compaction).
+                if (record.Offset < expected)
                 {
                     break;
                 }
@@ -303,7 +405,7 @@ public sealed class PartitionLog : IDisposable
                 }
 
                 pos += HeaderLength + bodyLength;
-                expected++;
+                expected = record.Offset + 1;
             }
 
             validEnd = pos;

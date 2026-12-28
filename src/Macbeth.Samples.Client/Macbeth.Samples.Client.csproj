@@ -3,6 +3,12 @@
   <ItemGroup>
     <ProjectReference Include="..\Macbeth.Core\Macbeth.Core.csproj" />
     <ProjectReference Include="..\Macbeth.Delivery\Macbeth.Delivery.csproj" />
+    <ProjectReference Include="..\Macbeth.Protocol.Mqtt\Macbeth.Protocol.Mqtt.csproj" />
+    <ProjectReference Include="..\Macbeth.Aspire.Client\Macbeth.Aspire.Client.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.1" />
   </ItemGroup>
 
   <PropertyGroup>

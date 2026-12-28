@@ -101,7 +101,7 @@ These principles are binding for every change. Reviewers should reject changes t
           │ compaction           │        │ offset snapshots     │
           └─────────────────────┘        └─────────────────────┘
 
-          ControlPlane.Api (health, metrics, topics, ACL, DLQ inspect/replay, stream seek)
+          Orchestra (health, metrics, topics, ACL, DLQ inspect/replay, stream seek)
           Server (host that runs MQTT listener + ControlPlane + reconciler / retry / compactor)
 ```
 
@@ -151,7 +151,7 @@ MACBETH/
 │   ├── Macbeth.Delivery/           StreamEngine, QueueLeaseEngine, routing (planned: implementation)
 │   ├── Macbeth.State.Redis/        Presence, dedup, rate limit, shadow, snapshots (planned)
 │   ├── Macbeth.Protocol.Mqtt/      MQTT listener and client adapter (planned)
-│   ├── Macbeth.ControlPlane.Api/   Minimal API: health, metrics, topics, ACL, DLQ, seek (scaffold)
+│   ├── Macbeth.Orchestra/   Minimal API: health, metrics, topics, ACL, DLQ, seek (scaffold)
 │   │   └── wwwroot/dashboard/      Vanilla JS / CSS dashboard UI library for MACBETH
 │   ├── Macbeth.Server/             Worker host: MQTT + ControlPlane + background services (scaffold)
 │   ├── Macbeth.Samples.Client/     Sample .NET app: publisher, stream consumer, queue workers, DLQ test (scaffold)
@@ -181,7 +181,7 @@ Last updated: **2026-12-28**.
 | `Macbeth.Delivery`: StreamEngine, QueueLeaseEngine | Not started | Project exists and is empty. |
 | `Macbeth.State.Redis` | Not started | Project exists and is empty. |
 | `Macbeth.Protocol.Mqtt` | Not started | Project exists and is empty. |
-| `Macbeth.ControlPlane.Api` | Scaffold | Web template only. |
+| `Macbeth.Orchestra` | Scaffold | Web template only. |
 | `Macbeth.Server` | Scaffold | Worker template only. |
 | `Macbeth.Samples.Client` | Scaffold | Console template only. |
 | `Macbeth.Aspire.Hosting` | Done (first version) | `AddMacbethServer` creates a container resource with `mqtt` (1883) and `http` (8080) endpoints. Not yet exercised in an AppHost. |
@@ -305,7 +305,7 @@ Limitation: the client does not yet publish or subscribe. Those calls arrive wit
 
 ## 8. Dashboard UI library (vanilla JS / CSS)
 
-The dashboard UI is **vanilla JavaScript and CSS, with no framework and no external dependencies**. The files are in `src/Macbeth.ControlPlane.Api/wwwroot/dashboard/`:
+The dashboard UI is **vanilla JavaScript and CSS, with no framework and no external dependencies**. The files are in `src/Macbeth.Orchestra/wwwroot/dashboard/`:
 
 | File | Purpose |
 |---|---|

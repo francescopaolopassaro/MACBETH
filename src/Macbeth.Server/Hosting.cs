@@ -1,0 +1,50 @@
+using Macbeth.Delivery;
+using Macbeth.Protocol.Mqtt;
+using Microsoft.Extensions.Hosting;
+
+namespace Macbeth.Server;
+
+/// <summary>Starts and stops the MQTT listener with the host.</summary>
+internal sealed class MqttHostedService(MqttServer server) : IHostedService
+{
+    public Task StartAsync(CancellationToken cancellationToken) => server.StartAsync(cancellationToken);
+
+    public Task StopAsync(CancellationToken cancellationToken) => server.StopAsync();
+}
+
+/// <summary>Background maintenance: reclaims expired leases every second and applies compaction and retention periodically.</summary>
+internal sealed class MaintenanceService(MacbethBroker broker) : BackgroundService
+{
+    private static readonly TimeSpan RetentionInterval = TimeSpan.FromMinutes(10);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var reclaimTimer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        using var retentionTimer = new PeriodicTimer(RetentionInterval);
+
+        var reclaim = Task.Run(async () =>
+        {
+            while (await reclaimTimer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
+            {
+                broker.ReclaimExpiredLeases();
+            }
+        }, stoppingToken);
+
+        var retention = Task.Run(async () =>
+        {
+            while (await retentionTimer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
+            {
+                broker.ApplyRetention();
+            }
+        }, stoppingToken);
+
+        try
+        {
+            await Task.WhenAll(reclaim, retention).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // normal shutdown
+        }
+    }
+}
