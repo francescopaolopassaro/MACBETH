@@ -42,6 +42,22 @@ foreach (var lease in await queue.DequeueAsync("orders", max: 10))
 <tr><td><code>GET /api/v1/queues/{name}/stats</code></td><td>Ready, leased and done counts (reader).</td></tr>
 <tr><td><code>GET /api/v1/queues/{name}/dlq</code>, <code>POST .../dlq/replay</code></td><td>Inspect and replay dead letters.</td></tr>
 </table>
+<h2>Overflow when a target is saturated</h2>
+<p>Between services, do not rate limit: when a target is near saturation, buffer the work in a queue. <code>SpillingPublisher</code> publishes with retry and, if the target stays unavailable, moves the message to an overflow queue instead of dropping it. The overflow is bounded (<code>maxSpilled</code>): when it is full, the call throws so the producer can slow down.</p>
+<pre>var publisher = new SpillingPublisher(
+    send: (topic, bytes, ct) =&gt; connection.PublishAsync(topic, bytes, cancellationToken: ct),
+    spill: (topic, bytes, ct) =&gt; queue.EnqueueAsync(topic, bytes, cancellationToken: ct),
+    maxSpilled: 10_000);
+
+bool direct = await publisher.PublishAsync("orders/created", bytes);  // false means it went to the overflow</pre>
+<h2>Draining the overflow</h2>
+<p><code>OverflowDrainer</code> reads the overflow queue and delivers each message to the real target. A message is acked only after delivery succeeds. If delivery fails, it is nacked with a delay, so it comes back later and is not lost.</p>
+<pre>var drainer = new OverflowDrainer(queue, "overflow",
+    deliver: (topic, bytes, ct) =&gt; connection.PublishAsync(topic, bytes, cancellationToken: ct),
+    publisher: publisher);   // optional: keeps the publisher count in step
+
+await drainer.RunAsync(batch: 50, idle: TimeSpan.FromSeconds(1), ct: stopToken);</pre>
+<p>Stop it with its cancellation token. A message being handled when the token fires is not acked: its lease expires and it is delivered again, which is why delivery is at least once.</p>
 <h2>Limits</h2>
 <ul>
 <li>Delivery is at least once: a worker must be safe to run the same message twice.</li>

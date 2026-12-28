@@ -70,7 +70,7 @@ The full list is in `docs/manual/`.
 - Tenants: pass `tenant:` to `MacbethConnection.ConnectAsync`. Topics and presence are scoped under `tenants/{tenant}/...`.
 - Bulk writes: `PublishManyAsync(messages, maxInFlight)` keeps a fixed number of publishes in flight.
 - Retry: `RetryPolicy.ExecuteAsync` (exponential backoff with jitter, transient errors only).
-- Rate limit: `RateLimiter` paces one client's outbound calls. Between services, prefer a queue when a target is near saturation.
+- Rate limit: `RateLimiter` paces one client's outbound calls. Between services, use `SpillingPublisher` (retry, then a bounded overflow queue) when a target is near saturation, and run `OverflowDrainer.RunAsync` to deliver the overflow later.
 
 ## Rust server (line protocol, not MQTT)
 

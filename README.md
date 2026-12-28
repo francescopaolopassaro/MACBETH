@@ -191,7 +191,7 @@ MACBETH/
 └── tests/
     ├── Macbeth.Storage.Tests/      Log, recovery, CRC, segment roll (7 tests passing)
     ├── Macbeth.Delivery.Tests/     Broker, queues, streams, topic matcher (33 tests passing)
-    └── Macbeth.Integration.Tests/  End-to-end tests: MQTT, HTTP API, login, secrets, platform, SDK, logs (44 tests passing)
+    └── Macbeth.Integration.Tests/  End-to-end tests: MQTT, HTTP API, login, secrets, platform, SDK, logs (48 tests passing)
 ```
 
 Rule: **dependencies point downward.** `Core` depends on nothing. `Storage.Log` and `State.Redis` depend on `Core`. `Delivery` depends on `Core` and `Storage.Log`. Protocol and ControlPlane depend on `Delivery`. Only `Server` and the samples compose everything.
@@ -218,7 +218,7 @@ Dashboard theme: dark only (decided). The cluster page and the existing KPI widg
 
 Multi-pod logs (done): `GET /api/v1/platform/logs` streams the logs of every pod and container matching a label selector, as server-sent events, and the cluster page has a log panel. Attribution: the behaviour was studied from the MIT-licensed Lens extension `andrea-falco/lens-multi-pod-logs`; the implementation is MACBETH's own. Not yet run against a live cluster.
 
-Rust parity (rule: updated at every step): `macbeth-core` has tenant scoping and the work queue engine (leases, ack, nack, dead letters, replay), with the same rules as .NET. Rust tests: 27 of 27 passing (core 21, log 3, server 3). `macbeth-core` also has retry backoff and a token-bucket rate limiter. The `macbeth-server` line protocol (PUB, READ) works with the .NET `MacbethRustClient`. Still missing in Rust: retry and rate limit wired into a client, queue and stream network API, bulk publish, state services, auth, TLS, and MQTT on the server.
+Rust parity (rule: updated at every step): `macbeth-core` has tenant scoping and the work queue engine (leases, ack, nack, dead letters, replay), with the same rules as .NET. Rust tests: 31 of 31 passing (core 25, log 3, server 3). `macbeth-core` also has retry backoff, a token-bucket rate limiter and a bounded overflow publisher (`spill`). The `macbeth-server` line protocol (PUB, READ) works with the .NET `MacbethRustClient`. Still missing in Rust: retry and rate limit wired into a client, queue and stream network API, bulk publish, state services, auth, TLS, and MQTT on the server.
 
 Validation status (this machine):
 - `docker/docker-compose.yml`: `docker compose config` passes.
@@ -262,6 +262,7 @@ Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra, 
 - [x] Bulk publish progress: `PublishManyAsync` reports percent, done, failed, elapsed and remaining time through `IProgress<BulkProgress>`.
 - [x] SDK retry (`RetryPolicy`, exponential backoff with jitter) and per-client pacing (`RateLimiter`, token bucket). Between services the answer is a queue, not a rate limit.
 - [x] Rust server interop: `MacbethRustClient` (.NET) talks to `macbeth-server` over its line protocol (PING, PUB, READ). Tested against the real binary. Manual: docs/manual/rust-server.html.
+- [x] SDK overflow: `SpillingPublisher` retries, then moves messages to a bounded overflow queue instead of dropping them. Drain worker `OverflowDrainer`: acks after delivery, nacks with delay on failure.
 - [x] SDK queue client `MacbethQueueClient` (enqueue, dequeue, ack, nack, stats, DLQ replay), tested end-to-end.
 - [ ] Routing: exchanges (direct, topic, fanout) and routing keys with wildcards.
 - [ ] Durable state for leases and offsets (must survive `kill -9`).
