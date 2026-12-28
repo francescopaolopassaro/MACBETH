@@ -190,8 +190,8 @@ MACBETH/
 │   └── Macbeth.Aspire.Client/      Application extensions: AddMacbethClient(...), health check
 └── tests/
     ├── Macbeth.Storage.Tests/      Log, recovery, CRC, segment roll (7 tests passing)
-    ├── Macbeth.Delivery.Tests/     Broker, queues, streams, topic matcher (33 tests passing)
-    └── Macbeth.Integration.Tests/  End-to-end tests: MQTT, HTTP API, login, secrets, platform, SDK, logs (48 tests passing)
+    ├── Macbeth.Delivery.Tests/     Broker, queues, streams, topic matcher (36 tests passing)
+    └── Macbeth.Integration.Tests/  End-to-end tests: MQTT, HTTP API, login, secrets, platform, SDK, logs, tenant ACL, Rust server interop (51 tests passing)
 ```
 
 Rule: **dependencies point downward.** `Core` depends on nothing. `Storage.Log` and `State.Redis` depend on `Core`. `Delivery` depends on `Core` and `Storage.Log`. Protocol and ControlPlane depend on `Delivery`. Only `Server` and the samples compose everything.
@@ -218,7 +218,7 @@ Dashboard theme: dark only (decided). The cluster page and the existing KPI widg
 
 Multi-pod logs (done): `GET /api/v1/platform/logs` streams the logs of every pod and container matching a label selector, as server-sent events, and the cluster page has a log panel. Attribution: the behaviour was studied from the MIT-licensed Lens extension `andrea-falco/lens-multi-pod-logs`; the implementation is MACBETH's own. Not yet run against a live cluster.
 
-Rust parity (rule: updated at every step): `macbeth-core` has tenant scoping and the work queue engine (leases, ack, nack, dead letters, replay), with the same rules as .NET. Rust tests: 31 of 31 passing (core 25, log 3, server 3). `macbeth-core` also has retry backoff, a token-bucket rate limiter and a bounded overflow publisher (`spill`). The `macbeth-server` line protocol (PUB, READ) works with the .NET `MacbethRustClient`. Still missing in Rust: retry and rate limit wired into a client, queue and stream network API, bulk publish, state services, auth, TLS, and MQTT on the server.
+Rust parity (rule: updated at every step): `macbeth-core` has tenant scoping and the work queue engine (leases, ack, nack, dead letters, replay), with the same rules as .NET. Rust tests: 36 of 36 passing (core 27, log 3, server 4 unit + 2 interop against the real binary). `macbeth-client` (Rust client for the server queues, retry and overflow) is built and tested. .NET: 94 of 94 passing (storage 7, delivery 36, integration 51). `macbeth-core` also has retry backoff, a token-bucket rate limiter and a bounded overflow publisher (`spill`). The `macbeth-server` line protocol (PUB, READ, and work queues QCREATE/QPUB/QDEQ/QACK/QNACK/QSTATS/QREPLAY, in memory) works with the .NET `MacbethRustClient`, tested against the real binary. Still missing in Rust: stream network API, bulk publish with progress, state services, auth, TLS, MQTT on the server.
 
 Validation status (this machine):
 - `docker/docker-compose.yml`: `docker compose config` passes.
@@ -235,17 +235,17 @@ Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra, 
 | `Macbeth.Storage.Log`: segmented log, recovery, CRC-32C | Done | Append, read by offset, segment roll, torn-tail truncation, linear timestamp lookup. Tested (7 tests). |
 | `Macbeth.Storage.Log`: persistent `.idx` / `.tidx` | Not started | Sparse index is rebuilt in memory on open. Time lookup is a linear scan. |
 | `Macbeth.Storage.Log`: compaction and retention | Not started | |
-| `Macbeth.Delivery`: StreamEngine, QueueLeaseEngine | Not started | Project exists and is empty. |
-| `Macbeth.State.Redis` | Not started | Project exists and is empty. |
-| `Macbeth.Protocol.Mqtt` | Not started | Project exists and is empty. |
-| `Macbeth.Orchestra` | Scaffold | Web template only. |
-| `Macbeth.Server` | Scaffold | Worker template only. |
+| `Macbeth.Delivery`: StreamEngine, QueueLeaseEngine | Done | Queues: leases, ack, nack, reclaim, DLQ, replay, TTL, dead-letter exchange. Streams: consumer groups, commit, seek. 35 tests. Consumer groups persist their offsets across restarts (tested), and expose lag and listing. |
+| `Macbeth.State.Redis` | Done (in-memory and Redis) | Presence, dedup, rate limit, device shadow. Redis implementation written; not yet run against a live Redis. |
+| `Macbeth.Protocol.Mqtt` | Done | MQTT 3.1.1 server and client: QoS 0/1/2, retained messages, last will, username and password, ACL, optional TLS. Tested end to end. |
+| `Macbeth.Orchestra` | Done | Admin API, login and users, secrets, platform (nodes, pods, images, logs), services, cluster UI. Tested. |
+| `Macbeth.Server` | Done | Host for MQTT, Orchestra API, state services and maintenance; setup wizard. |
 | `Macbeth.Samples.Client` | Scaffold | Console template only. |
 | `Macbeth.Aspire.Hosting` | Done (first version) | `AddMacbethServer` creates a container resource with `mqtt` (1883) and `http` (8080) endpoints. Not yet exercised in an AppHost. |
 | `Macbeth.Aspire.Client` | Done (first version) | `AddMacbethClient` binds options from a connection string and adds a TCP health check. Does not connect to the broker yet. |
-| Docker images and compose | Not started | `docker/` is empty. |
-| Rust libraries (MIT) | Not started | See section 9. |
-| Integration tests | Not started | |
+| Docker images and compose | Written, not built | `docker/` has Dockerfile.server, Dockerfile.client and docker-compose.yml. Images not built: no Docker daemon was available. |
+| Rust libraries (MIT) | In progress | `macbeth-core`, `macbeth-log`, `macbeth-client`, `macbeth-server`. See section 9. |
+| Integration tests | Done | 51 tests, end to end, including the Rust server interop. |
 
 ---
 
@@ -262,6 +262,8 @@ Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra, 
 - [x] Bulk publish progress: `PublishManyAsync` reports percent, done, failed, elapsed and remaining time through `IProgress<BulkProgress>`.
 - [x] SDK retry (`RetryPolicy`, exponential backoff with jitter) and per-client pacing (`RateLimiter`, token bucket). Between services the answer is a queue, not a rate limit.
 - [x] Rust server interop: `MacbethRustClient` (.NET) talks to `macbeth-server` over its line protocol (PING, PUB, READ). Tested against the real binary. Manual: docs/manual/rust-server.html.
+- [x] Dead-letter exchange in .NET (`QueueOptions.DeadLetterTopic`): a dead-lettered message is also published to a topic, and a queue with a matching rule receives it. Rust parity pending.
+- [x] Queue message TTL in Rust and .NET (`WorkQueue::set_ttl`, `QueueOptions.MessageTtl`): expired messages go to dead letters, never delivered.
 - [x] SDK overflow: `SpillingPublisher` retries, then moves messages to a bounded overflow queue instead of dropping them. Drain worker `OverflowDrainer`: acks after delivery, nacks with delay on failure.
 - [x] SDK queue client `MacbethQueueClient` (enqueue, dequeue, ack, nack, stats, DLQ replay), tested end-to-end.
 - [ ] Routing: exchanges (direct, topic, fanout) and routing keys with wildcards.

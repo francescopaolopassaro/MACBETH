@@ -47,6 +47,8 @@ pub struct WorkQueue {
     attempts: HashMap<u64, u32>,
     dead: Vec<Message>,
     token_seq: u64,
+    ttl_ms: Option<u64>,
+    enqueued_at: HashMap<u64, u64>,
 }
 
 impl WorkQueue {
@@ -64,15 +66,44 @@ impl WorkQueue {
         self.options.unwrap_or_default()
     }
 
-    pub fn enqueue(&mut self, topic: &str, payload: &[u8]) -> u64 {
+    /// Messages that wait longer than the TTL in the ready list are moved to the dead-letter list. None disables expiry.
+    pub fn set_ttl(&mut self, ttl_ms: Option<u64>) {
+        self.ttl_ms = ttl_ms;
+    }
+
+    /// Enqueue with the current time, so that the TTL can be applied.
+    pub fn enqueue_at(&mut self, now_ms: u64, topic: &str, payload: &[u8]) -> u64 {
         let offset = self.next_offset;
         self.next_offset += 1;
+        self.enqueued_at.insert(offset, now_ms);
         self.ready.push_back(Message { offset, topic: topic.to_string(), payload: payload.to_vec() });
         offset
     }
 
+    /// Enqueue without a clock: such messages never expire.
+    pub fn enqueue(&mut self, topic: &str, payload: &[u8]) -> u64 {
+        self.enqueue_at(0, topic, payload)
+    }
+
+    /// Moves ready messages older than the TTL to the dead-letter list.
+    fn expire_ready(&mut self, now_ms: u64) {
+        let Some(ttl) = self.ttl_ms else { return };
+        let mut kept = VecDeque::with_capacity(self.ready.len());
+        while let Some(message) = self.ready.pop_front() {
+            let born = self.enqueued_at.get(&message.offset).copied().unwrap_or(now_ms);
+            if now_ms.saturating_sub(born) > ttl {
+                self.enqueued_at.remove(&message.offset);
+                self.dead.push(message);
+            } else {
+                kept.push_back(message);
+            }
+        }
+        self.ready = kept;
+    }
+
     /// Reclaims expired leases and delayed messages that are due. Called by dequeue.
     fn promote(&mut self, now_ms: u64) {
+        self.expire_ready(now_ms);
         let expired: Vec<String> = self
             .leased
             .iter()
@@ -246,5 +277,26 @@ mod tests {
     fn invalid_options_are_rejected() {
         assert!(WorkQueue::new(QueueOptions { max_deliveries: 0, lease_ms: 1 }).is_err());
         assert!(WorkQueue::new(QueueOptions { max_deliveries: 1, lease_ms: 0 }).is_err());
+    }
+
+    #[test]
+    fn messages_past_the_ttl_go_to_dead_letters_instead_of_being_delivered() {
+        let mut q = queue(5);
+        q.set_ttl(Some(1000));
+        q.enqueue_at(0, "t", b"old");
+        q.enqueue_at(900, "t", b"fresh");
+        let leases = q.dequeue(1500, 10);
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].message.payload, b"fresh");
+        assert_eq!(q.dead_letters().len(), 1);
+        assert_eq!(q.dead_letters()[0].payload, b"old");
+    }
+
+    #[test]
+    fn no_ttl_means_no_expiry() {
+        let mut q = queue(5);
+        q.enqueue_at(0, "t", b"x");
+        assert_eq!(q.dequeue(10_000_000, 1).len(), 1);
+        assert!(q.dead_letters().is_empty());
     }
 }

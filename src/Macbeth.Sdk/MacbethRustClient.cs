@@ -3,6 +3,12 @@ using System.Text;
 
 namespace Macbeth.Sdk;
 
+/// <summary>A message leased from a Rust server queue.</summary>
+public sealed record RustLease(string Token, long Offset, int Attempt, string Topic, byte[] Payload);
+
+/// <summary>Queue counts reported by the Rust server.</summary>
+public sealed record RustQueueStats(int Ready, int Delayed, int Leased, int Dead);
+
 /// <summary>A record read from the Rust server's log.</summary>
 public sealed record RustRecord(long Offset, long TimestampMs, string Topic, byte[] Payload);
 
@@ -68,6 +74,81 @@ public sealed class MacbethRustClient : IAsyncDisposable
         {
             _gate.Release();
         }
+    }
+
+    /// <summary>Creates an in-memory work queue on the Rust server. Returns false when it already exists.</summary>
+    public async Task<bool> CreateQueueAsync(string queue, int maxDeliveries = 5, long leaseMs = 30000, CancellationToken ct = default)
+    {
+        var reply = await SendAsync($"QCREATE {queue} {maxDeliveries} {leaseMs}", ct);
+        return reply switch
+        {
+            "OK created" => true,
+            "OK exists" => false,
+            _ => throw new InvalidOperationException($"CreateQueue failed: {reply}"),
+        };
+    }
+
+    /// <summary>Adds a message to a queue. Returns the queue's own offset for the message.</summary>
+    public async Task<long> QueueEnqueueAsync(string queue, string topic, byte[] payload, CancellationToken ct = default)
+    {
+        var reply = await SendAsync($"QPUB {queue} {topic} {Convert.ToBase64String(payload)}", ct);
+        if (reply.StartsWith("OK ", StringComparison.Ordinal) && long.TryParse(reply.AsSpan(3), out var offset)) return offset;
+        throw new InvalidOperationException($"Enqueue failed: {reply}");
+    }
+
+    /// <summary>Leases up to <paramref name="max"/> messages. Acknowledge each with <see cref="QueueAckAsync"/>.</summary>
+    public async Task<IReadOnlyList<RustLease>> QueueDequeueAsync(string queue, int max = 1, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct);
+        try
+        {
+            await _writer.WriteLineAsync($"QDEQ {queue} {max}");
+            var leases = new List<RustLease>();
+            while (true)
+            {
+                var line = await _reader.ReadLineAsync(ct) ?? throw new IOException("Connection closed by the server.");
+                if (line == "END") return leases;
+                if (line.StartsWith("ERR", StringComparison.Ordinal)) throw new InvalidOperationException(line);
+                var parts = line.Split(' ', 6);
+                if (parts.Length != 6 || parts[0] != "L") throw new InvalidOperationException($"Malformed lease: {line}");
+                leases.Add(new RustLease(parts[1], long.Parse(parts[2]), int.Parse(parts[3]), parts[4], Convert.FromBase64String(parts[5])));
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>Confirms a lease. Returns false when the lease is unknown or expired.</summary>
+    public async Task<bool> QueueAckAsync(string queue, string token, CancellationToken ct = default)
+    {
+        var reply = await SendAsync($"QACK {queue} {token}", ct);
+        return reply == "OK 1" ? true : reply == "OK 0" ? false : throw new InvalidOperationException($"Ack failed: {reply}");
+    }
+
+    /// <summary>Gives a lease back after <paramref name="delayMs"/> milliseconds, or dead-letters it when out of attempts.</summary>
+    public async Task<bool> QueueNackAsync(string queue, string token, long delayMs = 0, CancellationToken ct = default)
+    {
+        var reply = await SendAsync($"QNACK {queue} {token} {delayMs}", ct);
+        return reply == "OK 1" ? true : reply == "OK 0" ? false : throw new InvalidOperationException($"Nack failed: {reply}");
+    }
+
+    /// <summary>Counts of ready, delayed, leased and dead-lettered messages.</summary>
+    public async Task<RustQueueStats> QueueStatsAsync(string queue, CancellationToken ct = default)
+    {
+        var reply = await SendAsync($"QSTATS {queue}", ct);
+        if (!reply.StartsWith("STATS ", StringComparison.Ordinal)) throw new InvalidOperationException(reply);
+        var values = reply[6..].Split(' ').Select(kv => kv.Split('=')).ToDictionary(kv => kv[0], kv => int.Parse(kv[1]));
+        return new RustQueueStats(values["ready"], values["delayed"], values["leased"], values["dead"]);
+    }
+
+    /// <summary>Moves up to <paramref name="max"/> dead letters back to ready. Returns how many were moved.</summary>
+    public async Task<int> QueueReplayAsync(string queue, int max = 1000, CancellationToken ct = default)
+    {
+        var reply = await SendAsync($"QREPLAY {queue} {max}", ct);
+        if (reply.StartsWith("OK ", StringComparison.Ordinal) && int.TryParse(reply.AsSpan(3), out var n)) return n;
+        throw new InvalidOperationException($"Replay failed: {reply}");
     }
 
     private async Task<string> SendAsync(string command, CancellationToken ct)

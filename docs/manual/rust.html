@@ -7,6 +7,7 @@
 <h2>Crates</h2>
 <table>
 <tr><th>Crate</th><th>Purpose</th></tr>
+<tr><td><code>macbeth-client</code></td><td>Rust client for <code>macbeth-server</code>: publish, read, work queues (create, enqueue, lease, ack, nack, stats, replay), retry with backoff, and the bounded overflow publisher. Std only, plus <code>macbeth-core</code>. See <a href="rust-server.html">Rust server with a .NET client</a>.</td></tr>
 <tr><td><code>macbeth-core</code></td><td>Envelope, MQTT topic matcher, CRC-32C, the record frame (byte-compatible with .NET) and tenant scoping (<code>tenants/{tenant}/...</code>, same rules as the .NET SDK), the work queue engine (leases, ack, nack with delay, reclaim, dead letters, replay), retry backoff with jitter, a token-bucket rate limiter and a bounded overflow publisher (same rules as .NET).</td></tr>
 <tr><td><code>macbeth-log</code></td><td>Append-only segmented log. Recovers a torn tail on open. Standard library only.</td></tr>
 <tr><td><code>macbeth-server</code></td><td>A small TCP server for Linux and Windows, built on the log.</td></tr>

@@ -85,6 +85,12 @@ public static class MacbethOrchestraEndpoints
             return Results.Ok(new { records = batch.Records.Select(MapRecord), nextOffset = batch.NextOffset });
         }));
 
+        api.MapGet("/streams/{name}/groups", ([FromServices] MacbethBroker broker, string name) => Safe(() =>
+        {
+            var stream = broker.GetStream(name) ?? throw new KeyNotFoundException($"Stream '{name}' does not exist.");
+            return Results.Ok(stream.ListGroups().Select(g => new { group = g, committed = stream.GetCommitted(g), lag = stream.Lag(g) }));
+        }));
+
         api.MapPost("/streams/{name}/commit", ([FromServices] MacbethBroker broker, string name, CommitRequest request) => Safe(() =>
         {
             var stream = broker.GetStream(name) ?? throw new KeyNotFoundException($"Stream '{name}' does not exist.");

@@ -11,6 +11,15 @@ public sealed record QueueOptions
 
     /// <summary>A message whose lease count reaches this value is moved to the dead-letter log.</summary>
     public int MaxDeliveries { get; init; } = 5;
+
+    /// <summary>Messages older than this when they are about to be delivered are moved to the dead-letter log. Null disables expiry.</summary>
+    public TimeSpan? MessageTtl { get; init; }
+
+    /// <summary>
+    /// Dead-letter exchange: when set, each dead-lettered message is also published to this topic in the main log,
+    /// so a routing rule can send it to another queue (for example a "failed" queue). Null disables it.
+    /// </summary>
+    public string? DeadLetterTopic { get; init; }
 }
 
 /// <summary>An exclusive checkout of one message. The token is required for <see cref="QueueLeaseEngine.Ack"/> and <see cref="QueueLeaseEngine.Nack"/>.</summary>
@@ -111,6 +120,12 @@ public sealed class QueueLeaseEngine : IDisposable
                 if (record is null || !RoutingRule.AnyMatches(Rules, record.Envelope.Topic))
                 {
                     MarkDoneUnlocked(offset);
+                    continue;
+                }
+
+                if (Options.MessageTtl is { } ttl && now - record.Envelope.TimestampMs > (long)ttl.TotalMilliseconds)
+                {
+                    DeadLetterUnlocked(record);
                     continue;
                 }
 
@@ -299,6 +314,10 @@ public sealed class QueueLeaseEngine : IDisposable
     private void DeadLetterUnlocked(LogRecord record)
     {
         _deadLetterLog?.Append(record.Envelope);
+        if (Options.DeadLetterTopic is { Length: > 0 } dlx)
+        {
+            _log.Append(new MessageEnvelope(dlx, record.Envelope.Payload, record.Envelope.TimestampMs, record.Envelope.Key));
+        }
         MarkDoneUnlocked(record.Offset);
     }
 

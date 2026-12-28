@@ -65,6 +65,14 @@ public sealed class ResilienceTests
         Assert.True(limiter.TryAcquire());
         Assert.False(limiter.TryAcquire());
 
-        await limiter.AcquireAsync(); // real clock path returns without hanging
+        // With the real clock, one token is available at once, so AcquireAsync returns.
+        var real = new RateLimiter(perSecond: 1000, burst: 1);
+        await real.AcquireAsync(new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
+
+        // A stopped clock never refills, so waiting must end when the caller cancels.
+        var stuck = new RateLimiter(perSecond: 10, burst: 1, clockTicks: () => 0);
+        Assert.True(stuck.TryAcquire());
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stuck.AcquireAsync(cts.Token));
     }
 }

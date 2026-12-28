@@ -72,11 +72,16 @@ The full list is in `docs/manual/`.
 - Retry: `RetryPolicy.ExecuteAsync` (exponential backoff with jitter, transient errors only).
 - Rate limit: `RateLimiter` paces one client's outbound calls. Between services, use `SpillingPublisher` (retry, then a bounded overflow queue) when a target is near saturation, and run `OverflowDrainer.RunAsync` to deliver the overflow later.
 
+## Rust client (macbeth-client)
+
+- `Client::connect(addr)`, then `publish`, `read`, `create_queue`, `queue_enqueue`, `queue_dequeue`, `queue_ack`, `queue_nack`, `queue_stats`, `queue_replay`.
+- `with_retry` for transient I/O errors; `publish_with_overflow` for a bounded overflow queue.
+
 ## Rust server (line protocol, not MQTT)
 
 - Run `macbeth-server --data ./data --port 1884` from `rust/`.
 - .NET: `MacbethRustClient.ConnectAsync(host, 1884)`, then `PingAsync`, `PublishAsync(topic, bytes)`, `ReadAsync(from, max)`.
-- Only PUB and READ exist. No auth, no TLS, no queues, no tenants yet. See docs/manual/rust-server.html.
+- Log: PUB and READ. Work queues: QCREATE, QPUB, QDEQ, QACK, QNACK, QSTATS, QREPLAY (in memory). .NET: `CreateQueueAsync`, `QueueEnqueueAsync`, `QueueDequeueAsync`, `QueueAckAsync`, `QueueNackAsync`, `QueueStatsAsync`. No auth, no TLS, no tenants yet. See docs/manual/rust-server.html.
 
 ## Build and test
 

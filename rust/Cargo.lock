@@ -3,6 +3,13 @@
 version = 3
 
 [[package]]
+name = "macbeth-client"
+version = "0.1.0"
+dependencies = [
+ "macbeth-core",
+]
+
+[[package]]
 name = "macbeth-core"
 version = "0.1.0"
 
@@ -17,6 +24,7 @@ dependencies = [
 name = "macbeth-server"
 version = "0.1.0"
 dependencies = [
+ "macbeth-client",
  "macbeth-core",
  "macbeth-log",
 ]

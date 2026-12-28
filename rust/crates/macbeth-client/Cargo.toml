@@ -1,0 +1,14 @@
+[package]
+name = "macbeth-client"
+version = "0.1.0"
+description = "Rust client for the MACBETH server: publish, read, work queues, retry and bounded overflow"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["mqtt", "messaging", "iot", "broker", "queue"]
+categories = ["network-programming"]
+
+[dependencies]
+macbeth-core = { path = "../macbeth-core" }

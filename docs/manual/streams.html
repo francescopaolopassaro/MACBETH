@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Streams and consumer groups - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Streams and consumer groups</h1>
+<p>A stream keeps every matching message in order. Each consumer group reads at its own pace and remembers its position (its committed offset). Several groups can read the same stream independently, and each group sees every message.</p>
+<h2>Example (.NET)</h2>
+<pre>var stream = broker.CreateStream(\"orders\");
+var batch = stream.Read(\"billing\", maxCount: 100);
+foreach (var record in batch.Records) { /* handle record */ }
+stream.Commit(\"billing\", batch.NextOffset);   // only after the batch is handled</pre>
+<h2>Persistence</h2>
+<p>A committed offset is written to disk atomically (temporary file, then rename). After a restart, a group resumes exactly after its last commit, and <code>ListGroups()</code> still lists it.</p>
+<h2>Lag and seek</h2>
+<table>
+<tr><th>Call</th><th>Meaning</th></tr>
+<tr><td><code>Lag(group)</code></td><td>Records after the committed offset that the group has not confirmed yet.</td></tr>
+<tr><td><code>SeekToTimestamp(group, ms)</code></td><td>Moves the group to the first record at or after that time, for replay.</td></tr>
+<tr><td><code>GET /api/v1/streams/{name}/groups</code></td><td>Lists groups with their committed offset and lag (reader role).</td></tr>
+</table>
+<h2>Rules</h2>
+<ul>
+<li>Commit after handling. A crash before the commit means the batch is read again: delivery is at least once.</li>
+<li>Group names: 1 to 128 letters, digits, <code>.</code>, <code>_</code> or <code>-</code>, starting with a letter or digit.</li>
+</ul>
+<h2>Limits</h2>
+<ul>
+<li>One partition per stream. Partition keys and rebalancing between group members are not implemented yet.</li>
+<li>Group membership is not tracked: any client can read with a group name. Use separate names per application.</li>
+<li>Rust does not have consumer groups yet.</li>
+</ul>
+</main></body>
+</html>

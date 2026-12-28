@@ -104,6 +104,29 @@ public sealed partial class StreamEngine
         }
     }
 
+    /// <summary>Names of every consumer group that has committed an offset. Groups survive restarts because their offsets are stored on disk.</summary>
+    public IReadOnlyList<string> ListGroups()
+    {
+        lock (_gate)
+        {
+            return Directory.EnumerateFiles(_stateDirectory, "*.offset")
+                .Select(path => Path.GetFileNameWithoutExtension(path))
+                .OrderBy(name => name, StringComparer.Ordinal)
+                .ToList();
+        }
+    }
+
+    /// <summary>How far behind the log a group is: the number of records after its committed offset.</summary>
+    public long Lag(string group)
+    {
+        ValidateGroup(group);
+        lock (_gate)
+        {
+            var committed = GetCommittedUnlocked(group);
+            return Math.Max(0, _log.NextOffset - committed);
+        }
+    }
+
     /// <summary>Moves the group to the first record at or after <paramref name="timestampMs"/>.</summary>
     public long SeekToTimestamp(string group, long timestampMs)
     {

@@ -24,6 +24,10 @@ await acme.PublishAsync("invoices/created", new { id = 7 });</pre>
 <tr><td><code>GET /api/v1/services?tenant=acme</code></td><td>Only the services of one tenant.</td></tr>
 </table>
 <h2>Limits</h2>
-<p class="note">Tenant isolation is enforced by the SDK's topic scoping. A client that connects with raw MQTT and subscribes to <code>tenants/#</code> can read every tenant. For a hard boundary, combine tenant scoping with the topic ACL (see <a href="mqtt-broker.html">MQTT broker</a>), so each tenant's user may only use its own <code>tenants/{tenant}/#</code> filter.</p>
+<p>The SDK scopes topics by tenant. That alone does not stop a raw MQTT client from reading another tenant, so the hard boundary is the topic ACL (see <a href="mqtt-broker.html">MQTT broker</a>): give each tenant's user access only to its own <code>tenants/{tenant}/#</code> filter, and deny the rest.</p>
+<pre>var acl = new TopicAcl(defaultAllow: false);
+acl.Add(new AclRule("acme", AclAction.Publish, "tenants/acme/#", true));
+acl.Add(new AclRule("acme", AclAction.Subscribe, "tenants/acme/#", true));</pre>
+<p>Tested end to end: a wrong password is refused; through the SDK each tenant sees only its own messages; a raw client logged in as <code>acme</code> is refused when it subscribes to <code>tenants/globex/#</code>; and a raw retained publish into <code>tenants/globex/...</code> is not stored.</p>
 </main></body>
 </html>

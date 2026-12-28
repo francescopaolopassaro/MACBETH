@@ -231,4 +231,62 @@ public sealed class QueueAndBrokerTests : IDisposable
 
     private static MessageEnvelope Msg(string topic, string payload) =>
         new(topic, Encoding.UTF8.GetBytes(payload), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+
+    [Fact]
+    public void Messages_older_than_the_ttl_go_to_dead_letters_and_are_never_delivered()
+    {
+        using var broker = new MacbethBroker(_root);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        broker.Publish(new MessageEnvelope("jobs/a", Encoding.UTF8.GetBytes("old"), now - 600_000));
+        broker.Publish(new MessageEnvelope("jobs/a", Encoding.UTF8.GetBytes("fresh"), now));
+        var queue = broker.CreateQueue("jobs", options: new QueueOptions { MessageTtl = TimeSpan.FromMinutes(1) });
+
+        var delivered = queue.Dequeue(5);
+        var lease = Assert.Single(delivered);
+        Assert.Equal("fresh", Encoding.UTF8.GetString(lease.Message.Payload.Span));
+
+        var dead = broker.ReadDeadLetters("jobs", 0, 10);
+        var record = Assert.Single(dead);
+        Assert.Equal("old", Encoding.UTF8.GetString(record.Envelope.Payload.Span));
+    }
+
+    [Fact]
+    public void Dead_letter_exchange_routes_the_failed_message_to_another_queue()
+    {
+        using var broker = new MacbethBroker(_root);
+        broker.Publish(Msg("jobs/a", "broken"));
+        var jobs = broker.CreateQueue("jobs", options: new QueueOptions { MaxDeliveries = 1, DeadLetterTopic = "dlx/jobs" });
+        var failed = broker.CreateQueue("failed", rules: [new RoutingRule(ExchangeType.Topic, "dlx/jobs")]);
+
+        var lease = jobs.Dequeue(1).Single();
+        Assert.True(jobs.Nack(lease.Token));
+
+        var routed = failed.Dequeue(5).Single();
+        Assert.Equal("broken", Encoding.UTF8.GetString(routed.Message.Payload.Span));
+        Assert.Equal("dlx/jobs", routed.Message.Topic);
+    }
+
+    [Fact]
+    public void Consumer_group_resumes_from_its_committed_offset_after_restart()
+    {
+        using (var broker = new MacbethBroker(_root))
+        {
+            broker.Publish(Msg("orders/a", "1"));
+            broker.Publish(Msg("orders/a", "2"));
+            broker.Publish(Msg("orders/a", "3"));
+            var stream = broker.CreateStream("orders");
+            var batch = stream.Read("billing", 2);
+            Assert.Equal(2, batch.Records.Count);
+            stream.Commit("billing", batch.NextOffset);
+        }
+
+        using var reopened = new MacbethBroker(_root);
+        var resumed = reopened.GetStream("orders")!;
+        Assert.Equal(2, resumed.GetCommitted("billing"));
+        var next = resumed.Read("billing", 10);
+        var record = Assert.Single(next.Records);
+        Assert.Equal("3", Encoding.UTF8.GetString(record.Envelope.Payload.Span));
+        Assert.Contains("billing", resumed.ListGroups());
+        Assert.Equal(1, resumed.Lag("billing")); // one record ("3") is still ahead of the committed offset
+    }
 }

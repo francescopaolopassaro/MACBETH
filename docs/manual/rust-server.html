@@ -29,14 +29,30 @@ foreach (var record in await client.ReadAsync(offset, 100))
 <tr><td><code>READ from max</code></td><td>One line per record: <code>offset timestampMs topic base64</code>, then <code>END</code></td></tr>
 </table>
 <p>Any other command returns <code>ERR unknown command</code>. You can test it by hand with <code>telnet 127.0.0.1 1884</code>.</p>
-<h2>4. Limits, stated plainly</h2>
+<h2>4. Work queues on the Rust server</h2>
+<p>The Rust server also runs work queues with the same delivery rules as the .NET broker: a leased message is hidden until it is acked or its lease expires, a nack returns it after a delay, and after <code>maxDeliveries</code> attempts it goes to the dead-letter list.</p>
+<pre>using var client = await MacbethRustClient.ConnectAsync("127.0.0.1", 1884);
+await client.CreateQueueAsync("orders", maxDeliveries: 3, leaseMs: 30000);
+await client.QueueEnqueueAsync("orders", "orders/created", Encoding.UTF8.GetBytes("order-1"));
+
+foreach (var lease in await client.QueueDequeueAsync("orders", max: 10))
+{
+    try { /* process lease.Payload */ await client.QueueAckAsync("orders", lease.Token); }
+    catch { await client.QueueNackAsync("orders", lease.Token, delayMs: 5000); }
+}
+
+var stats = await client.QueueStatsAsync("orders");   // Ready, Delayed, Leased, Dead</pre>
+<p>Protocol lines: <code>QCREATE</code>, <code>QPUB</code>, <code>QDEQ</code> (one <code>L token offset attempt topic base64</code> line per lease, then <code>END</code>), <code>QACK</code>, <code>QNACK</code>, <code>QSTATS</code>, <code>QREPLAY</code>. Queue names: letters, digits, <code>-</code>, <code>_</code>, <code>.</code>, up to 64 characters.</p>
+<p class="note">Queues on the Rust server are kept in memory. The message log is durable, but queue state is lost when the server stops. Use the .NET broker when queue state must survive a restart.</p>
+
+<h2>5. Limits, stated plainly</h2>
 <ul>
 <li>No MQTT on this server: MQTT clients, retained messages and last will need the .NET MQTT broker.</li>
 <li>No authentication and no TLS yet. Bind to 127.0.0.1 or put the server behind a private network.</li>
-<li>No queues, leases or consumer groups on the Rust server yet. Use the .NET broker for those.</li>
-<li>Only <code>PUB</code> and <code>READ</code> are implemented; there is no tenant scoping or presence on this server yet.</li>
+<li>Queues are in memory only (see section 4). No consumer groups on the Rust server yet.</li>
+<li>Log commands are PUB and READ, queue commands are listed in section 4. No tenant scoping or presence on this server yet.</li>
 </ul>
-<h2>5. Tested</h2>
-<p>An integration test starts the real <code>macbeth-server</code> binary and runs the .NET client against it: ping, publish, and read back the same record. It runs when the Rust binary has been built, and it is skipped otherwise.</p>
+<h2>6. Tested</h2>
+<p>Integration tests start the real <code>macbeth-server</code> binary and run the .NET client against it: ping, publish and read back a record; and a full queue cycle (create, enqueue, lease, nack, redeliver with attempt 2, ack, stats). They run when the Rust binary has been built, and are skipped otherwise.</p>
 </main></body>
 </html>

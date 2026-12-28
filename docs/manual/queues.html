@@ -62,7 +62,9 @@ await drainer.RunAsync(batch: 50, idle: TimeSpan.FromSeconds(1), ct: stopToken);
 <ul>
 <li>Delivery is at least once: a worker must be safe to run the same message twice.</li>
 <li>Only the .NET SDK has a queue client. The Rust crates do not have queues yet.</li>
-<li>Not yet implemented: per-message TTL, per-message priority, and dead-letter exchanges.</li>
+<li>Message TTL: set <code>QueueOptions.MessageTtl</code> (.NET) or <code>WorkQueue::set_ttl</code> (Rust). A message older than the TTL when it is due for delivery goes to the dead-letter list.</li>
+<li>Dead-letter exchange (.NET): set <code>QueueOptions.DeadLetterTopic</code>, then create a queue with a routing rule on that topic to collect failed messages. Rust parity is pending.</li>
+<li>Not yet implemented: per-message priority.</li>
 </ul>
 </main></body>
 </html>
