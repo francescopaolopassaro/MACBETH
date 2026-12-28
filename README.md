@@ -1,0 +1,487 @@
+# MACBETH
+
+**MQTT And Cloud Broker for Event Transport Handling**
+
+> A hybrid messaging engine written natively in .NET, with an advanced MQTT facade, a Kafka-style stream engine, a RabbitMQ-style queue engine and Redis-style state services, all built on one append-only segmented log.
+> The name is a tribute to Giuseppe Verdi.
+
+MACBETH is **not** a wrapper or bridge around Kafka, RabbitMQ or Redis. The storage and delivery engines are implemented in this repository. Redis is used only as an optional state backend (presence, deduplication, rate limiting, device shadow), and Aspire is used only to orchestrate local and test environments.
+
+This README is the **project's second memory**: it records the goals, the architecture, the decisions taken, the current status and the open work. Keep it up to date when a decision changes or a milestone is reached. Every new contributor should start here.
+
+---
+
+## Table of contents
+
+1. [Goals and non-goals](#1-goals-and-non-goals)
+2. [Engineering principles](#2-engineering-principles)
+3. [Architecture](#3-architecture)
+4. [Repository layout](#4-repository-layout)
+5. [Current status](#5-current-status)
+6. [Roadmap](#6-roadmap)
+7. [.NET Aspire integration](#7-net-aspire-integration)
+8. [Dashboard UI library (vanilla JS / CSS)](#8-dashboard-ui-library-vanilla-js--css)
+9. [Rust libraries (planned)](#9-rust-libraries-planned)
+10. [Getting started](#10-getting-started)
+11. [Testing](#11-testing)
+12. [Docker](#12-docker)
+13. [Coding conventions](#13-coding-conventions)
+14. [Decision log](#14-decision-log)
+15. [Glossary](#15-glossary)
+16. [Call for collaborators](#16-call-for-collaborators)
+17. [License](#17-license)
+
+---
+
+## 1. Goals and non-goals
+
+### Goals
+
+- Provide **one storage engine** (append-only, segmented, CRC-protected) that serves **two delivery semantics**:
+  - **Stream engine (Kafka-like):** partitioned streams, offsets, consumer groups, temporal replay, retention, log compaction.
+  - **Queue lease engine (RabbitMQ-like):** exclusive checkout through lease tokens, ACK / NACK with delay, automatic reclaim of expired leases, dead-letter queue (DLQ) and dead-letter exchange (DLX), per-partition committed watermark.
+- Provide **Redis-style services** on top of the broker: presence, idempotency / deduplication, rate limiting, device shadow (digital twin), optional locks and coordination.
+- Expose an **MQTT facade** (QoS 0/1/2, last-will, retained messages) so that IoT devices and MQTT clients can use the system without knowing the internals.
+- Ship **reusable modular packages** so that .NET applications can reference only the components they need.
+- Ship a **Server host** and **Docker images** to test end-to-end: MACBETH server + sample client app + Redis.
+- Integrate with **.NET Aspire** for local orchestration and for application-side configuration and health checks.
+- Provide **Rust libraries under the MIT license** (planned, see section 9).
+
+### Non-goals (for now)
+
+- Being a drop-in replacement for Kafka, RabbitMQ or any existing broker at scale.
+- Cross-datacenter replication (out of scope for the first milestones).
+- Interpreting message payloads. The payload is opaque bytes.
+
+---
+
+## 2. Engineering principles
+
+These principles are binding for every change. Reviewers should reject changes that break them.
+
+| Principle | Meaning in practice |
+|---|---|
+| **Single source of truth on disk** | Every partition is a segmented append-only log (`.log`) with a sparse index (`.idx`) and an optional time index (`.tidx`). |
+| **Two semantics, one log** | Stream and queue engines read the same log. The stream engine never mutates the log; the queue engine keeps its lease state in a durable, recoverable form. |
+| **Zero superfluous allocations on the hot path** | Prefer `Span<byte>`, `ReadOnlySpan<byte>`, `ArrayPool<byte>`, `System.IO.Pipelines`. Bounded `Channel<T>` for backpressure. |
+| **At-least-once and idempotency** | Assume duplicates and sudden crashes (`kill -9`). Never lose an ACK or a lease without a persistent, recoverable trace. |
+| **Multi-tenancy and security** | Isolation by `TenantId` prefix, topic ACLs, TLS / mTLS or configurable MQTT auth, payload size limits, rate limits per tenant and per device. |
+| **Modular packages** | A client application must be able to reference `Macbeth.Core` alone, or `Macbeth.Delivery` alone, without pulling the whole server. |
+
+### Target stack
+
+- **.NET 10** (one version across the whole solution).
+- `System.IO.Pipelines`, `System.Threading.Channels`.
+- `StackExchange.Redis` for the Redis-backed state services.
+- `System.Text.Json` by default; MessagePack or Protobuf are candidates for the wire format.
+- CRC-32C for record frames (see decision D-004 for why it is implemented locally).
+
+---
+
+## 3. Architecture
+
+```
+            MQTT clients / devices            .NET applications / Rust clients
+                     │                                   │
+          ┌──────────▼──────────┐              ┌─────────▼──────────┐
+          │ Protocol.Mqtt        │              │ SDKs (client libs)  │
+          │ QoS 0/1/2, LWT,      │              │ Core, Delivery,     │
+          │ retained             │              │ Aspire.Client       │
+          └──────────┬──────────┘              └─────────┬──────────┘
+                     │                                   │
+          ┌──────────▼───────────────────────────────────▼──────────┐
+          │                 Delivery (routing and engines)           │
+          │   Routing / exchanges · StreamEngine · QueueLeaseEngine   │
+          └──────────┬───────────────────────────────┬──────────────┘
+                     │                               │
+          ┌──────────▼──────────┐        ┌──────────▼──────────┐
+          │ Storage.Log          │        │ State.Redis          │
+          │ segments, .idx,      │        │ presence, dedup,     │
+          │ .tidx, recovery,     │        │ rate limit, shadow,  │
+          │ compaction           │        │ offset snapshots     │
+          └─────────────────────┘        └─────────────────────┘
+
+          ControlPlane.Api (health, metrics, topics, ACL, DLQ inspect/replay, stream seek)
+          Server (host that runs MQTT listener + ControlPlane + reconciler / retry / compactor)
+```
+
+### Storage record format
+
+Every record is framed as:
+
+```
+int32  bodyLength          (little-endian)
+uint32 crc32c(body)        (little-endian)
+body:
+  int64  offset
+  int64  timestampMs       (Unix epoch, UTC)
+  int32  keyLength         (-1 means no key)
+  bytes  key               (UTF-8)
+  uint16 topicLength
+  bytes  topic             (UTF-8, concrete topic name)
+  bytes  payload           (rest of the body, opaque)
+```
+
+Recovery on open:
+
+1. Scan every segment in offset order.
+2. Validate length bounds, CRC-32C and offset continuity.
+3. Truncate a torn tail (partial or corrupt frame) and **drop every later segment**, because data after a gap is unreachable without losing offset contiguity.
+4. Rebuild the sparse index in memory.
+
+### Delivery semantics
+
+- **Stream:** a consumer group holds an offset cursor. Reading never mutates the log. `Seek` can go to an offset or to a timestamp.
+- **Queue:** a message is checked out with a `LeaseToken` for a time window. `Ack` removes it from the in-flight set. `Nack(delay?)` returns it to the queue after an optional delay. Expired leases are reclaimed automatically. After a configurable number of failed deliveries the message moves to the DLQ.
+- **Committed watermark:** a partition never advances past the first un-ACKed message.
+
+---
+
+## 4. Repository layout
+
+```text
+MACBETH/
+├── MACBETH.sln
+├── README.md                     ← this file (project memory)
+├── LICENSE                       ← MIT
+├── docker/                       ← Dockerfile.server, Dockerfile.client, docker-compose.yml (planned)
+├── src/
+│   ├── Macbeth.Core/               Canonical models, MessageEnvelope, TopicMatcher, policies, errors
+│   ├── Macbeth.Storage.Log/        PartitionLog, segments, recovery, CRC-32C, sparse index
+│   ├── Macbeth.Delivery/           StreamEngine, QueueLeaseEngine, routing (planned: implementation)
+│   ├── Macbeth.State.Redis/        Presence, dedup, rate limit, shadow, snapshots (planned)
+│   ├── Macbeth.Protocol.Mqtt/      MQTT listener and client adapter (planned)
+│   ├── Macbeth.ControlPlane.Api/   Minimal API: health, metrics, topics, ACL, DLQ, seek (scaffold)
+│   │   └── wwwroot/dashboard/      Vanilla JS / CSS dashboard UI library for MACBETH
+│   ├── Macbeth.Server/             Worker host: MQTT + ControlPlane + background services (scaffold)
+│   ├── Macbeth.Samples.Client/     Sample .NET app: publisher, stream consumer, queue workers, DLQ test (scaffold)
+│   ├── Macbeth.Aspire.Hosting/     AppHost extensions: AddMacbethServer(...)
+│   └── Macbeth.Aspire.Client/      Application extensions: AddMacbethClient(...), health check
+└── tests/
+    ├── Macbeth.Storage.Tests/      Log, recovery, CRC, segment roll (7 tests passing)
+    ├── Macbeth.Delivery.Tests/     Topic matcher (21 tests passing)
+    └── Macbeth.Integration.Tests/  End-to-end tests (planned)
+```
+
+Rule: **dependencies point downward.** `Core` depends on nothing. `Storage.Log` and `State.Redis` depend on `Core`. `Delivery` depends on `Core` and `Storage.Log`. Protocol and ControlPlane depend on `Delivery`. Only `Server` and the samples compose everything.
+
+---
+
+## 5. Current status
+
+Last updated: **2026-12-28**.
+
+| Area | Status | Notes |
+|---|---|---|
+| Solution and project structure | Done | All projects from the spec exist and build. |
+| `Macbeth.Core`: `MessageEnvelope`, `TopicMatcher` | Done | MQTT `+` / `#` rules, `$` topics excluded from root wildcards. Tested. |
+| `Macbeth.Storage.Log`: segmented log, recovery, CRC-32C | Done | Append, read by offset, segment roll, torn-tail truncation, linear timestamp lookup. Tested (7 tests). |
+| `Macbeth.Storage.Log`: persistent `.idx` / `.tidx` | Not started | Sparse index is rebuilt in memory on open. Time lookup is a linear scan. |
+| `Macbeth.Storage.Log`: compaction and retention | Not started | |
+| `Macbeth.Delivery`: StreamEngine, QueueLeaseEngine | Not started | Project exists and is empty. |
+| `Macbeth.State.Redis` | Not started | Project exists and is empty. |
+| `Macbeth.Protocol.Mqtt` | Not started | Project exists and is empty. |
+| `Macbeth.ControlPlane.Api` | Scaffold | Web template only. |
+| `Macbeth.Server` | Scaffold | Worker template only. |
+| `Macbeth.Samples.Client` | Scaffold | Console template only. |
+| `Macbeth.Aspire.Hosting` | Done (first version) | `AddMacbethServer` creates a container resource with `mqtt` (1883) and `http` (8080) endpoints. Not yet exercised in an AppHost. |
+| `Macbeth.Aspire.Client` | Done (first version) | `AddMacbethClient` binds options from a connection string and adds a TCP health check. Does not connect to the broker yet. |
+| Dashboard UI library (`wwwroot/dashboard`) | Copied | Vanilla JS / CSS, see section 8. Not yet wired to a page. |
+| Docker images and compose | Not started | `docker/` is empty. |
+| Rust libraries (MIT) | Not started | See section 9. |
+| Integration tests | Not started | |
+
+---
+
+## 6. Roadmap
+
+### Milestone 1: Storage and topic model (in progress)
+- [x] Envelope, topic matcher, segmented log, recovery, CRC-32C.
+- [ ] Persistent `.idx` and `.tidx` with rebuild on open.
+- [ ] Retention policy (by size and by age) and log compaction by key with tombstones.
+
+### Milestone 2: Delivery engines
+- [ ] StreamEngine: consumer groups, cursor commit, `Seek` by offset and by time, replay.
+- [ ] QueueLeaseEngine: `LeaseToken`, ACK, NACK with delay, lease expiry reclaim, DLQ / DLX, committed watermark.
+- [ ] Routing: exchanges (direct, topic, fanout) and routing keys with wildcards.
+- [ ] Durable state for leases and offsets (must survive `kill -9`).
+
+### Milestone 3: State services (Redis)
+- [ ] Presence, idempotency / dedup, rate limit per tenant and per device, device shadow, optional locks.
+
+### Milestone 4: MQTT facade
+- [ ] MQTT 3.1.1 / 5 listener, QoS 0 / 1 / 2, retained messages, last-will.
+- [ ] Authentication (username / password, token) and TLS / mTLS.
+
+### Milestone 5: Server, ControlPlane and operations
+- [ ] Control Plane API: health, metrics, topic and ACL management, DLQ inspect and replay, stream seek.
+- [ ] Reconciler, retry and compactor background services.
+- [ ] Dockerfiles and docker-compose (server, sample client, Redis).
+
+### Milestone 6: Client packages and Rust
+- [ ] Publish the modular .NET packages to NuGet.
+- [ ] Rust crates under the MIT license (section 9).
+
+### Milestone 7: Aspire end to end
+- [ ] `Macbeth.Aspire.AppHost` sample that starts MACBETH server, Redis and the sample client.
+- [ ] Integration tests that run against the AppHost.
+
+---
+
+## 7. .NET Aspire integration
+
+MACBETH provides two libraries for [.NET Aspire](https://learn.microsoft.com/dotnet/aspire/):
+
+| Package project | Used by | Purpose |
+|---|---|---|
+| `Macbeth.Aspire.Hosting` | The AppHost project | Adds a MACBETH server resource to the distributed application. |
+| `Macbeth.Aspire.Client` | Any application that talks to MACBETH | Binds client options from the connection string injected by Aspire and adds a health check. |
+
+### 7.1 AppHost side
+
+```csharp
+// Program.cs of the AppHost
+using Macbeth.Aspire.Hosting;
+
+var builder = DistributedApplication.CreateBuilder(args);
+
+var redis = builder.AddRedis("redis");
+
+var macbeth = builder.AddMacbethServer("macbeth", mqttPort: 1883, httpPort: 8080)
+                     .WithReference(redis);   // optional: state services use Redis
+
+builder.AddProject<Projects.Macbeth_Samples_Client>("sample-client")
+       .WithReference(macbeth);
+
+builder.Build().Run();
+```
+
+What `AddMacbethServer` does:
+
+- Creates a `MacbethServerResource`, which is a container resource.
+- Uses the image `macbeth/server:latest`, built from `docker/Dockerfile.server` (planned).
+- Exposes endpoint `mqtt` (scheme `mqtt`, container port 1883) and endpoint `http` (container port 8080).
+- Parameters `mqttPort` and `httpPort` set host ports; when omitted, Aspire chooses them.
+
+Exposed properties for other resources:
+
+- `MacbethServerResource.MqttEndpoint`: an `EndpointReference` for the MQTT endpoint.
+- `MacbethServerResource.HttpEndpoint`: an `EndpointReference` for the HTTP endpoint.
+
+### 7.2 Application side
+
+```csharp
+// Program.cs of an application that uses MACBETH
+using Macbeth.Aspire.Client;
+
+var builder = Host.CreateApplicationBuilder(args);
+
+builder.AddMacbethClient("macbeth", o =>
+{
+    o.TenantId = "factory-01";
+    o.HealthCheckTimeout = TimeSpan.FromSeconds(2);
+});
+
+var app = builder.Build();
+app.Run();
+```
+
+What `AddMacbethClient` does:
+
+- Reads the connection string named `macbeth` (Aspire injects it with `WithReference`). Its value is a URI such as `mqtt://localhost:1883`.
+- Registers `MacbethClientOptions` with validation on startup (`ValidateOnStart`): the endpoint must be an absolute URI.
+- Applies the optional `configure` callback after the connection string.
+- Registers a health check named `macbeth` with tag `macbeth`. It opens a TCP connection to the endpoint within `HealthCheckTimeout` and reports Healthy or Unhealthy.
+
+Limitation: the client does not yet publish or subscribe. Those calls arrive with `Macbeth.Protocol.Mqtt` and the client SDK (milestone 4).
+
+### 7.3 Planned Aspire work
+
+- `Macbeth.Aspire.AppHost` sample (milestone 7).
+- Health endpoint for the server resource, using `WithHttpHealthCheck`.
+- Dashboard integration: expose MACBETH metrics through OpenTelemetry (`Macbeth.ServiceDefaults` to be evaluated).
+
+---
+
+## 8. Dashboard UI library (vanilla JS / CSS)
+
+The dashboard UI is **vanilla JavaScript and CSS, with no framework and no external dependencies**. The files are in `src/Macbeth.ControlPlane.Api/wwwroot/dashboard/`:
+
+| File | Purpose |
+|---|---|
+| `macbeth-dashboard-widgets.js` / `.css` | KPI widgets: KPI tiles, gauges, donuts, bars, with an event and action registry. |
+| `macbeth-dashboard-modern-charts.js` / `.css` | Chart rendering and styles, extending the widgets library. |
+| `macbeth-dashboard-container.js` / `.css` | Dashboard container: layout grid, edit mode (move, resize, hide), layout persistence. |
+| `macbeth-dashboard-data-views.js` / `.css` | Data views for tables and lists fed by the widgets. |
+
+Each file starts with a comment identifying it as a MACBETH library.
+
+Known points:
+
+- The JavaScript global namespace is still `DashBoardManager` (for example `root.DashBoardManager.mount(...)`). Renaming it to `Macbeth` is a coordinated refactor of all four files and is **not done yet**. Do it in a single commit when a stable public API is agreed.
+- The files are not yet referenced by any page in this repository.
+- The JSON schema used by the original widgets (`kpi-response.schema.json`) was intentionally **not** copied. Decide whether MACBETH will adopt it before copying it.
+
+---
+
+## 9. Rust libraries (planned)
+
+The project will provide Rust client libraries, **licensed under MIT**, so that Rust applications can speak the MACBETH protocol and reuse the storage record format.
+
+Planned crates (Cargo workspace under `rust/`, not created yet):
+
+- `macbeth-core`: envelope, topic matcher, record codec (must match `Macbeth.Core` and the frame format in section 3).
+- `macbeth-client`: MQTT facade client, depends on `macbeth-core`.
+- `macbeth-storage` (optional): read-only reader for the segment files, for tooling.
+
+Every crate will carry the MIT license text and a `README.md`. Interoperability tests will check that Rust and .NET produce byte-identical frames for the same input.
+
+---
+
+## 10. Getting started
+
+### Prerequisites
+
+- .NET SDK 10 (the solution targets `net10.0`).
+- Docker Desktop (for the container images, from milestone 5 on).
+- Optional: Redis (or the Aspire-managed Redis container).
+
+### Build and test
+
+```bash
+git clone <repository-url> MACBETH
+cd MACBETH
+dotnet build MACBETH.sln
+dotnet test MACBETH.sln
+```
+
+### Run the storage library in a scratch program
+
+```csharp
+using Macbeth.Core;
+using Macbeth.Storage.Log;
+using System.Text;
+
+using var log = new PartitionLog("./data/partition-0");
+
+var offset = log.Append(new MessageEnvelope(
+    Topic: "sensors/room1/temp",
+    Payload: Encoding.UTF8.GetBytes("21.5"),
+    TimestampMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+    Key: "room1"));
+
+foreach (var record in log.Read(fromOffset: 0, maxCount: 100))
+{
+    Console.WriteLine($"{record.Offset} {record.Envelope.Topic} {Encoding.UTF8.GetString(record.Envelope.Payload.Span)}");
+}
+```
+
+---
+
+## 11. Testing
+
+| Project | What it covers | Status |
+|---|---|---|
+| `Macbeth.Storage.Tests` | CRC-32C check value, append and read order, reopen, torn-tail recovery, segment roll, timestamp lookup, rejection of wildcard topics | 7 passing |
+| `Macbeth.Delivery.Tests` | MQTT wildcard matching, filter validation, topic name validation | 21 passing |
+| `Macbeth.Integration.Tests` | End-to-end through the server and AppHost | Not started |
+
+Run all tests with `dotnet test MACBETH.sln`.
+
+Testing rules:
+
+- Every change to the storage format needs a test that reads a frame written by the previous version (compatibility).
+- Crash scenarios must be simulated by writing partial frames to disk, as in `Torn_tail_is_truncated_on_recovery`.
+- Temporary data goes under the system temp folder and is deleted in `Dispose`.
+
+---
+
+## 12. Docker
+
+Planned files in `docker/`:
+
+- `Dockerfile.server`: multi-stage build of `Macbeth.Server`, image `macbeth/server`. Used by `AddMacbethServer`.
+- `Dockerfile.client`: image for `Macbeth.Samples.Client`.
+- `docker-compose.yml`: MACBETH server, sample client, Redis, with the MQTT and HTTP ports exposed.
+
+For local end-to-end testing without compose, the Aspire AppHost (section 7) is the preferred path.
+
+---
+
+## 13. Coding conventions
+
+- **Language:** C# with nullable reference types and implicit usings enabled. File-scoped namespaces. Primary constructors where they reduce boilerplate.
+- **Naming:** namespaces match project names (`Macbeth.Storage.Log`). Public types are `sealed` unless designed for inheritance.
+- **Errors:** invalid arguments throw `ArgumentException` family exceptions. Corrupt data on disk is never thrown to callers during reads: it is handled by recovery.
+- **Allocations:** on the hot path, prefer `Span<T>`, `ArrayPool<T>` and `Memory<T>`. Document any remaining allocation with a comment.
+- **Comments:** XML doc on public API. Inline comments explain *why*, not *what*.
+- **Language of the repository:** code identifiers and this README are in English. Developer conversation may be in Italian.
+- **Git:** one logical change per commit. Commit messages in English, imperative mood.
+
+---
+
+## 14. Decision log
+
+Each decision has an ID. When a decision changes, add a new entry that supersedes the old one instead of editing history.
+
+| ID | Date | Decision | Reason |
+|---|---|---|---|
+| D-001 | 2026-12-28 | Build the storage and delivery engines natively in .NET. No Kafka, RabbitMQ or Redis wrapper. | Core requirement of the project. |
+| D-002 | 2026-12-28 | Solution file is `MACBETH.sln` (classic format). | The .NET 11 SDK creates `.slnx` by default; the specification names `.sln`. Use `dotnet new sln --format sln`. |
+| D-003 | 2026-12-28 | Target framework `net10.0` for every project. | Specification requires .NET 10 across the solution. |
+| D-004 | 2026-12-28 | CRC-32C is implemented locally in `Macbeth.Storage.Log` (`Crc32C.cs`), not taken from a package. | The `System.IO.Hashing` package does not provide CRC-32C; it provides `Crc32` (IEEE), `Crc64` and xxHash. The check value `0xE3069283` for `"123456789"` is verified by a test. |
+| D-005 | 2026-12-28 | Recovery drops every segment after the first corrupt frame. | Keeping data after a gap would break offset contiguity. Losing the uncommitted tail is acceptable under at-least-once delivery. |
+| D-006 | 2026-12-28 | Sparse index is rebuilt in memory on open; `.idx` / `.tidx` files are not persisted yet. | Keeps the first version small. Persistence is milestone 1. |
+| D-007 | 2026-12-28 | Aspire hosting is a library (`Macbeth.Aspire.Hosting`), the AppHost sample is separate. | Applications can reference only the client package, and only AppHosts need the hosting package. |
+| D-008 | 2026-12-28 | Aspire server resource runs as a container from the `macbeth/server` image. | Makes the same artifact run locally in Aspire and in Docker compose. |
+| D-009 | 2026-12-28 | The dashboard UI is vanilla JavaScript and CSS. | Requirement: no framework. |
+| D-010 | 2026-12-28 | Dashboard JavaScript global namespace stays `DashBoardManager` for now. | Renaming is a coordinated refactor; deferred to a single later commit. |
+| D-011 | 2026-12-28 | Rust libraries will be MIT and live in `rust/`. | Requirement: MIT licence for Rust libraries, to attract contributors. |
+
+---
+
+## 15. Glossary
+
+| Term | Meaning in MACBETH |
+|---|---|
+| **Envelope** | The message as seen by the engines: topic, payload, timestamp, optional key. |
+| **Partition** | One append-only log. Ordering is guaranteed inside a partition only. |
+| **Offset** | Position of a record in a partition. Assigned sequentially, never reused. |
+| **Segment** | A file (`<baseOffset>.log`) holding a contiguous range of records. |
+| **Sparse index** | Index with one entry every N bytes, used to start a read close to the target offset. |
+| **Stream engine** | Kafka-like semantics: consumer groups, cursors, replay, compaction. |
+| **Queue engine** | RabbitMQ-like semantics: leases, ACK / NACK, DLQ. |
+| **Lease** | Exclusive, time-limited checkout of a queue message identified by a `LeaseToken`. |
+| **Committed watermark** | Highest offset such that every earlier message is ACKed. |
+| **DLQ / DLX** | Dead-letter queue, and the exchange that routes into it. |
+| **Shadow (device twin)** | Last reported and desired state of a device, kept in the state store. |
+| **Tenant** | Isolation unit. Topics, ACLs and quotas are scoped by tenant. |
+
+---
+
+## 16. Call for collaborators
+
+MACBETH is looking for contributors interested in **messaging systems, storage engines, MQTT, .NET performance and Rust**.
+
+Good first issues (once the issue tracker is open):
+
+- Persistent sparse index (`.idx`) with rebuild on open.
+- Time index (`.tidx`) and a faster `FindOffsetByTimestamp`.
+- MQTT topic and filter tests against the MQTT 5 specification.
+- Rust crate `macbeth-core` with the same frame format as the .NET code.
+- Aspire AppHost sample.
+
+How to help:
+
+1. Read this README and the decision log.
+2. Open an issue describing what you want to work on.
+3. Fork, create a branch, add tests, open a pull request.
+
+Areas where we especially need help: **storage durability and crash testing**, **MQTT protocol conformance**, **performance measurements** and **documentation translations**.
+
+---
+
+## 17. License
+
+- The .NET and Rust code of MACBETH is released under the **MIT License**. See [LICENSE](LICENSE).
+- Copyright (c) 2026 Francesco Paolo Passaro.
