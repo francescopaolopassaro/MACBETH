@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/macbeth-core"]
+members = ["crates/macbeth-core", "crates/macbeth-log", "crates/macbeth-server"]
 
 [workspace.package]
 edition = "2021"

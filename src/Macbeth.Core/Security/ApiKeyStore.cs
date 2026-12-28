@@ -44,6 +44,16 @@ public sealed class ApiKeyStore
         }
     }
 
+    /// <summary>Registers an already-computed key hash (see <see cref="HashKey"/>), for keys persisted by the setup wizard.</summary>
+    public void RegisterHash(string hash, ApiRole role)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(hash);
+        lock (_gate)
+        {
+            _roles[hash] = role;
+        }
+    }
+
     public bool TryValidate(string? key, out ApiRole role)
     {
         role = default;

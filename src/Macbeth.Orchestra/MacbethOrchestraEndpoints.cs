@@ -55,6 +55,8 @@ public static class MacbethOrchestraEndpoints
             return await next(context);
         });
 
+        api.MapMacbethSecrets();
+
         app.MapGet(prefix + "/health", ([FromServices] MacbethBroker broker) => Safe(() => Results.Ok(new
         {
             status = "ok",

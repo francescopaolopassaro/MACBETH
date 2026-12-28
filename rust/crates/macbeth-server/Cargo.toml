@@ -1,0 +1,12 @@
+[package]
+name = "macbeth-server"
+version = "0.1.0"
+description = "Small MACBETH server for Linux and Windows: TCP text protocol over the Rust append-only log"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+macbeth-core = { path = "../macbeth-core" }
+macbeth-log = { path = "../macbeth-log" }

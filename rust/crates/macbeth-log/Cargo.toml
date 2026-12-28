@@ -1,0 +1,12 @@
+[package]
+name = "macbeth-log"
+version = "0.1.0"
+description = "Append-only segmented log for MACBETH, byte-compatible with the .NET Macbeth.Storage.Log format"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+
+[dependencies]
+macbeth-core = { path = "../macbeth-core" }

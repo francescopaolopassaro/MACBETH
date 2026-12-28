@@ -7,11 +7,38 @@
 **MQTT And Cloud Broker for Event Transport Handling**
 
 > A hybrid messaging engine written natively in .NET, with an advanced MQTT facade, a Kafka-style stream engine, a RabbitMQ-style queue engine and Redis-style state services, all built on one append-only segmented log.
-> The name is a tribute to Giuseppe Verdi.
+
+> **Languages:** MACBETH is implemented in **.NET** (the reference engine, server and SDKs) and **Rust** (`rust/`: core types, the append-only log and a small server for Linux and Windows) today. More languages will follow over time. Every implementation shares the same on-disk record frame and the same text and MQTT protocols, so a client or a log written in one language can be read by another.
+>
+> **License:** MACBETH is and will always be released under the MIT License. It is a free alternative for private and commercial use, with no usage limits, and the license will never change, as with other libraries that stay MIT.
 
 MACBETH is **not** a wrapper or bridge around Kafka, RabbitMQ or Redis. The storage and delivery engines are implemented in this repository. Redis is used only as an optional state backend (presence, deduplication, rate limiting, device shadow), and Aspire is used only to orchestrate local and test environments.
 
 This README is the **project's second memory**: it records the goals, the architecture, the decisions taken, the current status and the open work. Keep it up to date when a decision changes or a milestone is reached. Every new contributor should start here.
+
+## Why "MACBETH"?
+
+**MACBETH** (*MQTT And Cloud Broker for Event Transport Handling*) takes its name from **Giuseppe Verdi's** iconic opera, itself adapted from **William Shakespeare's** timeless tragedy.
+
+Two great masters, one in literature and one in music, came together to shape a single, cohesive masterpiece. That is the exact philosophy behind this project: in modern distributed architectures, every microservice, edge device, and worker is like a skilled musician. Left alone, they only make noise; when guided by a single score and a steady conductor, they become one unified symphony.
+
+**MACBETH** acts as that **conductor**, directing high-throughput event streams, reliable task queues, and edge MQTT traffic in perfect harmony, all from a single, unified flow.
+
+### The Score: Opera Meets Engineering
+
+Just like a Verdi opera is structured into acts, scenes, and cues, MACBETH maps theatrical concepts directly to its core architecture:
+
+| Operatic Term | Technical Counterpart in MACBETH | Role in the Flow |
+| :--- | :--- | :--- |
+| **The Conductor** | **Router & Orchestra (admin panel)** | Directs every message along the right path using topic policies, wildcards (`+`/`#`), and backpressure. |
+| **The Orchestra** | **Microservices & Edge Devices** | Independent producers, stream consumers, and competing workers playing in sync over MQTT. |
+| **The Score** | **Append-Only Log (`.log` / `.idx`)** | The single source of truth on disk: immutable, ordered, CRC32C-protected, and replayable at any time. |
+| **The Act (*Atto*)** | **Partition Segment** | Self-contained, sequential chapters of events managed with retention and log compaction. |
+| **The Scene (*Scena*)** | **Queue Lease Engine** | Where action happens: competing consumers acquire exclusive leases, send `ACK`/`NACK`, and advance the watermark. |
+| **The Encore** | **Stream Replay & `Seek`** | Kafka-style consumer groups can rewind offsets or seek by timestamp to replay past events without mutating the log. |
+| **The Rehearsal** | **Retry & Backoff** | Failed messages get another chance with exponential backoff before leaving the stage. |
+| **The Tragedy** | **Dead Letter Queue (DLQ)** | Messages that exhaust their attempts exit cleanly into quarantine, ready to be inspected or replayed. |
+| **The Prompter** | **Redis State Layer** | Whispering presence, deduplication keys, rate limits, and device shadows right on cue. |
 
 ---
 
@@ -177,7 +204,9 @@ Last updated: **2026-12-28**.
 
 New since the previous update: MQTT 3.1.1 server with TLS and mutual TLS; PBKDF2 hashed MQTT users; topic ACL; Orchestra API keys with Reader and Admin roles; EF Core code-first schema with the `InitialCreate` migration; encrypted secret store (PostgreSQL, Redis or memory); IoT gateway; request/reply between services; Kubernetes manifests; Terraform for Redis on AWS, Azure and GCP; Rust `macbeth-core` crate, with the frame interop vector verified against .NET.
 
-Pending: setup wizard (`--setup`), Kubernetes, OpenShift and Docker node and pod management in Orchestra, the `macbeth` CLI, the Aspire AppHost sample, and NuGet publishing.
+Setup wizard (done): `Macbeth.Server --setup` lets you choose memory, PostgreSQL or Redis, tests the connection, applies the EF Core migrations, creates the first admin API key (shown once, stored as a hash) and writes `macbeth.setup.json`. The connection string is encrypted with AES-GCM under a master key taken from `MACBETH_MASTER_KEY` or `master.key` in the data directory. Secret endpoints (done): `GET /api/v1/secrets` lists names, `PUT /api/v1/secrets/{name}` stores a value and `DELETE` removes it. Admin key only; values are never returned, and names are validated. Tests: 62 of 62 passing (7 storage, 33 delivery, 22 integration).
+
+Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra, the `macbeth` CLI, the Aspire AppHost sample, and NuGet publishing.
 
 | Area | Status | Notes |
 |---|---|---|
@@ -332,7 +361,7 @@ Known points:
 
 ---
 
-## 9. Rust libraries (planned)
+## 9. Rust libraries and server (in progress)
 
 The project will provide Rust client libraries, **licensed under MIT**, so that Rust applications can speak the MACBETH protocol and reuse the storage record format.
 
@@ -345,6 +374,16 @@ Planned crates (Cargo workspace under `rust/`, not created yet):
 Every crate will carry the MIT license text and a `README.md`. Interoperability tests will check that Rust and .NET produce byte-identical frames for the same input.
 
 ---
+
+### 9.1 Current Rust crates
+
+| Crate | Status | Purpose |
+|---|---|---|
+| `macbeth-core` | Done, 10 tests | Envelope, MQTT topic matcher, CRC-32C, record frame (interop vector checked against .NET) |
+| `macbeth-log` | Done, 3 tests | Append-only segmented log, torn-tail recovery on open, reads across segments |
+| `macbeth-server` | Early, 3 tests | Linux and Windows TCP server with a line protocol: `PUB <topic> <base64>`, `READ <from> <max>`, `PING` |
+
+The Rust server uses the standard library only, so it builds and runs the same way on Linux and Windows. It is a first slice: no MQTT, no auth, no TLS yet. The .NET server remains the full-featured one. Verified: `dotnet publish -r win-x64` and `dotnet publish -r linux-x64` both produce a server build (`Macbeth.Server.exe` and `Macbeth.Server`). Cross-compiling the Rust server to Linux was not run on this machine; the code uses no OS-specific APIs but needs a Linux run to confirm.
 
 ## 10. Getting started
 
@@ -492,6 +531,7 @@ Areas where we especially need help: **storage durability and crash testing**, *
 ## 17. License
 
 - The .NET and Rust code of MACBETH is released under the **MIT License**. See [LICENSE](LICENSE).
+- The license is permanent: MACBETH will always be MIT, free for private and commercial use with no usage limits, and it will not change.
 - Copyright (c) 2026 Francesco Paolo Passaro.
 
 ---
