@@ -1,6 +1,9 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <PackageId>Macbeth.Aspire.Client</PackageId>
+    <Description>MACBETH Aspire Client - part of MACBETH (MQTT And Cloud Broker for Event Transport Handling).</Description>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>

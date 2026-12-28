@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo-black.jpeg" alt="MACBETH logo" width="420">
+</p>
+
 # MACBETH
 
 **MQTT And Cloud Broker for Event Transport Handling**
@@ -170,6 +174,10 @@ Rule: **dependencies point downward.** `Core` depends on nothing. `Storage.Log` 
 ## 5. Current status
 
 Last updated: **2026-12-28**.
+
+New since the previous update: MQTT 3.1.1 server with TLS and mutual TLS; PBKDF2 hashed MQTT users; topic ACL; Orchestra API keys with Reader and Admin roles; EF Core code-first schema with the `InitialCreate` migration; encrypted secret store (PostgreSQL, Redis or memory); IoT gateway; request/reply between services; Kubernetes manifests; Terraform for Redis on AWS, Azure and GCP; Rust `macbeth-core` crate, with the frame interop vector verified against .NET.
+
+Pending: setup wizard (`--setup`), Kubernetes, OpenShift and Docker node and pod management in Orchestra, the `macbeth` CLI, the Aspire AppHost sample, and NuGet publishing.
 
 | Area | Status | Notes |
 |---|---|---|
@@ -485,3 +493,26 @@ Areas where we especially need help: **storage durability and crash testing**, *
 
 - The .NET and Rust code of MACBETH is released under the **MIT License**. See [LICENSE](LICENSE).
 - Copyright (c) 2026 Francesco Paolo Passaro.
+
+---
+
+## 18. Packages
+
+Every library is packable. NuGet packages carry this README, the MIT license and symbol packages (`.snupkg`). Publishing to NuGet.org is planned; the packages build with `dotnet pack`.
+
+| Package | Purpose |
+|---|---|
+| `Macbeth.Core` | Envelope, topic matcher, ACL, password hashing, API keys, AES-GCM, state interfaces |
+| `Macbeth.Storage.Log` | Segmented append-only log, CRC-32C, compaction, retention |
+| `Macbeth.Delivery` | Broker, stream engine, queue lease engine, routing rules |
+| `Macbeth.State.Redis` | Presence, deduplication, rate limiting, device shadow (Redis or in memory) |
+| `Macbeth.Protocol.Mqtt` | MQTT 3.1.1 server and client SDK, TLS and mutual TLS |
+| `Macbeth.Orchestra` | Admin panel HTTP API, secrets store (EF Core, Redis, memory) |
+| `Macbeth.Iot` | Device topic conventions, gateway with presence and shadows |
+| `Macbeth.Services` | Request/reply between microservices with load balancing |
+| `Macbeth.Aspire.Hosting` | AppHost extension `AddMacbethServer` |
+| `Macbeth.Aspire.Client` | Application extension `AddMacbethClient` with health check |
+
+The Rust crate `macbeth-core` (MIT) is in `rust/crates/macbeth-core` and can be published with `cargo publish`.
+
+Logo: `docs/logo.jpeg` (square, used as NuGet package icon), `docs/logo-black.jpeg` (light backgrounds) and `docs/logo-white.jpeg` (dark backgrounds, selected automatically in the README header).
