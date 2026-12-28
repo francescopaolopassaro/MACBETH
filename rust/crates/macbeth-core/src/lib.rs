@@ -6,6 +6,7 @@
 
 pub mod crc;
 pub mod queue;
+pub mod resilience;
 pub mod frame;
 pub mod tenant;
 pub mod topic;

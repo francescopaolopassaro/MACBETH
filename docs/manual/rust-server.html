@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Rust server with a .NET client - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Rust server with a .NET client</h1>
+<p>The Rust server (<code>macbeth-server</code>) is a single small binary that stores messages in the MACBETH log format. A .NET application can write to it and read from it with <code>MacbethRustClient</code>. This is a different wire protocol from the MQTT broker: use the Rust server for simple, self-contained storage and streaming, and the .NET server when you need MQTT.</p>
+<h2>1. Build and start the Rust server</h2>
+<pre>cd rust
+cargo build --release -p macbeth-server
+./target/release/macbeth-server --data ./data --port 1884 --bind 127.0.0.1</pre>
+<p>On Windows the binary is <code>target\release\macbeth-server.exe</code>. Options: <code>--data</code> (log directory, default <code>./data</code>), <code>--port</code> (default 1884), <code>--bind</code> (default 127.0.0.1; use 0.0.0.0 only on a trusted network).</p>
+<h2>2. Use it from .NET</h2>
+<pre>await using var client = await MacbethRustClient.ConnectAsync(\"127.0.0.1\", 1884);
+await client.PingAsync();
+
+long offset = await client.PublishAsync(\"sensors/room1\", Encoding.UTF8.GetBytes(\"21.5\"));
+
+// Read from an offset, up to 100 records (the server caps this at 10,000).
+foreach (var record in await client.ReadAsync(offset, 100))
+{
+    Console.WriteLine($\"{record.Offset} {record.Topic} {Encoding.UTF8.GetString(record.Payload)}\");
+}</pre>
+<p>Each call waits for its reply, so one client handles one request at a time. Use several clients for parallel work.</p>
+<h2>3. The line protocol</h2>
+<table>
+<tr><th>Command</th><th>Reply</th></tr>
+<tr><td><code>PING</code></td><td><code>PONG</code></td></tr>
+<tr><td><code>PUB topic base64</code></td><td><code>OK offset</code>, or <code>ERR bad topic or payload</code></td></tr>
+<tr><td><code>READ from max</code></td><td>One line per record: <code>offset timestampMs topic base64</code>, then <code>END</code></td></tr>
+</table>
+<p>Any other command returns <code>ERR unknown command</code>. You can test it by hand with <code>telnet 127.0.0.1 1884</code>.</p>
+<h2>4. Limits, stated plainly</h2>
+<ul>
+<li>No MQTT on this server: MQTT clients, retained messages and last will need the .NET MQTT broker.</li>
+<li>No authentication and no TLS yet. Bind to 127.0.0.1 or put the server behind a private network.</li>
+<li>No queues, leases or consumer groups on the Rust server yet. Use the .NET broker for those.</li>
+<li>Only <code>PUB</code> and <code>READ</code> are implemented; there is no tenant scoping or presence on this server yet.</li>
+</ul>
+<h2>5. Tested</h2>
+<p>An integration test starts the real <code>macbeth-server</code> binary and runs the .NET client against it: ping, publish, and read back the same record. It runs when the Rust binary has been built, and it is skipped otherwise.</p>
+</main></body>
+</html>

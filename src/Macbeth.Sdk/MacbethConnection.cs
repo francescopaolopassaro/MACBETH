@@ -109,7 +109,7 @@ public sealed class MacbethConnection : IAsyncDisposable
     /// Use it for bulk writes: it keeps the connection busy without flooding memory or the broker.
     /// Returns the number published. If one publish fails, the rest still finish and the first error is thrown.
     /// </summary>
-    public async Task<int> PublishManyAsync(IEnumerable<(string Topic, object Payload)> messages, int maxInFlight = 64, CancellationToken cancellationToken = default)
+    public async Task<int> PublishManyAsync(IEnumerable<(string Topic, object Payload)> messages, int maxInFlight = 64, CancellationToken cancellationToken = default, IProgress<BulkProgress>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(messages);
         if (maxInFlight < 1)
@@ -120,7 +120,12 @@ public sealed class MacbethConnection : IAsyncDisposable
         using var gate = new SemaphoreSlim(maxInFlight, maxInFlight);
         var pending = new List<Task>();
         var published = 0;
+        var failed = 0;
+        var total = messages is ICollection<(string Topic, object Payload)> counted ? counted.Count : -1;
+        var started = DateTimeOffset.UtcNow;
         Exception? firstError = null;
+
+        void Report() => progress?.Report(BulkProgress.Create(published, failed, total, started));
 
         foreach (var (topic, payload) in messages)
         {
@@ -137,10 +142,12 @@ public sealed class MacbethConnection : IAsyncDisposable
                 }
                 catch (Exception ex)
                 {
+                    Interlocked.Increment(ref failed);
                     Interlocked.CompareExchange(ref firstError, ex, null);
                 }
                 finally
                 {
+                    Report();
                     gate.Release();
                 }
             }

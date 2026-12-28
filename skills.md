@@ -64,6 +64,20 @@ The full list is in `docs/manual/`.
 - Use one `MacbethConnection` per process and instance. Dispose it when the service stops.
 - Test against a local server with `dotnet run --project src/Macbeth.Server`, or in-process with `MacbethBroker` and `MqttServer` as the integration tests do.
 
+## Queues, tenants and retry (.NET)
+
+- Queues: `MacbethQueueClient` (`CreateAsync`, `EnqueueAsync`, `DequeueAsync`, `AckAsync`, `NackAsync`, `ReplayDeadLettersAsync`). Delivery is at least once: make handlers idempotent.
+- Tenants: pass `tenant:` to `MacbethConnection.ConnectAsync`. Topics and presence are scoped under `tenants/{tenant}/...`.
+- Bulk writes: `PublishManyAsync(messages, maxInFlight)` keeps a fixed number of publishes in flight.
+- Retry: `RetryPolicy.ExecuteAsync` (exponential backoff with jitter, transient errors only).
+- Rate limit: `RateLimiter` paces one client's outbound calls. Between services, prefer a queue when a target is near saturation.
+
+## Rust server (line protocol, not MQTT)
+
+- Run `macbeth-server --data ./data --port 1884` from `rust/`.
+- .NET: `MacbethRustClient.ConnectAsync(host, 1884)`, then `PingAsync`, `PublishAsync(topic, bytes)`, `ReadAsync(from, max)`.
+- Only PUB and READ exist. No auth, no TLS, no queues, no tenants yet. See docs/manual/rust-server.html.
+
 ## Build and test
 
 ```bash

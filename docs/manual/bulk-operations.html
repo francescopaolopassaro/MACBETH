@@ -22,6 +22,49 @@ Console.WriteLine($"published {sent}");</pre>
 </table>
 <h2>Errors</h2>
 <p>If one publish fails, the rest still finish, and the first error is thrown when the batch ends. The return value is the number that succeeded only when no error occurred, so treat an exception as "some messages may be missing" and retry the failed topics.</p>
+<h2>Progress</h2>
+<p>Pass an <code>IProgress&lt;BulkProgress&gt;</code> to receive snapshots while the batch runs. Each snapshot has <code>Done</code>, <code>Failed</code>, <code>Total</code>, <code>Percent</code>, <code>Elapsed</code> and <code>Remaining</code>, the estimated time left.</p>
+<pre>var progress = new Progress&lt;BulkProgress&gt;(p =&gt; Console.WriteLine($"{p.Percent}% ({p.Done} done, {p.Failed} failed), about {p.Remaining} left"));
+await writer.PublishManyAsync(messages, maxInFlight: 64, progress: progress);</pre>
+<p>Percent is null when the input has no known count (for example, a lazy sequence that is not a collection). Remaining time is estimated from the average speed so far.</p>
+<h2>Retry and pacing</h2>
+<p>Wrap a batch in <code>RetryPolicy.ExecuteAsync</code> to retry transient failures with jittered backoff. Use <code>RateLimiter</code> only to pace one client. Between services, when a target is near saturation, send the work to a queue instead of rate limiting (see <a href="queues.html">Queues</a>).</p>
+<h2>Worked example: a nightly import of 500,000 readings</h2>
+<p>The job runs in the background, reports progress without blocking the caller, and keeps going when single messages fail.</p>
+<pre>public async Task&lt;BulkProgress?&gt; RunNightlyImportAsync(IEnumerable&lt;Reading&gt; readings, CancellationToken ct)
+{
+    await using var writer = await MacbethConnection.ConnectAsync("mqtt://broker:1883", "nightly-import", "importer-1");
+
+    BulkProgress? last = null;
+    var progress = new Progress&lt;BulkProgress&gt;(p =&gt;
+    {
+        last = p;
+        // Push the percentage to a dashboard, a log, or a status topic (for example batch/nightly/status).
+        Console.WriteLine($"{p.Percent}% | done {p.Done} | failed {p.Failed} | left {p.Remaining}");
+    });
+
+    var messages = readings.Select(r =&gt; ($"meters/{r.MeterId}/reading", (object)r));
+
+    try
+    {
+        // Each publish is retried on transient network errors before it counts as failed.
+        var policy = new RetryPolicy(maxAttempts: 4);
+        await policy.ExecuteAsync(token =&gt; writer.PublishManyAsync(messages, maxInFlight: 128, token, progress), ct: ct);
+    }
+    catch (Exception ex)
+    {
+        // The first error is rethrown after the rest of the batch finished. Count, log and retry only the failed items.
+        Console.Error.WriteLine($"import finished with errors: {ex.Message}");
+    }
+    return last;
+}</pre>
+<p>Notes for this example:</p>
+<ul>
+<li>Percent is known when the input is a collection; for a lazy sequence, count it first or accept <code>null</code>.</li>
+<li><code>maxInFlight</code> sets the memory and broker load. Start at 128 and measure.</li>
+<li>Failed items are not stored automatically. Keep your own list of failed topics if you need a second pass.</li>
+<li>Run long imports with a <code>CancellationToken</code> that stops on shutdown.</li>
+</ul>
 <h2>Heavy operations in general</h2>
 <ul>
 <li>Use one connection per process; it can carry many publishes at once.</li>
