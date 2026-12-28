@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Storage log - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Storage: the append-only log</h1>
+<p>Every message is first written to an append-only log. The log is a set of segment files. Each record is framed with its length and a CRC-32C checksum, so a torn write at the end of a file is detected and cut off on restart.</p>
+<h2>Files</h2>
+<table>
+<tr><th>File</th><th>Content</th></tr>
+<tr><td><code>{offset:D20}.log</code></td><td>Records of one segment, in order.</td></tr>
+<tr><td><code>{offset:D20}.idx</code></td><td>Persistent index of the segment: sparse offset index and sparse time index. Written when the segment is sealed and when the log is closed.</td></tr>
+</table>
+<h2>Opening a log</h2>
+<p>For each segment, the index file is used only if it matches the segment file exactly (same length, valid header). Otherwise the segment is scanned again: records are checked, a torn tail is cut off, and the index is rebuilt. A missing or corrupt index therefore never loses data; it only costs a scan.</p>
+<h2>Time lookup</h2>
+<pre>long? offset = log.FindOffsetByTimestamp(timestampMs);  // first record at or after the time, or null</pre>
+<p>Segments are skipped by their last timestamp. Inside a segment, a binary search on the sparse time index picks a starting point, so only a short range is read. Timestamps must grow with offsets, which is the normal case for messages published in order.</p>
+<h2>Limits</h2>
+<ul>
+<li>Retention (delete segments by size or age) and compaction by key are not implemented yet.</li>
+<li>The index is sparse: one entry every <code>IndexIntervalBytes</code> bytes (default 4096).</li>
+</ul>
+</main></body>
+</html>

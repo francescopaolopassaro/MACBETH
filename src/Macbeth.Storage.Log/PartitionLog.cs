@@ -130,8 +130,11 @@ public sealed class PartitionLog : IDisposable
             if (active.Index.Count == 0 || active.Size - active.LastIndexPosition >= _options.IndexIntervalBytes)
             {
                 active.Index.Add((offset, active.Size));
+                active.TimeIndex.Add((envelope.TimestampMs, offset));
                 active.LastIndexPosition = active.Size;
             }
+
+            active.LastTimestamp = envelope.TimestampMs;
 
             active.Size += frameLength;
             active.NextOffset = offset + 1;
@@ -178,28 +181,66 @@ public sealed class PartitionLog : IDisposable
 
     /// <summary>
     /// Returns the first offset whose timestamp is &gt;= <paramref name="timestampMs"/>, assuming timestamps
-    /// grow with offsets. This is a linear scan; a persistent time index (.tidx) is planned.
+    /// grow with offsets. Segments are skipped by their last timestamp, and inside a segment the sparse time index
+    /// is searched by binary search, so only a short range is read.
     /// </summary>
     public long? FindOffsetByTimestamp(long timestampMs)
     {
-        var offset = EarliestOffset;
-        while (true)
+        lock (_gate)
         {
-            var batch = Read(offset, 1024);
-            if (batch.Count == 0)
+            foreach (var segment in _segments)
             {
-                return null;
-            }
-
-            foreach (var record in batch)
-            {
-                if (record.Envelope.TimestampMs >= timestampMs)
+                if (segment.LastTimestamp < 0 || segment.LastTimestamp < timestampMs)
                 {
-                    return record.Offset;
+                    continue;
+                }
+
+                var start = segment.BaseOffset;
+                var time = segment.TimeIndex;
+                var lo = 0;
+                var hi = time.Count - 1;
+                var found = -1;
+                while (lo <= hi)
+                {
+                    var mid = lo + (hi - lo) / 2;
+                    if (time[mid].Timestamp < timestampMs)
+                    {
+                        found = mid;
+                        lo = mid + 1;
+                    }
+                    else
+                    {
+                        hi = mid - 1;
+                    }
+                }
+
+                if (found >= 0)
+                {
+                    start = time[found].Offset;
+                }
+
+                var offset = start;
+                while (true)
+                {
+                    var batch = Read(offset, 1024);
+                    if (batch.Count == 0)
+                    {
+                        break;
+                    }
+
+                    foreach (var record in batch)
+                    {
+                        if (record.Envelope.TimestampMs >= timestampMs)
+                        {
+                            return record.Offset;
+                        }
+                    }
+
+                    offset = batch[^1].Offset + 1;
                 }
             }
 
-            offset = batch[^1].Offset + 1;
+            return null;
         }
     }
 
@@ -308,6 +349,10 @@ public sealed class PartitionLog : IDisposable
             _disposed = true;
             _active?.Dispose();
             _active = null;
+            if (_segments.Count > 0)
+            {
+                PersistIndex(_segments[^1]);
+            }
         }
     }
 
@@ -326,7 +371,21 @@ public sealed class PartitionLog : IDisposable
             }
 
             var segment = new Segment(baseOffset, files[i]);
-            var truncated = Scan(segment);
+            var truncated = false;
+            if (SegmentIndexFile.TryLoad(files[i], out var loaded))
+            {
+                segment.Size = loaded.Size;
+                segment.NextOffset = loaded.NextOffset;
+                segment.LastTimestamp = loaded.LastTimestamp;
+                segment.Index.AddRange(loaded.Index);
+                segment.TimeIndex.AddRange(loaded.TimeIndex);
+                segment.LastIndexPosition = loaded.Index.Count > 0 ? loaded.Index[^1].Position : -1;
+            }
+            else
+            {
+                truncated = Scan(segment);
+            }
+
             _segments.Add(segment);
 
             if (truncated)
@@ -401,8 +460,11 @@ public sealed class PartitionLog : IDisposable
                 if (segment.Index.Count == 0 || pos - segment.LastIndexPosition >= _options.IndexIntervalBytes)
                 {
                     segment.Index.Add((record.Offset, pos));
+                    segment.TimeIndex.Add((record.Envelope.TimestampMs, record.Offset));
                     segment.LastIndexPosition = pos;
                 }
+
+                segment.LastTimestamp = record.Envelope.TimestampMs;
 
                 pos += HeaderLength + bodyLength;
                 expected = record.Offset + 1;
@@ -428,9 +490,27 @@ public sealed class PartitionLog : IDisposable
     private void RollSegment(long baseOffset)
     {
         _active?.Dispose();
+        if (_segments.Count > 0)
+        {
+            PersistIndex(_segments[^1]);
+        }
+
         var segment = new Segment(baseOffset, Path.Combine(_directory, $"{baseOffset:D20}.log"));
         _segments.Add(segment);
         OpenActive(segment);
+    }
+
+    private static void PersistIndex(Segment segment)
+    {
+        try
+        {
+            var length = new FileInfo(segment.Path).Length;
+            SegmentIndexFile.Save(segment.Path, length, segment.Size, segment.NextOffset, segment.LastTimestamp, segment.Index, segment.TimeIndex);
+        }
+        catch (IOException)
+        {
+            // The index is an optimisation: without it the segment is simply scanned again on open.
+        }
     }
 
     private void OpenActive(Segment segment)
@@ -543,5 +623,11 @@ public sealed class PartitionLog : IDisposable
         public List<(long Offset, long Position)> Index { get; } = [];
 
         public long LastIndexPosition { get; set; } = -1;
+
+        /// <summary>Sparse time index: (timestamp, offset) pairs, in ascending order, at the same points as <see cref="Index"/>.</summary>
+        public List<(long Timestamp, long Offset)> TimeIndex { get; } = [];
+
+        /// <summary>Timestamp of the last record in this segment, or -1 when it is empty.</summary>
+        public long LastTimestamp { get; set; } = -1;
     }
 }

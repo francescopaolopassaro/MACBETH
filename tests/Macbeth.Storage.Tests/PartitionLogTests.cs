@@ -123,4 +123,71 @@ public sealed class PartitionLogTests : IDisposable
 
     private static MessageEnvelope Envelope(string topic, string payload, string? key = null) =>
         new(topic, Encoding.UTF8.GetBytes(payload), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), key);
+
+    private static MessageEnvelope At(long ts, string text) => new("sensors/t", Encoding.UTF8.GetBytes(text), ts);
+
+    [Fact]
+    public void Time_lookup_across_segments_matches_a_linear_scan()
+    {
+        var dir = Path.Combine(_root, "time");
+        var options = new PartitionLogOptions { SegmentMaxBytes = 512, IndexIntervalBytes = 64, FlushOnAppend = false };
+        using (var log = new PartitionLog(dir, options))
+        {
+            for (var i = 0; i < 400; i++) log.Append(At(1_000 + i * 10, $"m{i}"));
+        }
+
+        using var reopened = new PartitionLog(dir, options);
+        Assert.Equal(0, reopened.FindOffsetByTimestamp(0));
+        Assert.Equal(0, reopened.FindOffsetByTimestamp(1_000));
+        Assert.Equal(50, reopened.FindOffsetByTimestamp(1_495));
+        Assert.Equal(399, reopened.FindOffsetByTimestamp(1_000 + 399 * 10));
+        Assert.Null(reopened.FindOffsetByTimestamp(1_000 + 400 * 10));
+    }
+
+    [Fact]
+    public void Persisted_index_is_rebuilt_when_missing_or_corrupt()
+    {
+        var dir = Path.Combine(_root, "rebuild");
+        var options = new PartitionLogOptions { SegmentMaxBytes = 512, IndexIntervalBytes = 64, FlushOnAppend = false };
+        using (var log = new PartitionLog(dir, options))
+        {
+            for (var i = 0; i < 100; i++) log.Append(At(5_000 + i, $"r{i}"));
+        }
+
+        var indexFiles = Directory.GetFiles(dir, "*.idx");
+        Assert.NotEmpty(indexFiles);
+
+        // Corrupt one index and delete another: both must be ignored and rebuilt from the log.
+        File.WriteAllBytes(indexFiles[0], [1, 2, 3, 4, 5]);
+        if (indexFiles.Length > 1) File.Delete(indexFiles[1]);
+
+        using var reopened = new PartitionLog(dir, options);
+        Assert.Equal(100, reopened.NextOffset);
+        Assert.Equal(42, reopened.FindOffsetByTimestamp(5_042));
+        var all = reopened.Read(0, 1000);
+        Assert.Equal(100, all.Count);
+        Assert.Equal("r99", Encoding.UTF8.GetString(all[99].Envelope.Payload.Span));
+    }
+
+    [Fact]
+    public void Persisted_index_is_not_trusted_after_the_segment_file_changes()
+    {
+        var dir = Path.Combine(_root, "changed");
+        var options = new PartitionLogOptions { SegmentMaxBytes = 1_000_000, IndexIntervalBytes = 64, FlushOnAppend = false };
+        using (var log = new PartitionLog(dir, options))
+        {
+            for (var i = 0; i < 20; i++) log.Append(At(100 + i, $"c{i}"));
+        }
+
+        // Append a torn half-frame to the only segment, as a crash mid-write would leave it.
+        var segment = Directory.GetFiles(dir, "*.log").Single();
+        using (var fs = new FileStream(segment, FileMode.Append, FileAccess.Write))
+        {
+            fs.Write([9, 0, 0, 0, 1, 2, 3]);
+        }
+
+        using var reopened = new PartitionLog(dir, options);
+        Assert.Equal(20, reopened.NextOffset);
+        Assert.Equal(20, reopened.Read(0, 1000).Count);
+    }
 }

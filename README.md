@@ -189,7 +189,7 @@ MACBETH/
 │   ├── Macbeth.Aspire.Hosting/     AppHost extensions: AddMacbethServer(...)
 │   └── Macbeth.Aspire.Client/      Application extensions: AddMacbethClient(...), health check
 └── tests/
-    ├── Macbeth.Storage.Tests/      Log, recovery, CRC, segment roll (7 tests passing)
+    ├── Macbeth.Storage.Tests/      Log, recovery, CRC, segment roll, persistent index (10 tests passing)
     ├── Macbeth.Delivery.Tests/     Broker, queues, streams, topic matcher (36 tests passing)
     └── Macbeth.Integration.Tests/  End-to-end tests: MQTT, HTTP API, login, secrets, platform, SDK, logs, tenant ACL, Rust server interop (51 tests passing)
 ```
@@ -208,7 +208,7 @@ Setup wizard (done): `Macbeth.Server --setup` lets you choose memory, PostgreSQL
 
 Aspire AppHost (done): `src/Macbeth.Aspire.AppHost` starts a MACBETH server (MQTT 1883, HTTP 8080) and the sample client with `dotnet run --project src/Macbeth.Aspire.AppHost`. It builds; the run itself has not been checked in the Aspire dashboard yet. Tests: 62 of 62 .NET passing, 16 of 16 Rust passing.
 
-Cluster and image management in Orchestra (done, unit-tested with a fake runner): `GET /api/v1/platform/nodes?cli=kubectl|oc`, `GET /api/v1/platform/pods?namespace=...`, `POST /api/v1/platform/manifests` (apply YAML or JSON from the body), `DELETE /api/v1/platform/pods/{namespace}/{name}`, and `POST /api/v1/platform/images/push` (registry credentials read from the secret store as `user:password`, sent to `docker login --password-stdin`). The CLI is chosen from an allow-list (`kubectl` or `oc`), commands run without a shell, and names are validated. Not yet run against a real cluster or OpenShift; that needs a live environment. Tests: 74 of 74 .NET passing (7 storage, 33 delivery, 34 integration).
+Cluster and image management in Orchestra (done, unit-tested with a fake runner): `GET /api/v1/platform/nodes?cli=kubectl|oc`, `GET /api/v1/platform/pods?namespace=...`, `POST /api/v1/platform/manifests` (apply YAML or JSON from the body), `DELETE /api/v1/platform/pods/{namespace}/{name}`, and `POST /api/v1/platform/images/push` (registry credentials read from the secret store as `user:password`, sent to `docker login --password-stdin`). The CLI is chosen from an allow-list (`kubectl` or `oc`), commands run without a shell, and names are validated. Not yet run against a real cluster or OpenShift; that needs a live environment. Tests: 74 of 74 .NET passing (10 storage, 36 delivery, 51 integration).
 
 Developer SDK (done): `Macbeth.Sdk` connects a service in a few lines: `await using var mb = await MacbethConnection.ConnectAsync("mqtt://localhost:1883", "orders");`, then `PublishAsync`, `SubscribeAsync` with MQTT wildcards, and automatic presence. Each instance publishes a retained status on `services/{service}/{instance}/status` with a heartbeat every 10 seconds; if it crashes, the last-will marks it offline. `GET /api/v1/services` lists services and their live instances.
 
@@ -218,7 +218,7 @@ Dashboard theme: dark only (decided). The cluster page and the existing KPI widg
 
 Multi-pod logs (done): `GET /api/v1/platform/logs` streams the logs of every pod and container matching a label selector, as server-sent events, and the cluster page has a log panel. Attribution: the behaviour was studied from the MIT-licensed Lens extension `andrea-falco/lens-multi-pod-logs`; the implementation is MACBETH's own. Not yet run against a live cluster.
 
-Rust parity (rule: updated at every step): `macbeth-core` has tenant scoping and the work queue engine (leases, ack, nack, dead letters, replay), with the same rules as .NET. Rust tests: 36 of 36 passing (core 27, log 3, server 4 unit + 2 interop against the real binary). `macbeth-client` (Rust client for the server queues, retry and overflow) is built and tested. .NET: 94 of 94 passing (storage 7, delivery 36, integration 51). `macbeth-core` also has retry backoff, a token-bucket rate limiter and a bounded overflow publisher (`spill`). The `macbeth-server` line protocol (PUB, READ, and work queues QCREATE/QPUB/QDEQ/QACK/QNACK/QSTATS/QREPLAY, in memory) works with the .NET `MacbethRustClient`, tested against the real binary. Still missing in Rust: stream network API, bulk publish with progress, state services, auth, TLS, MQTT on the server.
+Rust parity (rule: updated at every step): `macbeth-core` has tenant scoping and the work queue engine (leases, ack, nack, dead letters, replay), with the same rules as .NET. Rust tests: 36 of 36 passing (core 27, log 3, server 4 unit + 2 interop against the real binary). `macbeth-client` (Rust client for the server queues, retry and overflow) is built and tested. .NET: 97 of 97 passing (storage 10, delivery 36, integration 51). `macbeth-core` also has retry backoff, a token-bucket rate limiter and a bounded overflow publisher (`spill`). The `macbeth-server` line protocol (PUB, READ, and work queues QCREATE/QPUB/QDEQ/QACK/QNACK/QSTATS/QREPLAY, in memory) works with the .NET `MacbethRustClient`, tested against the real binary. Still missing in Rust: stream network API, bulk publish with progress, state services, auth, TLS, MQTT on the server.
 
 Validation status (this machine):
 - `docker/docker-compose.yml`: `docker compose config` passes.
@@ -233,7 +233,7 @@ Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra, 
 | Solution and project structure | Done | All projects from the spec exist and build. |
 | `Macbeth.Core`: `MessageEnvelope`, `TopicMatcher` | Done | MQTT `+` / `#` rules, `$` topics excluded from root wildcards. Tested. |
 | `Macbeth.Storage.Log`: segmented log, recovery, CRC-32C | Done | Append, read by offset, segment roll, torn-tail truncation, linear timestamp lookup. Tested (7 tests). |
-| `Macbeth.Storage.Log`: persistent `.idx` / `.tidx` | Not started | Sparse index is rebuilt in memory on open. Time lookup is a linear scan. |
+| `Macbeth.Storage.Log`: persistent `.idx` / time index | Done | Offset and time index saved per segment, trusted only when the segment file matches; rebuilt otherwise. Time lookup uses binary search. Tested (10 storage tests). |
 | `Macbeth.Storage.Log`: compaction and retention | Not started | |
 | `Macbeth.Delivery`: StreamEngine, QueueLeaseEngine | Done | Queues: leases, ack, nack, reclaim, DLQ, replay, TTL, dead-letter exchange. Streams: consumer groups, commit, seek. 35 tests. Consumer groups persist their offsets across restarts (tested), and expose lag and listing. |
 | `Macbeth.State.Redis` | Done (in-memory and Redis) | Presence, dedup, rate limit, device shadow. Redis implementation written; not yet run against a live Redis. |
@@ -253,7 +253,7 @@ Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra, 
 
 ### Milestone 1: Storage and topic model (in progress)
 - [x] Envelope, topic matcher, segmented log, recovery, CRC-32C.
-- [ ] Persistent `.idx` and `.tidx` with rebuild on open.
+- [x] Persistent `.idx` and time index with rebuild on open.
 - [ ] Retention policy (by size and by age) and log compaction by key with tombstones.
 
 ### Milestone 2: Delivery engines
