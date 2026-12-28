@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo-black.jpeg" alt="MACBETH logo" width="420">
+  <img src="docs/logo-black.jpeg" alt="MACBETH logo" >
 </p>
 
 # MACBETH
