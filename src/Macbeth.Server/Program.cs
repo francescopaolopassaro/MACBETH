@@ -4,6 +4,8 @@ using Macbeth.Orchestra.Setup;
 using Macbeth.Core.Security;
 using Macbeth.Core.State;
 using Macbeth.Delivery;
+using Macbeth.Delivery.Replication;
+using System.Security.Cryptography.X509Certificates;
 using Macbeth.Protocol.Mqtt;
 using Macbeth.Server;
 using Macbeth.State.Redis;
@@ -57,7 +59,8 @@ else
 
 builder.Services.AddSingleton(secrets);
 builder.Services.AddSingleton<Macbeth.Orchestra.Platform.ICommandRunner>(new Macbeth.Orchestra.Platform.ProcessCommandRunner());
-builder.Services.AddSingleton(_ => new MacbethBroker(dataDirectory, new BrokerOptions { RetentionMaxBytes = retentionBytes }));
+var clustered = !string.IsNullOrWhiteSpace(config["Macbeth:Cluster:NodeId"]);
+builder.Services.AddSingleton(_ => new MacbethBroker(dataDirectory, new BrokerOptions { RetentionMaxBytes = retentionBytes, Replicated = clustered }));
 builder.Services.AddSingleton(new TopicAcl());
 
 // Orchestra API keys. Priority: configured admin key, then the key saved by the wizard, then a generated key printed once.
@@ -89,10 +92,22 @@ var certificate = string.IsNullOrWhiteSpace(certificatePath)
 Console.WriteLine(certificate is null
     ? $"MQTT on port {mqttPort}: plain TCP (no TLS). Set Macbeth:Mqtt:Tls:CertificatePath to enable TLS."
     : $"MQTT on port {mqttPort}: TLS enabled.");
+// Anonymous MQTT is for one machine only: without credentials the listener stays on loopback,
+// unless Macbeth:Mqtt:AllowAnonymous says that open network access is wanted.
+var mqttUsername = string.IsNullOrEmpty(config["Macbeth:Mqtt:Username"]) ? null : config["Macbeth:Mqtt:Username"];
+var mqttHasCredentials = mqttUsers.Count > 0 || mqttUsername is not null;
+var mqttAddress = config["Macbeth:Mqtt:IpAddress"] ?? "0.0.0.0";
+if (!mqttHasCredentials && !config.GetValue("Macbeth:Mqtt:AllowAnonymous", false) && mqttAddress != "127.0.0.1")
+{
+    mqttAddress = "127.0.0.1";
+    Console.WriteLine("MQTT has no users: listening on 127.0.0.1 only. Configure Macbeth:Mqtt:Users (or Username), or set Macbeth:Mqtt:AllowAnonymous=true.");
+}
+
 builder.Services.AddSingleton(sp => new MqttServer(sp.GetRequiredService<MacbethBroker>(), new MqttServerOptions
 {
     Port = mqttPort,
-    Username = config["Macbeth:Mqtt:Username"],
+    IpAddress = mqttAddress,
+    Username = mqttUsername,
     Password = config["Macbeth:Mqtt:Password"],
     Acl = sp.GetRequiredService<TopicAcl>(),
     Users = mqttUsers,
@@ -136,5 +151,35 @@ app.MapMacbethState();
 // Make sure the broker is closed cleanly when the host stops.
 var broker = app.Services.GetRequiredService<MacbethBroker>();
 app.Lifetime.ApplicationStopped.Register(broker.Dispose);
+
+// Cluster mode: Macbeth:Cluster:NodeId, Listen, Peers:<node>=<host:port>, Token, and Tls:* off this machine.
+var nodeId = config["Macbeth:Cluster:NodeId"];
+if (!string.IsNullOrWhiteSpace(nodeId))
+{
+    X509Certificate2? Pfx(string name) => config[$"Macbeth:Cluster:Tls:{name}"] is { Length: > 0 } path
+        ? X509CertificateLoader.LoadPkcs12FromFile(path, config["Macbeth:Cluster:Tls:CertificatePassword"])
+        : null;
+    ClusterTls? tls = null;
+    if (config["Macbeth:Cluster:Tls:AuthorityPath"] is { Length: > 0 } authority)
+    {
+        var own = Pfx("CertificatePath") ?? throw new InvalidOperationException("Macbeth:Cluster:Tls:CertificatePath is missing.");
+        tls = new ClusterTls(own, Pfx("ClientCertificatePath") ?? own, X509CertificateLoader.LoadCertificateFromFile(authority));
+    }
+
+    var node = Macbeth.Delivery.Replication.ClusterNode.Start(broker, new ClusterOptions
+    {
+        NodeId = nodeId,
+        Listen = config["Macbeth:Cluster:Listen"] ?? throw new InvalidOperationException("Macbeth:Cluster:Listen is missing."),
+        Peers = config.GetSection("Macbeth:Cluster:Peers").GetChildren().ToDictionary(s => s.Key, s => s.Value ?? string.Empty, StringComparer.Ordinal),
+        Token = config["Macbeth:Cluster:Token"] ?? string.Empty,
+        Tls = tls,
+        SnapshotEntries = long.TryParse(config["Macbeth:Cluster:SnapshotEntries"], out var every) && every > 0 ? every : 10_000,
+    });
+    app.Lifetime.ApplicationStopping.Register(node.Dispose);
+    app.MapGet("/cluster", (HttpRequest request) => apiKeys.TryValidate(request.Headers["X-Api-Key"].FirstOrDefault(), out _)
+        ? Results.Ok(new { node = nodeId, role = node.Role.ToString(), term = node.Term, leader = node.Leader })
+        : Results.Unauthorized());
+    Console.WriteLine($"Cluster node {nodeId}.");
+}
 
 app.Run();

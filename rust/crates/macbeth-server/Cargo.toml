@@ -10,6 +10,8 @@ rust-version.workspace = true
 [dependencies]
 macbeth-core = { path = "../macbeth-core" }
 macbeth-log = { path = "../macbeth-log" }
+# TLS for the MQTT listener only. macbeth-core and macbeth-log stay standard-library only.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [dev-dependencies]
-macbeth-client = { path = "../macbeth-client" }
+macbeth-client = { path = "../macbeth-client", features = ["tls"] }

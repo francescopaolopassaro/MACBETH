@@ -28,7 +28,7 @@ foreach (var record in await client.ReadAsync(offset, 100))
 <tr><td><code>PUB topic base64</code></td><td><code>OK offset</code>, or <code>ERR bad topic or payload</code></td></tr>
 <tr><td><code>READ from max</code></td><td>One line per record: <code>offset timestampMs topic base64</code>, then <code>END</code></td></tr>
 </table>
-<p>Any other command returns <code>ERR unknown command</code>. You can test it by hand with <code>telnet 127.0.0.1 1884</code>.</p>
+<p>The other commands are described in the sections below. Any unknown command returns <code>ERR unknown command</code>. You can test it by hand with <code>telnet 127.0.0.1 1884</code>.</p>
 <h2>4. Work queues on the Rust server</h2>
 <p>The Rust server also runs work queues with the same delivery rules as the .NET broker: a leased message is hidden until it is acked or its lease expires, a nack returns it after a delay, and after <code>maxDeliveries</code> attempts it goes to the dead-letter list.</p>
 <pre>using var client = await MacbethRustClient.ConnectAsync("127.0.0.1", 1884);
@@ -42,17 +42,72 @@ foreach (var lease in await client.QueueDequeueAsync("orders", max: 10))
 }
 
 var stats = await client.QueueStatsAsync("orders");   // Ready, Delayed, Leased, Dead</pre>
-<p>Protocol lines: <code>QCREATE</code>, <code>QPUB</code>, <code>QDEQ</code> (one <code>L token offset attempt topic base64</code> line per lease, then <code>END</code>), <code>QACK</code>, <code>QNACK</code>, <code>QSTATS</code>, <code>QREPLAY</code>. Queue names: letters, digits, <code>-</code>, <code>_</code>, <code>.</code>, up to 64 characters.</p>
-<p class="note">Queues on the Rust server are kept in memory. The message log is durable, but queue state is lost when the server stops. Use the .NET broker when queue state must survive a restart.</p>
+<p>Bulk publish: <code>BULK &lt;topic&gt; &lt;count&gt;</code> is followed by <code>count</code> base64 payload lines on the same connection. The server answers <code>READY</code>, sends <code>PROGRESS &lt;done&gt;</code> every 1000 lines, and ends with <code>OK &lt;stored&gt; &lt;rejected&gt; &lt;first offset&gt; &lt;last offset&gt;</code>. Every line is consumed, invalid ones included (they are counted as rejected), so the connection stays in step. At most 10 million lines per command. In .NET, <code>MacbethRustClient.BulkPublishAsync(topic, payloads, progress)</code> runs the same exchange and returns the stored, rejected and offset range.</p>
+<p>Protocol lines: <code>QCREATE &lt;queue&gt; &lt;max deliveries&gt; &lt;lease ms&gt; [dead-letter topic]</code>, <code>QPUB</code>, <code>QDEQ</code> (one <code>L token offset attempt topic base64</code> line per lease, then <code>END</code>), <code>QACK</code>, <code>QNACK</code>, <code>QSTATS</code>, <code>QREPLAY</code>. Queue names: letters, digits, <code>-</code>, <code>_</code>, <code>.</code>, up to 64 characters.</p>
+<p class="note">Queues are durable: see "Durable queues" below.</p>
 
-<h2>5. Limits, stated plainly</h2>
+<h2>5. Running it in production</h2>
 <ul>
-<li>No MQTT on this server: MQTT clients, retained messages and last will need the .NET MQTT broker.</li>
-<li>No authentication and no TLS yet. Bind to 127.0.0.1 or put the server behind a private network.</li>
-<li>Queues are in memory only (see section 4). No consumer groups on the Rust server yet.</li>
-<li>Log commands are PUB and READ, queue commands are listed in section 4. No tenant scoping or presence on this server yet.</li>
+<li><b>Authentication of the line protocol</b>: <code>--token-file &lt;file&gt;</code> or the <code>MACBETH_TOKEN</code> environment variable (16 characters or more). The first line of a connection must be <code>AUTH &lt;token&gt;</code>. In .NET: <code>ConnectAsync(host, port, new RustConnectionOptions(token, UseTls: true))</code>; in Rust: <code>Client::connect_with_token</code>.</li>
+<li><b>TLS</b>: <code>--tls-cert</code> and <code>--tls-key</code> for the line protocol, <code>--client-ca</code> to require client certificates; <code>--mqtt-tls-*</code> for MQTT. In Rust: the <code>tls</code> feature of <code>macbeth-client</code>, with <code>Client::connect_tls(address, server_name, tls_config(ca, client_certificate)?, token)</code>.</li>
+<li><b>Network guard</b>: with <code>--bind</code> set to a non-loopback address the server does not start unless the line protocol has a token (or client CA) and MQTT has users (or client CA). <code>--allow-anonymous</code> overrides.</li>
+<li><b>Durability</b>: the log is flushed to disk before a publish is acknowledged (bulk: at each progress line and at the end). <code>--no-fsync</code> is faster and loses the last records on power loss.</li>
+<li><b>Limits</b>: <code>--max-connections</code> (default 1024 per port); lines up to 2 MiB; MQTT packets up to 256 KiB; 1000 subscriptions per connection; 10 seconds to send CONNECT or AUTH; an MQTT client that falls 2048 packets behind is disconnected.</li>
+<li><b>Replication</b>: <a href="cluster.html">cluster mode</a> replicates messages, queues, exchanges, partitions, offsets and <a href="transactions.html">transactions</a>.</li>
+<li><b>Not there yet</b>: no tenants, no per-topic permissions on the line protocol (the token gives full access). <a href="monitoring.html">Metrics</a> are served on <code>--metrics-port</code>.</li>
 </ul>
 <h2>6. Tested</h2>
 <p>Integration tests start the real <code>macbeth-server</code> binary and run the .NET client against it: ping, publish and read back a record; and a full queue cycle (create, enqueue, lease, nack, redeliver with attempt 2, ack, stats). They run when the Rust binary has been built, and are skipped otherwise.</p>
+<h2>Consumer groups</h2>
+<table>
+<tr><th>Command</th><th>Reply</th></tr>
+<tr><td><code>GREAD &lt;group&gt; [max]</code></td><td>Records after the group&apos;s committed offset, one per line, then <code>END</code>. Does not commit.</td></tr>
+<tr><td><code>GCOMMIT &lt;group&gt; &lt;next&gt;</code></td><td><code>OK &lt;next&gt;</code>, or an error when the offset is beyond the end of the log.</td></tr>
+<tr><td><code>GLAG &lt;group&gt;</code></td><td><code>LAG &lt;n&gt;</code>: records not yet committed.</td></tr>
+<tr><td><code>GROUPS</code></td><td><code>GROUP &lt;name&gt;</code> per group, then <code>END</code>.</td></tr>
+</table>
+<p>Offsets are stored in <code>&lt;data&gt;.groups/&lt;group&gt;.offset</code>, written atomically. They are kept beside the log directory so that compaction does not remove them.</p>
+<h2>MQTT 3.1.1</h2>
+<p>The Rust server also speaks MQTT 3.1.1 on port <code>1883</code> (set with <code>--mqtt-port</code>; <code>0</code> turns it off). Supported: CONNECT, PUBLISH at QoS 0, 1 and 2, SUBSCRIBE and UNSUBSCRIBE with <code>+</code> and <code>#</code> wildcards, PINGREQ and DISCONNECT. Every publish is appended to the durable log before it is delivered, so a publish is acknowledged only once it is stored.</p>
+<h3>Authentication</h3>
+<p>Start the server with <code>--mqtt-users users.txt</code>. Each line is <code>name:hash</code>, where the hash is a <code>pbkdf2-sha256$iterations$salt$hash</code> string, the same format as the .NET <code>PasswordHasher</code>. Create the hashes with that class; the Rust server only verifies them. Blank lines and lines starting with <code>#</code> are ignored. A CONNECT without a valid username and password gets CONNACK return code 4 and the connection closes. Without the option, anonymous clients are accepted, as before.</p>
+<p>Iterations below 10,000 are refused. Verification costs about the same as the hash that was made, so each connection pays for one PBKDF2 run.</p>
+<h3>Retained messages</h3>
+<p>A PUBLISH with the retain flag stores its payload as the topic's retained message; an empty payload clears it. A new subscription gets the matching retained messages after its SUBACK, with the retain flag set. Retained messages are kept in <code>&lt;data&gt;.retained</code> (one line per change, the last line for a topic wins), so they survive a restart. A denied publish (ACL) does not change the retained message.</p>
+<h3>Reading by time</h3>
+<p><code>READ AT &lt;timestamp ms&gt; &lt;max&gt;</code> starts at the first record written at or after that time, and returns up to <code>max</code> records in the same format as <code>READ &lt;offset&gt; &lt;max&gt;</code>. Records carry the server clock at write time, so the search (a scan of the log in batches) finds the right offset. In .NET, <code>MacbethRustClient.ReadAtAsync(timestampMs, max)</code> does the same.</p>
+<h3>State services</h3>
+<p>Three small services share the text protocol. They are kept in memory: they are fast and simple, and they start empty after a restart.</p>
+<ul>
+<li><code>DEDUP &lt;key&gt; &lt;ttl ms&gt;</code> replies <code>OK 1</code> the first time a key is seen, and <code>OK 0</code> for a repeat within its time to live. Use it to ignore a message already processed (idempotent consumers).</li>
+<li><code>PRESENCE SET &lt;id&gt; &lt;ttl ms&gt; &lt;base64&gt;</code> stores a status for <code>ttl</code> milliseconds (a device heartbeat, for example). <code>PRESENCE GET &lt;id&gt;</code> replies <code>PRESENT &lt;base64&gt;</code> or <code>ABSENT</code>. <code>PRESENCE LIST</code> sends one <code>P &lt;id&gt; &lt;base64&gt;</code> line per live entry, then <code>END</code>. <code>PRESENCE CLEAR &lt;id&gt;</code> removes an entry at once.</li>
+<li><code>RATE &lt;per second&gt; &lt;burst&gt;</code> limits this connection only: over the limit the server waits, it does not refuse. <code>RATE OFF</code> removes the limit. Between services, use a queue rather than a shared limit.</li>
+</ul>
+<h3>Dead-letter topic</h3>
+<p>A queue created with a dead-letter topic (<code>QCREATE orders 5 30000 orders.failed</code>) publishes each message that becomes dead (after too many deliveries, or after its TTL) to that topic in the log, with the same payload. Another queue or an MQTT subscriber can then pick it up. The message is published before its death is journaled, so a crash cannot lose it, and it is not published again after a restart. The topic is kept in the queue journal and restored at start. Like the .NET <code>DeadLetterTopic</code>, the dead message also stays in the queue's dead list until <code>QREPLAY</code>.</p>
+<h3>Client ids</h3>
+<p>One connection per client id: a new CONNECT with the same id closes the older one, and takes its session. A session belongs to the user that created it: another user with the same id starts a new one. An empty client id is accepted only with a clean session.</p>
+<h3>Persistent sessions</h3>
+<p>A CONNECT with clean session 0 opens (or resumes) a session for its client id. The session keeps the client's subscriptions across disconnects. While the client is offline, QoS 1 and 2 messages that match its subscriptions are queued (at most 1000 per client; the oldest is dropped first), and they are sent when it reconnects. The CONNACK session-present flag tells the client whether a session existed. A CONNECT with clean session 1 discards any session for that client id.</p>
+<p>Sessions are written to <code>&lt;data&gt;.sessions</code> on every change (subscriptions, queued messages, clean sessions removed) and reloaded at start, so they survive a restart of the server. The file is rewritten as a whole, atomically. A message sent with QoS 1 or 2 stays in the file until it is acknowledged: it is sent again, with the DUP flag, at the next connection. At most 10,000 sessions are kept. Queued QoS 0 messages are not kept, as the MQTT specification requires.</p>
+<h3>QoS 2</h3>
+<p>QoS 2 is supported in both directions. Incoming, the first PUBLISH with a packet id is stored and delivered, and a repeat before PUBREL is acknowledged with PUBREC but not delivered again (exactly once). Outgoing, subscriptions are granted up to QoS 2, and the broker completes PUBREC, PUBREL, PUBCOMP with each subscriber. Within a persistent session (see above) a handshake interrupted by a disconnect is resumed at the next connection.</p>
+<h3>Last will</h3>
+<p>A CONNECT may carry a will (topic, payload, QoS 0 or 1, retain flag). If the connection ends without a DISCONNECT (socket error, keep-alive timeout, device gone), the broker publishes the will, subject to the ACL of the client. A clean DISCONNECT discards it. A will with QoS 3 or an invalid topic is refused.</p>
+<h3>TLS</h3>
+<p>Test certificates: <code>tests/fixtures/tls</code> holds a development PKI (CA, server certificate for localhost, client certificate), valid until 2050. The Rust and .NET tests use the same files on both sides: the server presents its certificate, the client verifies it against the CA, and mutual TLS uses the client certificate. These keys are for tests only.</p>
+
+<p>Give <code>--mqtt-tls-cert server.pem --mqtt-tls-key server-key.pem</code> (PEM files, certificate chain first) and the MQTT listener speaks MQTT over TLS with rustls (TLS 1.2 and 1.3). Both options must be given together. The TLS handshake is per connection and the same users file applies.</p>
+<h3>Topic ACL</h3>
+<p>Give <code>--mqtt-acl acl.txt</code>. The file has one <code>default allow|deny</code> line and any number of rules: <code>rule &lt;user|-&gt; publish|subscribe &lt;filter&gt; allow|deny</code>. <code>-</code> is an anonymous client. Rules are checked in order and the first match wins; without a match, the default applies (allow when absent). The rules follow the .NET <code>TopicAcl</code>: publish rules match the topic with wildcards, subscribe rules match when the filter is <code>#</code> or equal to the requested filter.</p>
+<p>A denied publish is dropped: it is not delivered and not written to the log. A QoS 1 publish is still acknowledged, so the publisher does not retry forever. A denied subscription gets return code <code>0x80</code> in SUBACK.</p>
+<h2>Interoperability with .NET</h2>
+<p>The .NET <code>MqttClient</code> is tested against the Rust MQTT server in <code>Macbeth.Integration.Tests</code> (<code>RustMqttInteropTests</code>): plain publish and subscribe with QoS 0 and 1 and wildcards, a password hashed by the .NET <code>PasswordHasher</code> checked by the Rust server, a topic ACL enforced for a .NET client, and MQTT over TLS with a self-signed certificate. The tests need the binary built with <code>cargo build -p macbeth-server</code>; without it they are skipped.</p>
+<h2>Durable queues</h2>
+<p>Each queue keeps a journal in <code>&lt;data&gt;.queues/&lt;queue&gt;.qjournal</code>. It records the queue options when the queue is created, every message before the <code>OK</code> reply to <code>QPUB</code>, and every acknowledgement before the <code>OK</code> reply to <code>QACK</code>. On start the server rebuilds each queue with the same offsets and priorities. Messages that were not acknowledged become ready again; those that were in flight at the crash are ready again with their delivery count kept (<code>L</code> lines). Dead letters are journaled too (<code>X</code> when a message becomes dead, <code>R</code> when <code>QREPLAY</code> returns it to ready): after a restart they stay dead until replayed. Delayed retries are journaled too (<code>T</code> with the visible time, <code>U</code> when the delay ends): after a restart they stay delayed until their time. Delivery counts are journaled, so a message that already failed keeps its count across restarts.</p>
+<h2>Retention</h2>
+<p><code>RETAIN BYTES &lt;n&gt;</code> or <code>RETAIN AGE &lt;ms&gt;</code> deletes whole old segments and replies <code>OK &lt;removed&gt;</code>. The active segment is never removed. <code>COMPACT</code> runs compaction by key on the live log: it keeps the latest record of each key, removes keys whose latest record is a tombstone (empty payload), keeps records without a key, and replies <code>OK &lt;bytes before&gt; &lt;bytes after&gt;</code>. Offsets do not change, so consumer groups stay valid. The log is locked while it runs: appends wait for the compaction to finish, which is fine for the sizes this server targets; for very large logs run it off peak hours.</p>
+<h2>Queue priority</h2>
+<p><code>QPUB &lt;queue&gt; &lt;topic&gt; &lt;base64&gt; [priority 0-9]</code>. Omitted priority means 0.</p>
 </main></body>
 </html>

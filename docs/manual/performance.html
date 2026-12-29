@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Performance - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Performance: what has been measured</h1>
+<p>MQTT publish, QoS 1, 100-byte payload, each publisher waiting for the acknowledgement; 8-second runs; client and server on one Windows 11 development machine; release builds; every message on disk before it is acknowledged.</p>
+<table>
+<tr><th>Broker</th><th>1 publisher</th><th>32 publishers</th><th>p99 with 32</th></tr>
+<tr><td>.NET, before group commit</td><td>1,550-1,750/s</td><td>about 2,000/s</td><td>23-51 ms</td></tr>
+<tr><td>.NET, with group commit</td><td>1,200-1,750/s</td><td>9,200/s</td><td>11 ms</td></tr>
+<tr><td>Rust, before group commit</td><td>1,540-1,700/s</td><td>about 2,000-2,300/s</td><td>19 ms</td></tr>
+<tr><td>Rust, with group commit</td><td>1,400/s</td><td>7,700/s</td><td>10 ms</td></tr>
+</table>
+<p class="note">Single short runs: expect large variation. These figures do not compare MACBETH with Kafka or RabbitMQ, which have not been measured here.</p>
+<h2>Repeat it</h2>
+<pre>dotnet run -c Release --project tools/Macbeth.Bench -- 127.0.0.1 1883 32 10 100</pre>
+<p>The tool speaks plain MQTT, so it can be aimed at another broker. Set <code>MACBETH_MQTT_USER</code> and <code>MACBETH_MQTT_PASSWORD</code> if needed.</p>
+<h2>Group commit</h2>
+<p>One flush to disk covers every message written before it. A consumer can read a record a moment before it is durable. Partitioned topics, queue journals, persistent MQTT sessions and transactions still flush one operation at a time on a single node; in a cluster the leader flushes what arrives together.</p>
+<h2>Cluster</h2>
+<p>Three nodes on the same machine, 32 publishers: about 7,900 messages per second (Rust), 7,100 (.NET). See <a href="cluster.html">Cluster</a>.</p>
+</main></body>
+</html>

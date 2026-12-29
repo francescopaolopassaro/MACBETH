@@ -1,4 +1,6 @@
 using System.Net.Security;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading.Channels;
 using System.Collections.Concurrent;
 using System.Net;
@@ -23,6 +25,24 @@ public sealed record MqttServerOptions
     /// <summary>Largest accepted control packet body (payload limit).</summary>
     public int MaxPacketBytes { get; init; } = 1024 * 1024;
 
+    /// <summary>Largest number of open connections. A connection over the limit is closed at once.</summary>
+    public int MaxConnections { get; init; } = 10_000;
+
+    /// <summary>Largest number of subscriptions of one connection; further ones are refused with 0x80.</summary>
+    public int MaxSubscriptionsPerSession { get; init; } = 1000;
+
+    /// <summary>Largest number of QoS 2 publishes of one client waiting for PUBREL.</summary>
+    public int MaxPendingQos2 { get; init; } = 100;
+
+    /// <summary>Largest number of QoS 1/2 messages kept for one client; over it the oldest is dropped.</summary>
+    public int MaxQueuedMessages { get; init; } = 1000;
+
+    /// <summary>Largest number of kept sessions (clean session off).</summary>
+    public int MaxPersistentSessions { get; init; } = 10_000;
+
+    /// <summary>Where kept sessions are stored. Null uses the folder <c>mqtt-sessions</c> of the broker data.</summary>
+    public string? SessionDirectory { get; init; }
+
     /// <summary>Largest number of outbound packets queued for one session before it is disconnected as a slow consumer.</summary>
     public int OutboundQueueCapacity { get; init; } = 1024;
 
@@ -45,13 +65,18 @@ public sealed record MqttServerOptions
 /// <summary>
 /// MQTT 3.1.1 facade over <see cref="MacbethBroker"/>.
 /// Inbound publishes are appended to the broker log (QoS 0, 1 and 2 with exactly-once into the log).
-/// Subscriptions receive live pushes and retained messages. Outbound QoS is capped at 1.
+/// Subscriptions receive live pushes and retained messages at QoS 0, 1 or 2. With clean session off, subscriptions
+/// and undelivered messages are kept across reconnects and restarts.
 /// </summary>
 public sealed class MqttServer : IAsyncDisposable
 {
     private readonly MacbethBroker _broker;
     private readonly MqttServerOptions _options;
     private readonly ConcurrentDictionary<Guid, MqttSession> _sessions = new();
+    // The current session of each client id: a second CONNECT with the same id takes over (MQTT 3.1.1, 3.1.4).
+    private readonly ConcurrentDictionary<string, MqttSession> _clients = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, MqttSessionState> _kept = new(StringComparer.Ordinal);
+    private readonly object _keptGate = new();
     private TcpListener? _listener;
     private CancellationTokenSource? _cts;
     private Task? _acceptLoop;
@@ -80,6 +105,14 @@ public sealed class MqttServer : IAsyncDisposable
 
         _listener = new TcpListener(IPAddress.Parse(_options.IpAddress), _options.Port);
         _listener.Start();
+        lock (_keptGate)
+        {
+            foreach (var state in MqttSessionState.LoadAll(SessionDirectory, _options.MaxQueuedMessages))
+            {
+                _kept[state.ClientId] = state;
+            }
+        }
+
         _broker.MessagePublished += OnMessagePublished;
         _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
@@ -114,6 +147,16 @@ public sealed class MqttServer : IAsyncDisposable
             }
         }
 
+        lock (_keptGate)
+        {
+            foreach (var state in _kept.Values)
+            {
+                state.Dispose();
+            }
+
+            _kept.Clear();
+        }
+
         _listener = null;
     }
 
@@ -126,6 +169,35 @@ public sealed class MqttServer : IAsyncDisposable
 
         await StopAsync().ConfigureAwait(false);
         _cts?.Dispose();
+    }
+
+    private string SessionDirectory => _options.SessionDirectory ?? Path.Combine(_broker.DataDirectory, "mqtt-sessions");
+
+    /// <summary>The delivery state for an accepted CONNECT, and whether a kept session was found.</summary>
+    internal (MqttSessionState State, bool Present) OpenState(string clientId, string? user, bool cleanSession)
+    {
+        lock (_keptGate)
+        {
+            if (_kept.TryGetValue(clientId, out var kept))
+            {
+                if (!cleanSession && string.Equals(kept.User, user, StringComparison.Ordinal))
+                {
+                    return (kept, true);
+                }
+
+                kept.Delete();
+                _kept.Remove(clientId);
+            }
+
+            if (cleanSession || _kept.Count >= _options.MaxPersistentSessions)
+            {
+                return (MqttSessionState.Temporary(clientId, user, _options.MaxQueuedMessages), false);
+            }
+
+            var created = MqttSessionState.Create(SessionDirectory, clientId, user, _options.MaxQueuedMessages);
+            _kept[clientId] = created;
+            return (created, false);
+        }
     }
 
     internal MacbethBroker Broker => _broker;
@@ -148,10 +220,39 @@ public sealed class MqttServer : IAsyncDisposable
         }
 
         return string.Equals(username, _options.Username, StringComparison.Ordinal)
-            && string.Equals(password, _options.Password, StringComparison.Ordinal);
+            && FixedTimeEquals(password, _options.Password);
     }
 
-    internal void Unregister(Guid id) => _sessions.TryRemove(id, out _);
+    private static bool FixedTimeEquals(string? left, string? right) =>
+        left is null || right is null
+            ? left == right
+            : CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(left), Encoding.UTF8.GetBytes(right));
+
+    internal void Claim(string clientId, MqttSession session)
+    {
+        MqttSession? previous = null;
+        _clients.AddOrUpdate(clientId, session, (_, old) =>
+        {
+            previous = old;
+            return session;
+        });
+
+        if (previous is not null)
+        {
+            // Stop delivering to the older connection at once, then close it.
+            _sessions.TryRemove(previous.Id, out _);
+            previous.Close();
+        }
+    }
+
+    internal void Unregister(MqttSession session)
+    {
+        _sessions.TryRemove(session.Id, out _);
+        if (session.ClientId is { Length: > 0 } clientId)
+        {
+            _clients.TryRemove(new KeyValuePair<string, MqttSession>(clientId, session));
+        }
+    }
 
     private async Task AcceptLoopAsync(CancellationToken cancellationToken)
     {
@@ -167,6 +268,12 @@ public sealed class MqttServer : IAsyncDisposable
                 break;
             }
 
+            if (_sessions.Count >= _options.MaxConnections)
+            {
+                client.Close();
+                continue;
+            }
+
             var session = new MqttSession(this, client);
             _sessions[session.Id] = session;
             _ = session.RunAsync(cancellationToken);
@@ -175,9 +282,24 @@ public sealed class MqttServer : IAsyncDisposable
 
     private void OnMessagePublished(MessageEnvelope message)
     {
+        List<MqttSessionState> kept;
+        lock (_keptGate)
+        {
+            kept = [.. _kept.Values];
+        }
+
+        // Kept sessions, connected or not; then the connections whose state ends with them.
+        foreach (var state in kept)
+        {
+            state.Offer(message);
+        }
+
         foreach (var session in _sessions.Values)
         {
-            session.OnPublished(message);
+            if (session.State is { Persistent: false } temporary)
+            {
+                temporary.Offer(message);
+            }
         }
     }
 }
@@ -189,12 +311,9 @@ internal sealed class MqttSession
 
     private readonly MqttServer _server;
     private readonly TcpClient _tcp;
-    private readonly Dictionary<string, byte> _subscriptions = new(StringComparer.Ordinal);
-    private readonly object _subscriptionGate = new();
-    private readonly Dictionary<ushort, PublishPacket> _pendingQos2 = new();
     private readonly Channel<byte[]> _outbound;
     private ConnectPacket? _connect;
-    private int _packetId;
+    private bool _accepted;
 
     public MqttSession(MqttServer server, TcpClient tcp)
     {
@@ -209,6 +328,12 @@ internal sealed class MqttSession
     }
 
     public Guid Id { get; }
+
+    /// <summary>Client id of an accepted connection. Null until CONNECT has been accepted.</summary>
+    public string? ClientId => _accepted ? _connect?.ClientId : null;
+
+    /// <summary>Null until CONNECT has been accepted.</summary>
+    public MqttSessionState? State { get; private set; }
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -257,7 +382,23 @@ internal sealed class MqttSession
                 return;
             }
 
-            await EnqueueAsync(MqttCodec.BuildConnAck(sessionPresent: false, returnCode: 0x00), cancellationToken).ConfigureAwait(false);
+            if (_connect.ClientId.Length == 0 && !_connect.CleanSession)
+            {
+                await EnqueueAsync(MqttCodec.BuildConnAck(false, 0x02), cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            _accepted = true;
+            if (_connect.ClientId.Length > 0)
+            {
+                _server.Claim(_connect.ClientId, this);
+            }
+
+            var (state, present) = _server.OpenState(_connect.ClientId, _connect.Username, _connect.CleanSession);
+            await EnqueueAsync(MqttCodec.BuildConnAck(present, returnCode: 0x00), cancellationToken).ConfigureAwait(false);
+            // Attached after CONNACK is queued, so that redelivered messages follow it.
+            State = state;
+            state.Attach(this, TrySend);
 
             var keepAlive = _connect.KeepAliveSeconds;
             while (!cancellationToken.IsCancellationRequested)
@@ -278,20 +419,30 @@ internal sealed class MqttSession
                 await HandleAsync(packet, cancellationToken).ConfigureAwait(false);
             }
         }
-        catch (Exception ex) when (ex is EndOfStreamException or IOException or ObjectDisposedException or MqttProtocolException or OperationCanceledException)
+        catch (Exception ex) when (ex is EndOfStreamException or IOException or ObjectDisposedException or MqttProtocolException or OperationCanceledException or TimeoutException)
         {
             clean = false;
         }
         finally
         {
-            // Last will is published only when the connection ends without DISCONNECT.
-            if (!clean && _connect?.WillTopic is { } willTopic && TopicMatcher.IsValidTopicName(willTopic))
+            // Last will is published only for an accepted connection that ends without DISCONNECT,
+            // and only on a topic the client may publish to.
+            if (!clean && _accepted && _connect?.WillTopic is { } willTopic && TopicMatcher.IsValidTopicName(willTopic) && !IsReserved(willTopic)
+                && (_server.Options.Acl?.IsAllowed(_connect.Username, Macbeth.Core.Security.AclAction.Publish, willTopic) ?? true))
             {
-                _server.Broker.Publish(
-                    new MessageEnvelope(willTopic, _connect.WillPayload ?? [], DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
-                    _connect.WillRetain);
+                try
+                {
+                    _server.Broker.Publish(
+                        new MessageEnvelope(willTopic, _connect.WillPayload ?? [], DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                        _connect.WillRetain);
+                }
+                catch (Exception ex) when (ex is IOException or TimeoutException)
+                {
+                    // a cluster follower cannot publish: the will is lost
+                }
             }
 
+            State?.Detach(this);
             _outbound.Writer.TryComplete();
             try
             {
@@ -306,38 +457,20 @@ internal sealed class MqttSession
             }
 
             Close();
-            _server.Unregister(Id);
+            _server.Unregister(this);
         }
     }
 
-    /// <summary>Live push from the broker. Slow consumers whose queue is full are disconnected.</summary>
-    public void OnPublished(MessageEnvelope message)
+    /// <summary>Queues a packet without waiting. A consumer too slow to drain its queue is disconnected.</summary>
+    private bool TrySend(byte[] packet)
     {
-        byte qos = 0;
-        var matched = false;
-        lock (_subscriptionGate)
+        if (_outbound.Writer.TryWrite(packet))
         {
-            foreach (var (filter, granted) in _subscriptions)
-            {
-                if (TopicMatcher.Matches(filter, message.Topic))
-                {
-                    matched = true;
-                    qos = Math.Max(qos, granted);
-                }
-            }
+            return true;
         }
 
-        if (!matched)
-        {
-            return;
-        }
-
-        var packetId = qos > 0 ? NextPacketId() : (ushort)0;
-        var bytes = MqttCodec.BuildPublish(message.Topic, message.Payload.Span, qos, retain: false, duplicate: false, packetId);
-        if (!_outbound.Writer.TryWrite(bytes))
-        {
-            Close();
-        }
+        Close();
+        return false;
     }
 
     public void Close()
@@ -363,11 +496,7 @@ internal sealed class MqttSession
             case MqttCodec.PubRel:
             {
                 var packetId = MqttCodec.ReadPacketId(packet.Body);
-                if (_pendingQos2.Remove(packetId, out var pending))
-                {
-                    PublishToBroker(pending);
-                }
-
+                State!.ReleaseInbound(packetId);
                 await EnqueueAsync(MqttCodec.PacketIdOnly(MqttCodec.PubComp, packetId), cancellationToken).ConfigureAwait(false);
                 break;
             }
@@ -379,12 +508,9 @@ internal sealed class MqttSession
             case MqttCodec.Unsubscribe:
             {
                 var (packetId, filters) = MqttCodec.ParseUnsubscribe(packet.Body);
-                lock (_subscriptionGate)
+                foreach (var filter in filters)
                 {
-                    foreach (var filter in filters)
-                    {
-                        _subscriptions.Remove(filter);
-                    }
+                    State!.Unsubscribe(filter);
                 }
 
                 await EnqueueAsync(MqttCodec.PacketIdOnly(MqttCodec.UnsubAck, packetId), cancellationToken).ConfigureAwait(false);
@@ -396,9 +522,15 @@ internal sealed class MqttSession
                 break;
 
             case MqttCodec.PubAck:
+                State!.Complete(MqttCodec.ReadPacketId(packet.Body), 1);
+                break;
+
             case MqttCodec.PubRec:
+                State!.Received(MqttCodec.ReadPacketId(packet.Body));
+                break;
+
             case MqttCodec.PubComp:
-                // Acknowledgements for our outbound packets. Outbound QoS 2 is not used, and QoS 1 is not retransmitted.
+                State!.Complete(MqttCodec.ReadPacketId(packet.Body), 2);
                 break;
 
             default:
@@ -426,22 +558,35 @@ internal sealed class MqttSession
                 break;
 
             case 2:
-                // Store until PUBREL so that a retransmitted PUBLISH is not appended twice.
-                _pendingQos2.TryAdd(publish.PacketId!.Value, publish);
+                // Published on arrival; the id is remembered until PUBREL so that a retransmission is not appended twice.
+                if (!State!.HasInbound(publish.PacketId!.Value))
+                {
+                    if (State.InboundCount >= _server.Options.MaxPendingQos2)
+                    {
+                        throw new MqttProtocolException("Too many QoS 2 publishes waiting for PUBREL.");
+                    }
+
+                    PublishToBroker(publish);
+                    State.AddInbound(publish.PacketId.Value);
+                }
+
                 await EnqueueAsync(MqttCodec.PacketIdOnly(MqttCodec.PubRec, publish.PacketId.Value), cancellationToken).ConfigureAwait(false);
                 break;
         }
     }
 
+    /// <summary>Exchange records are written only through the broker's exchange API; publishes there are dropped.</summary>
+    private static bool IsReserved(string topic) => topic.StartsWith(ExchangeRegistry.TopicPrefix, StringComparison.Ordinal);
+
     private void PublishToBroker(PublishPacket publish)
     {
         var acl = _server.Options.Acl;
-        if (acl is not null && !acl.IsAllowed(_connect?.Username, Macbeth.Core.Security.AclAction.Publish, publish.Topic))
+        if (IsReserved(publish.Topic) || acl is not null && !acl.IsAllowed(_connect?.Username, Macbeth.Core.Security.AclAction.Publish, publish.Topic))
         {
             return;
         }
 
-        var envelope = new MessageEnvelope(publish.Topic, publish.Payload, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var envelope = new MessageEnvelope(publish.Topic, publish.Payload, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) { DeliveryQos = publish.Qos };
         _server.Broker.Publish(envelope, publish.Retain);
     }
 
@@ -461,14 +606,14 @@ internal sealed class MqttSession
                 continue;
             }
 
-            // Outbound QoS is capped at 1 (see MqttServer remarks).
-            var granted = (byte)Math.Min(request.RequestedQos, (byte)1);
-            codes[i] = granted;
-            lock (_subscriptionGate)
+            var granted = request.RequestedQos;
+            if (!State!.Subscribe(request.Filter, granted, _server.Options.MaxSubscriptionsPerSession))
             {
-                _subscriptions[request.Filter] = granted;
+                codes[i] = 0x80;
+                continue;
             }
 
+            codes[i] = granted;
             retainedToSend.Add((request.Filter, granted));
         }
 
@@ -478,14 +623,7 @@ internal sealed class MqttSession
         {
             foreach (var retained in _server.Broker.GetRetained(filter))
             {
-                var bytes = MqttCodec.BuildPublish(
-                    retained.Topic,
-                    retained.Payload.Span,
-                    granted,
-                    retain: true,
-                    duplicate: false,
-                    granted > 0 ? NextPacketId() : (ushort)0);
-                await EnqueueAsync(bytes, cancellationToken).ConfigureAwait(false);
+                State!.SendRetained(retained, granted);
             }
         }
     }
@@ -499,16 +637,6 @@ internal sealed class MqttSession
         {
             await stream.WriteAsync(packet, cancellationToken).ConfigureAwait(false);
             await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    private ushort NextPacketId()
-    {
-        while (true)
-        {
-            var next = Interlocked.Increment(ref _packetId);
-            var wrapped = (ushort)((next - 1) % 65535 + 1);
-            return wrapped;
         }
     }
 }

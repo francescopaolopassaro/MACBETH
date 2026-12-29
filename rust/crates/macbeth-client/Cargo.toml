@@ -12,3 +12,8 @@ categories = ["network-programming"]
 
 [dependencies]
 macbeth-core = { path = "../macbeth-core" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+
+[features]
+# TLS and client certificates for the connection to the server. Without it the crate has no third-party dependency.
+tls = ["dep:rustls"]

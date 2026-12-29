@@ -1,19 +1,23 @@
 using Macbeth.Aspire.Hosting;
 
-// One-command local environment: a MACBETH server plus the sample client, started by Aspire.
-// Run with: dotnet run --project src/Macbeth.Aspire.AppHost
+// One-command local environment. By default MACBETH runs inside this process: no server or Docker needed.
+//   dotnet run --project src/Macbeth.Aspire.AppHost
+//   ... -- --Macbeth:Mode=Docker
+//   ... -- --Macbeth:Mode=Rust
+//   ... -- --Macbeth:Mode=Server --Macbeth:MqttUrl=mqtt://host:1883 --Macbeth:HttpUrl=http://host:8080
+//        (the API key in the environment variable Macbeth__ApiKey)
 var builder = DistributedApplication.CreateBuilder(args);
 
-var repositoryRoot = Path.GetFullPath(Path.Combine(builder.AppHostDirectory, "..", ".."));
+var macbeth = builder.AddMacbethFromConfiguration("macbeth");
 
-var macbeth = builder.AddMacbethServer("macbeth", mqttPort: 1883, httpPort: 8080);
-
-builder.AddExecutable(
-        "sample-client",
-        "dotnet",
-        repositoryRoot,
-        "run", "--project", Path.Combine("src", "Macbeth.Samples.Client", "Macbeth.Samples.Client.csproj"))
-    .WaitFor(macbeth)
-    .WithEnvironment("ConnectionStrings__macbeth", "mqtt://localhost:1883");
+// The sample client uses the HTTP API, which the Rust server does not have.
+if (macbeth.Resource is not MacbethRustResource)
+{
+    builder.AddProject<Projects.Macbeth_Samples_Client>("sample-client")
+        .WithMacbeth(macbeth);
+}
 
 builder.Build().Run();
+
+/// <summary>Lets tests start this AppHost with Aspire.Hosting.Testing.</summary>
+public sealed class MacbethAppHostMarker;

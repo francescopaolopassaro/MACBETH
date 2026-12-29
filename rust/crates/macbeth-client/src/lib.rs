@@ -69,25 +69,177 @@ pub struct QueueStats {
     pub dead: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionPublished {
+    pub partition: u32,
+    pub offset: i64,
+    pub duplicate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupAssignment {
+    pub generation: u64,
+    pub partitions: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionRecord {
+    pub partition: u32,
+    pub offset: i64,
+    pub timestamp_ms: i64,
+    pub key: Option<String>,
+    pub payload: Vec<u8>,
+}
+
+/// What a transaction stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransactionOutcome {
+    pub duplicate: bool,
+    /// Offsets in the main log.
+    pub offsets: Vec<i64>,
+    /// (partition, offset) of the messages of partitioned topics.
+    pub partitioned: Vec<(u32, i64)>,
+}
+
+/// Messages and group offsets applied together or not at all; send it with `Client::commit_transaction`.
+#[derive(Debug, Default, Clone)]
+pub struct Transaction {
+    lines: Vec<String>,
+}
+
+impl Transaction {
+    pub fn publish(&mut self, topic: &str, payload: &[u8]) -> &mut Self {
+        self.lines.push(format!("TPUB {topic} {}", b64_encode(payload)));
+        self
+    }
+
+    pub fn publish_to_topic(&mut self, topic: &str, key: Option<&str>, payload: &[u8]) -> &mut Self {
+        let key = key.map_or_else(|| "-".to_string(), |k| b64_encode(k.as_bytes()));
+        self.lines.push(format!("TPPUB {topic} {key} {}", b64_encode(payload)));
+        self
+    }
+
+    pub fn commit_offset(&mut self, topic: &str, group: &str, member: &str, generation: u64, partition: u32, next: i64) -> &mut Self {
+        self.lines.push(format!("TOFFSET {topic} {group} {member} {generation} {partition} {next}"));
+        self
+    }
+}
+
+/// A connection, plain or TLS.
+trait Transport: io::Read + Write + Send {}
+impl<T: io::Read + Write + Send> Transport for T {}
+
+#[cfg(feature = "tls")]
+fn invalid_input(error: impl std::fmt::Display) -> ClientError {
+    ClientError::Io(io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
+}
+
+/// TLS settings (feature `tls`): the authority that signed the server certificate, in PEM, and for a server started
+/// with `--client-ca` the client certificate and key, in PEM.
+#[cfg(feature = "tls")]
+pub fn tls_config(ca_pem: &[u8], client: Option<(&[u8], &[u8])>) -> Result<std::sync::Arc<rustls::ClientConfig>> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in CertificateDer::pem_slice_iter(ca_pem) {
+        roots.add(certificate.map_err(invalid_input)?).map_err(invalid_input)?;
+    }
+    #[allow(deprecated)] // same provider as the server
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(invalid_input)?
+        .with_root_certificates(roots);
+    let config = match client {
+        None => builder.with_no_client_auth(),
+        Some((certificate, key)) => {
+            let chain = CertificateDer::pem_slice_iter(certificate).collect::<std::result::Result<Vec<_>, _>>().map_err(invalid_input)?;
+            let key = PrivateKeyDer::from_pem_slice(key).map_err(invalid_input)?;
+            builder.with_client_auth_cert(chain, key).map_err(invalid_input)?
+        }
+    };
+    Ok(std::sync::Arc::new(config))
+}
+
 /// One connection to the server. Requests are sequential on a connection.
 pub struct Client {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    io: BufReader<Box<dyn Transport>>,
 }
 
 impl Client {
     pub fn connect(addr: &str) -> Result<Self> {
         let stream = TcpStream::connect(addr)?;
         stream.set_nodelay(true)?;
-        let writer = stream.try_clone()?;
-        Ok(Self { reader: BufReader::new(stream), writer })
+        Ok(Self { io: BufReader::new(Box::new(stream)) })
+    }
+
+    /// Connects with TLS (feature `tls`). `server_name` is checked against the server certificate; build `config`
+    /// with [`tls_config`]. A server started with `--token-file` also needs the token.
+    #[cfg(feature = "tls")]
+    pub fn connect_tls(addr: &str, server_name: &str, config: std::sync::Arc<rustls::ClientConfig>, token: Option<&str>) -> Result<Self> {
+        let tcp = TcpStream::connect(addr)?;
+        tcp.set_nodelay(true)?;
+        let name = rustls::pki_types::ServerName::try_from(server_name.to_string()).map_err(invalid_input)?;
+        let session = rustls::ClientConnection::new(config, name).map_err(invalid_input)?;
+        let mut client = Self { io: BufReader::new(Box::new(rustls::StreamOwned::new(session, tcp))) };
+        if let Some(token) = token {
+            client.authenticate(token)?;
+        }
+        Ok(client)
+    }
+
+    fn authenticate(&mut self, token: &str) -> Result<()> {
+        let reply = self.send(&format!("AUTH {token}"))?;
+        if reply != "OK" {
+            return Err(ClientError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "the server refused the token")));
+        }
+        Ok(())
+    }
+
+    /// Connects to a server that requires a token (`--token-file` or `MACBETH_TOKEN`).
+    pub fn connect_with_token(addr: &str, token: &str) -> Result<Self> {
+        let mut client = Self::connect(addr)?;
+        client.authenticate(token)?;
+        Ok(client)
+    }
+
+    /// Applies a transaction. With a producer (id, sequence), a retry is not applied twice.
+    pub fn commit_transaction(&mut self, transaction: &Transaction, producer: Option<(&str, u64)>) -> Result<TransactionOutcome> {
+        // A newline inside a name would add a command of its own.
+        if transaction.lines.iter().any(|l| l.contains(['\n', '\r'])) {
+            return Err(ClientError::Server("names must not contain line breaks".to_string()));
+        }
+        let mut reply = self.send("TBEGIN")?;
+        for line in &transaction.lines {
+            if reply != "OK" {
+                break;
+            }
+            reply = self.send(line)?;
+        }
+        if reply != "OK" {
+            self.send("TABORT")?;
+            return Err(ClientError::Server(reply));
+        }
+        let suffix = producer.map_or_else(String::new, |(id, sequence)| format!(" {id} {sequence}"));
+        let reply = self.send(&format!("TCOMMIT{suffix}"))?;
+        if reply == "DUP" {
+            return Ok(TransactionOutcome { duplicate: true, offsets: Vec::new(), partitioned: Vec::new() });
+        }
+        let bad = || ClientError::Server(reply.clone());
+        let ["OK", offsets, partitioned] = reply.split(' ').collect::<Vec<_>>()[..] else { return Err(bad()) };
+        let offsets = offsets.split(',').filter(|s| *s != "-").map(|s| s.parse().map_err(|_| bad())).collect::<Result<_>>()?;
+        let partitioned = partitioned
+            .split(',')
+            .filter(|s| *s != "-")
+            .map(|s| s.split_once(':').and_then(|(p, o)| Some((p.parse().ok()?, o.parse().ok()?))).ok_or_else(bad))
+            .collect::<Result<_>>()?;
+        Ok(TransactionOutcome { duplicate: false, offsets, partitioned })
     }
 
     fn send(&mut self, line: &str) -> Result<String> {
-        writeln!(self.writer, "{line}")?;
-        self.writer.flush()?;
+        writeln!(self.io.get_mut(), "{line}")?;
+        self.io.get_mut().flush()?;
         let mut reply = String::new();
-        if self.reader.read_line(&mut reply)? == 0 {
+        if self.io.read_line(&mut reply)? == 0 {
             return Err(ClientError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "server closed the connection")));
         }
         Ok(reply.trim_end().to_string())
@@ -97,7 +249,7 @@ impl Client {
         let mut out = Vec::new();
         loop {
             let mut line = String::new();
-            if self.reader.read_line(&mut line)? == 0 {
+            if self.io.read_line(&mut line)? == 0 {
                 return Err(ClientError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "server closed the connection")));
             }
             let line = line.trim_end().to_string();
@@ -118,6 +270,115 @@ impl Client {
             .ok_or_else(|| ClientError::Server(reply.to_string()))
     }
 
+    /// Creates a partitioned topic, or checks that it exists with the same partition count.
+    pub fn partition_create(&mut self, topic: &str, partitions: u32) -> Result<()> {
+        self.ok(&format!("PCREATE {topic} {partitions}")).map(drop)
+    }
+
+    /// Publishes to a partitioned topic. `producer` is the (id, sequence) of an idempotent producer.
+    pub fn partition_publish(&mut self, topic: &str, key: Option<&str>, payload: &[u8], producer: Option<(&str, u64)>) -> Result<PartitionPublished> {
+        let key = key.map_or_else(|| "-".to_string(), |k| b64_encode(k.as_bytes()));
+        let suffix = producer.map_or_else(String::new, |(id, sequence)| format!(" {id} {sequence}"));
+        let reply = self.send(&format!("PPUB {topic} {key} {}{suffix}", b64_encode(payload)))?;
+        let words: Vec<&str> = reply.split(' ').collect();
+        match words[..] {
+            [status @ ("OK" | "DUP"), partition, offset] => match (partition.parse(), offset.parse()) {
+                (Ok(partition), Ok(offset)) => Ok(PartitionPublished { partition, offset, duplicate: status == "DUP" }),
+                _ => Err(ClientError::Server(reply.clone())),
+            },
+            _ => Err(ClientError::Server(reply.clone())),
+        }
+    }
+
+    /// Joins a consumer group (or refreshes the membership) and returns the assigned partitions.
+    pub fn group_join(&mut self, topic: &str, group: &str, member: &str, session_ms: u64) -> Result<GroupAssignment> {
+        self.assignment(&format!("PJOIN {topic} {group} {member} {session_ms}"))
+    }
+
+    /// Keeps the member alive. A changed generation means a rebalance happened.
+    pub fn group_heartbeat(&mut self, topic: &str, group: &str, member: &str) -> Result<GroupAssignment> {
+        self.assignment(&format!("PBEAT {topic} {group} {member}"))
+    }
+
+    pub fn group_leave(&mut self, topic: &str, group: &str, member: &str) -> Result<()> {
+        self.ok(&format!("PLEAVE {topic} {group} {member}")).map(drop)
+    }
+
+    /// Records of the member's partitions from the committed offsets.
+    pub fn group_poll(&mut self, topic: &str, group: &str, member: &str, generation: u64, max: usize) -> Result<Vec<PartitionRecord>> {
+        self.group_poll_wait(topic, group, member, generation, max, Duration::ZERO)
+    }
+
+    /// Like `group_poll`, but the server waits up to `wait` (at most 30 s) for something to read.
+    pub fn group_poll_wait(&mut self, topic: &str, group: &str, member: &str, generation: u64, max: usize, wait: Duration) -> Result<Vec<PartitionRecord>> {
+        writeln!(self.io.get_mut(), "PPOLL {topic} {group} {member} {generation} {max} {}", wait.as_millis())?;
+        self.io.get_mut().flush()?;
+        let mut records = Vec::new();
+        loop {
+            let mut line = String::new();
+            if self.io.read_line(&mut line)? == 0 {
+                return Err(ClientError::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "server closed the connection")));
+            }
+            let line = line.trim_end();
+            if line == "END" {
+                return Ok(records);
+            }
+            let words: Vec<&str> = line.split(' ').collect();
+            let record = match words[..] {
+                ["R", partition, offset, timestamp, key, payload] => (|| {
+                    Some(PartitionRecord {
+                        partition: partition.parse().ok()?,
+                        offset: offset.parse().ok()?,
+                        timestamp_ms: timestamp.parse().ok()?,
+                        key: if key == "-" { None } else { Some(String::from_utf8(b64_decode(key)?).ok()?) },
+                        payload: b64_decode(payload)?,
+                    })
+                })(),
+                _ => None,
+            };
+            records.push(record.ok_or_else(|| ClientError::Server(line.to_string()))?);
+        }
+    }
+
+    pub fn group_commit_partition(&mut self, topic: &str, group: &str, member: &str, generation: u64, partition: u32, next: i64) -> Result<()> {
+        self.ok(&format!("PCOMMIT {topic} {group} {member} {generation} {partition} {next}")).map(drop)
+    }
+
+    /// Declares a `direct`, `topic` or `fanout` exchange.
+    pub fn exchange_declare(&mut self, exchange: &str, kind: &str) -> Result<()> {
+        self.ok(&format!("XDECLARE {exchange} {kind}")).map(drop)
+    }
+
+    pub fn bind(&mut self, exchange: &str, queue: &str, pattern: &str) -> Result<()> {
+        self.ok(&format!("XBIND {exchange} {queue} {pattern}")).map(drop)
+    }
+
+    pub fn unbind(&mut self, exchange: &str, queue: &str, pattern: &str) -> Result<bool> {
+        Ok(self.ok(&format!("XUNBIND {exchange} {queue} {pattern}"))? == "1")
+    }
+
+    /// Publishes to an exchange and returns how many queues got the message.
+    pub fn exchange_publish(&mut self, exchange: &str, routing_key: &str, payload: &[u8]) -> Result<u32> {
+        let reply = self.ok(&format!("XPUB {exchange} {routing_key} {}", b64_encode(payload)))?;
+        reply.parse().map_err(|_| ClientError::Server(reply.clone()))
+    }
+
+    fn ok(&mut self, line: &str) -> Result<String> {
+        let reply = self.send(line)?;
+        match reply.strip_prefix("OK") {
+            Some(rest) => Ok(rest.trim().to_string()),
+            None => Err(ClientError::Server(reply)),
+        }
+    }
+
+    fn assignment(&mut self, line: &str) -> Result<GroupAssignment> {
+        let reply = self.ok(line)?;
+        let bad = || ClientError::Server(reply.clone());
+        let (generation, list) = reply.split_once(' ').ok_or_else(bad)?;
+        let partitions = if list == "-" { Vec::new() } else { list.split(',').map(str::parse).collect::<std::result::Result<_, _>>().map_err(|_| bad())? };
+        Ok(GroupAssignment { generation: generation.parse().map_err(|_| bad())?, partitions })
+    }
+
     pub fn ping(&mut self) -> Result<()> {
         match self.send("PING")?.as_str() {
             "PONG" => Ok(()),
@@ -133,8 +394,8 @@ impl Client {
 
     /// Reads up to `max` log records from `from`. Each item is (offset, topic, payload).
     pub fn read(&mut self, from: u64, max: usize) -> Result<Vec<(u64, String, Vec<u8>)>> {
-        writeln!(self.writer, "READ {from} {max}")?;
-        self.writer.flush()?;
+        writeln!(self.io.get_mut(), "READ {from} {max}")?;
+        self.io.get_mut().flush()?;
         let mut out = Vec::new();
         for line in self.lines_until_end()? {
             let mut parts = line.splitn(4, ' ');
@@ -157,13 +418,29 @@ impl Client {
     }
 
     pub fn queue_enqueue(&mut self, queue: &str, topic: &str, payload: &[u8]) -> Result<u64> {
-        let reply = self.send(&format!("QPUB {queue} {topic} {}", b64_encode(payload)))?;
+        self.queue_enqueue_with_priority(queue, topic, payload, 0)
+    }
+
+    /// Enqueues with a priority from 0 to 9. Higher priorities are dequeued first.
+    pub fn queue_enqueue_with_priority(&mut self, queue: &str, topic: &str, payload: &[u8], priority: u8) -> Result<u64> {
+        let reply = self.send(&format!("QPUB {queue} {topic} {} {}", b64_encode(payload), priority.min(9)))?;
         Self::expect_ok_number(&reply)
     }
 
     pub fn queue_dequeue(&mut self, queue: &str, max: usize) -> Result<Vec<Lease>> {
-        writeln!(self.writer, "QDEQ {queue} {max}")?;
-        self.writer.flush()?;
+        self.queue_dequeue_wait(queue, max, Duration::ZERO)
+    }
+
+    /// Adds partitions, up to `partitions` in all. Group members must join again.
+    pub fn partition_grow(&mut self, topic: &str, partitions: u32) -> Result<()> {
+        Self::expect_ok_number(&self.send(&format!("PGROW {topic} {partitions}"))?)?;
+        Ok(())
+    }
+
+    /// Like `queue_dequeue`, but the server waits up to `wait` (at most 30 s) for a message.
+    pub fn queue_dequeue_wait(&mut self, queue: &str, max: usize, wait: Duration) -> Result<Vec<Lease>> {
+        writeln!(self.io.get_mut(), "QDEQ {queue} {max} {}", wait.as_millis())?;
+        self.io.get_mut().flush()?;
         let mut leases = Vec::new();
         for line in self.lines_until_end()? {
             // L <token> <offset> <attempt> <topic> <base64>
@@ -176,7 +453,7 @@ impl Client {
             let payload = b64_decode(parts[5]).ok_or_else(|| ClientError::Server(line.clone()))?;
             leases.push(Lease {
                 token: parts[1].to_string(),
-                message: Message { offset, topic: parts[4].to_string(), payload },
+                message: Message { offset, topic: parts[4].to_string(), payload, priority: 0 },
                 attempt,
                 expires_at_ms: 0,
             });

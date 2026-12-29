@@ -55,3 +55,6 @@ CodeCoverage/
 *.VisualState.xml
 TestResult.xml
 nunit-*.xml
+
+# Data of the embedded broker of the Aspire AppHost
+.macbeth/

@@ -15,6 +15,9 @@ public enum ExchangeType
 
     /// <summary>Every topic matches; the pattern is ignored.</summary>
     Fanout,
+
+    /// <summary>The routing key is a list of headers (<c>k=v,k2=v2</c>); the pattern asks for <c>all,…</c> or <c>any,…</c> of them.</summary>
+    Headers,
 }
 
 /// <summary>A binding of a stream or queue to an exchange pattern.</summary>
@@ -25,8 +28,20 @@ public sealed record RoutingRule(ExchangeType Type, string Pattern)
         ExchangeType.Direct => string.Equals(Pattern, topic, StringComparison.Ordinal),
         ExchangeType.Topic => TopicMatcher.Matches(Pattern, topic),
         ExchangeType.Fanout => true,
+        ExchangeType.Headers => HeadersMatch(Pattern, topic),
         _ => false,
     };
+
+    internal static bool IsHeadersPattern(string pattern) =>
+        pattern.Split(',') is [("all" or "any"), .. var pairs] && pairs.Length > 0 && pairs.All(p => p.IndexOf('=') > 0);
+
+    private static bool HeadersMatch(string pattern, string headers)
+    {
+        if (!IsHeadersPattern(pattern)) return false;
+        var parts = pattern.Split(',');
+        var present = headers.Split(',').ToHashSet(StringComparer.Ordinal);
+        return parts[0] == "all" ? parts.Skip(1).All(present.Contains) : parts.Skip(1).Any(present.Contains);
+    }
 
     /// <summary>
     /// A consumer with no rules accepts every message. Otherwise it accepts a message when at least one rule matches.

@@ -289,4 +289,35 @@ public sealed class QueueAndBrokerTests : IDisposable
         Assert.Contains("billing", resumed.ListGroups());
         Assert.Equal(1, resumed.Lag("billing")); // one record ("3") is still ahead of the committed offset
     }
+
+    [Fact]
+    public void Higher_priority_is_delivered_first_and_equal_priority_keeps_arrival_order()
+    {
+        using var broker = new MacbethBroker(Path.Combine(_root, "prio-broker"));
+        using var queue = new QueueLeaseEngine("prio", broker.Log, Path.Combine(_root, "prio"), clockMs: () => 0);
+
+        queue.EnqueueWithPriority(new MessageEnvelope("jobs/a", Encoding.UTF8.GetBytes("low1"), 1), 0);
+        queue.EnqueueWithPriority(new MessageEnvelope("jobs/a", Encoding.UTF8.GetBytes("high"), 2), 9);
+        queue.EnqueueWithPriority(new MessageEnvelope("jobs/a", Encoding.UTF8.GetBytes("low2"), 3), 0);
+        queue.EnqueueWithPriority(new MessageEnvelope("jobs/a", Encoding.UTF8.GetBytes("mid"), 4), 5);
+
+        var order = queue.Dequeue(4).Select(l => Encoding.UTF8.GetString(l.Message.Payload.ToArray())).ToList();
+        Assert.Equal(new[] { "high", "mid", "low1", "low2" }, order);
+    }
+
+    [Fact]
+    public void Priority_survives_a_restart_of_the_queue_engine()
+    {
+        using var broker = new MacbethBroker(Path.Combine(_root, "durable-prio-broker"));
+        var stateDir = Path.Combine(_root, "durable-prio");
+        using (var first = new QueueLeaseEngine("dprio", broker.Log, stateDir, clockMs: () => 0))
+        {
+            first.EnqueueWithPriority(new MessageEnvelope("jobs/a", Encoding.UTF8.GetBytes("low"), 1), 0);
+            first.EnqueueWithPriority(new MessageEnvelope("jobs/a", Encoding.UTF8.GetBytes("urgent"), 2), 9);
+        }
+
+        using var second = new QueueLeaseEngine("dprio", broker.Log, stateDir, clockMs: () => 0);
+        var order = second.Dequeue(2).Select(l => Encoding.UTF8.GetString(l.Message.Payload.ToArray())).ToList();
+        Assert.Equal(new[] { "urgent", "low" }, order);
+    }
 }

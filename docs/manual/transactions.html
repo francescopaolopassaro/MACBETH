@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Transactions - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Transactions</h1>
+<p>A transaction publishes several messages, and can commit consumer group offsets, so that all of it happens or none of it. The typical use: read from a partitioned topic, write the results, and commit the offset of what was read, without losing or repeating work after a crash.</p>
+<h2>.NET</h2>
+<pre>broker.BeginTransaction()
+    .PublishToTopic("bills", payload, "customer-17")
+    .Publish(new MessageEnvelope("audit/bills", note, now))
+    .CommitOffset("orders", "billing", "worker-1", generation, partition, offset + 1)
+    .Commit(producerId: "billing-1", sequence: 42);</pre>
+<p>Nothing is stored before <code>Commit</code>; to abort, do not call it.</p>
+<h2>HTTP API of the .NET server</h2>
+<pre>POST /api/v1/transactions
+{ "messages":    [ { "topic": "audit/bills", "payload": "..." } ],
+  "partitioned": [ { "topic": "bills", "key": "customer-17", "payload": "..." } ],
+  "offsets":     [ { "topic": "orders", "group": "billing", "member": "worker-1",
+                     "generation": 3, "partition": 0, "nextOffset": 12 } ],
+  "producerId": "billing-1", "sequence": 42 }</pre>
+<h2>Rust server</h2>
+<table>
+<tr><th>Command</th><th>Meaning</th></tr>
+<tr><td><code>TBEGIN</code></td><td>Opens a transaction on this connection.</td></tr>
+<tr><td><code>TPUB topic payloadB64</code></td><td>Message for the main log.</td></tr>
+<tr><td><code>TPPUB topic keyB64|- payloadB64</code></td><td>Message for a partitioned topic.</td></tr>
+<tr><td><code>TOFFSET topic group member generation partition next</code></td><td>Consumer group offset.</td></tr>
+<tr><td><code>TCOMMIT [producer sequence]</code></td><td><code>OK offsets|- partition:offset,...|-</code> or <code>DUP</code>.</td></tr>
+<tr><td><code>TABORT</code></td><td>Drops it. Closing the connection does the same.</td></tr>
+</table>
+<p>Clients: <code>RustTransaction</code> with <code>MacbethRustClient.CommitTransactionAsync</code>; <code>macbeth_client::Transaction</code> with <code>commit_transaction</code>.</p>
+<h2>Guarantees</h2>
+<ul>
+<li><b>Atomic</b>: the whole transaction is checked first (a stale group generation refuses all of it), then written to a journal, then applied. After a crash it is completed at start.</li>
+<li><b>Isolated</b>: while it applies, the logs involved are locked, so readers see all of it or none.</li>
+<li><b>Once</b>: with a producer id and a growing sequence, sending the same commit again changes nothing, also after a restart.</li>
+<li>If applying fails (a full disk, for example), the broker refuses further writes to those logs until it is restarted, which completes the transaction.</li>
+</ul>
+<h2>Limits</h2>
+<ul>
+<li>1000 operations and 8 MiB per transaction. One transaction is applied at a time, with several disk flushes: group work into fewer, larger transactions. Not measured.</li>
+<li>No publishes to exchanges or queues inside a transaction.</li>
+<li>In a <a href="cluster.html">cluster</a> a transaction is one entry of the replicated log (at most 3 MB).</li>
+</ul>
+</main></body>
+</html>

@@ -13,6 +13,12 @@ public sealed record BrokerOptions
 
     /// <summary>Retention applied by <see cref="MacbethBroker.ApplyRetention"/>, in bytes across the main log.</summary>
     public long RetentionMaxBytes { get; init; } = 1L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    /// The broker is a node of a cluster (<see cref="Replication.ClusterNode"/>): its data is rebuilt from the replicated
+    /// log at every start, and is not flushed file by file.
+    /// </summary>
+    public bool Replicated { get; init; }
 }
 
 /// <summary>
@@ -20,7 +26,7 @@ public sealed record BrokerOptions
 /// Streams and queues are filtered cursors over the same log: publishing appends once.
 /// Definitions are persisted in <c>definitions.json</c> so that the broker recovers its topology after a restart.
 /// </summary>
-public sealed class MacbethBroker : IDisposable
+public sealed partial class MacbethBroker : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -34,15 +40,125 @@ public sealed class MacbethBroker : IDisposable
     private readonly object _gate = new();
     private bool _disposed;
 
+    private const int MaxPartitionedTopics = 1024;
+    private readonly Dictionary<string, PartitionedTopic> _partitioned = new(StringComparer.Ordinal);
+
     public MacbethBroker(string dataDirectory, BrokerOptions? options = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDirectory);
         _dataDirectory = Path.GetFullPath(dataDirectory);
         _options = options ?? new BrokerOptions();
         Directory.CreateDirectory(_dataDirectory);
+        if (_options.Replicated)
+        {
+            ResetDerivedState();
+            _options = _options with { LogOptions = _options.LogOptions with { FlushOnAppend = false } };
+        }
 
         _log = new PartitionLog(Path.Combine(_dataDirectory, "log"), _options.LogOptions);
+        Exchanges = new ExchangeRegistry(Path.Combine(_dataDirectory, "exchanges.json"));
         LoadDefinitions();
+        RecoverTransactions();
+    }
+
+    public ExchangeRegistry Exchanges { get; }
+
+    public string DataDirectory => _dataDirectory;
+
+    /// <summary>Set in cluster mode: the main log is then written only through the replicated log.</summary>
+    public Replication.ClusterNode? Cluster { get; internal set; }
+
+    internal bool Replicated => _options.Replicated;
+
+    /// <summary>A committed message of the replicated log.</summary>
+    internal long ApplyReplicated(MessageEnvelope envelope)
+    {
+        long offset;
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            // Not flushed here: the replicated log is, and everything is appended again from it at start.
+            offset = _log.AppendBuffered(envelope);
+        }
+
+        RaisePublished(envelope);
+        return offset;
+    }
+
+    public void DeclareExchange(string name, ExchangeType type)
+    {
+        if (Replicator is not null)
+        {
+            Replicate<bool>("exchange.declare", name, Number((int)type));
+            return;
+        }
+
+        Exchanges.Declare(name, type);
+    }
+
+    /// <summary>Binds a queue: it receives what is published to the exchange from now on and matches the pattern.</summary>
+    public void Bind(string exchange, string queue, string pattern)
+    {
+        if (Replicator is not null)
+        {
+            Replicate<bool>("exchange.bind", exchange, queue, pattern);
+            return;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            if (queue.StartsWith(ExchangeRegistry.ExchangePrefix, StringComparison.Ordinal))
+            {
+                if (Exchanges.TypeOf(queue[ExchangeRegistry.ExchangePrefix.Length..]) is null)
+                {
+                    throw new KeyNotFoundException($"Exchange '{queue}' does not exist.");
+                }
+            }
+            else if (!_queues.ContainsKey(queue)) throw new KeyNotFoundException($"Queue '{queue}' does not exist.");
+
+            Exchanges.Bind(exchange, queue, pattern, _log.NextOffset);
+        }
+    }
+
+    public bool Unbind(string exchange, string queue, string pattern)
+    {
+        if (Replicator is not null)
+        {
+            return Replicate<bool>("exchange.unbind", exchange, queue, pattern);
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            return Exchanges.Unbind(exchange, queue, pattern, _log.NextOffset);
+        }
+    }
+
+    /// <summary>Publishes to an exchange and returns how many queues receive the message. With none, nothing is stored.</summary>
+    public int PublishToExchange(string exchange, string routingKey, ReadOnlyMemory<byte> payload, string? key = null)
+    {
+        if (routingKey is null || !TopicMatcher.IsValidTopicName(routingKey))
+        {
+            throw new ArgumentException("A routing key is a topic name without wildcards.", nameof(routingKey));
+        }
+
+        if (Replicator is not null)
+        {
+            return Replicate<int>("exchange.publish", exchange, routingKey, Convert.ToBase64String(payload.Span), key);
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var queues = Exchanges.Route(exchange, routingKey);
+            if (queues.Count > 0)
+            {
+                _log.Append(new MessageEnvelope($"{ExchangeRegistry.TopicPrefix}{exchange}/{routingKey}", payload, Replicating.Now, key));
+            }
+
+            return queues.Count;
+        }
     }
 
     /// <summary>The shared main log. Exposed for diagnostics and the Control Plane.</summary>
@@ -58,11 +174,23 @@ public sealed class MacbethBroker : IDisposable
     public long Publish(MessageEnvelope envelope, bool retain = false)
     {
         ArgumentNullException.ThrowIfNull(envelope);
-        long offset;
+        if (envelope.Topic.StartsWith(ExchangeRegistry.TopicPrefix, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Topics starting with '$x/' belong to the exchanges: use PublishToExchange.", nameof(envelope));
+        }
+
+        // Cluster mode: the leader replicates it (a follower throws NotLeaderException); it is appended and
+        // announced when committed. Retained messages stay on the node that got them.
+        var cluster = Cluster;
+        long offset = cluster?.Publish(envelope) ?? 0;
         lock (_gate)
         {
             ThrowIfDisposed();
-            offset = _log.Append(envelope);
+            if (cluster is null)
+            {
+                offset = _log.AppendBuffered(envelope);
+            }
+
             if (retain)
             {
                 if (envelope.Payload.IsEmpty)
@@ -76,6 +204,13 @@ public sealed class MacbethBroker : IDisposable
             }
         }
 
+        if (cluster is not null)
+        {
+            return offset;
+        }
+
+        // Outside the lock: concurrent publishers share one flush to disk.
+        _log.WaitDurable(offset);
         MessagePublished?.Invoke(envelope);
         return offset;
     }
@@ -89,9 +224,89 @@ public sealed class MacbethBroker : IDisposable
         }
     }
 
+    /// <summary>Creates a partitioned topic, or returns it when it exists with the same partition count.</summary>
+    public PartitionedTopic CreatePartitionedTopic(string name, int partitions)
+    {
+        if (!PartitionedTopic.IsValidName(name))
+        {
+            throw new ArgumentException("Topic names are 1-64 lower-case letters, digits, '-', '_' or '.', starting and ending with a letter or digit.", nameof(name));
+        }
+
+        if (Replicator is { } cluster)
+        {
+            cluster.Execute(string.Create(CultureInfo.InvariantCulture, $"PC {name} {partitions}"));
+            return GetPartitionedTopic(name)!;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            if (OpenPartitioned(name) is { } existing)
+            {
+                return existing.PartitionCount == partitions
+                    ? existing
+                    : throw new ArgumentException("The topic exists with a different number of partitions.", nameof(partitions));
+            }
+
+            return CreatePartitionedTopicHere(name, partitions);
+        }
+    }
+
+    /// <summary>Creates a topic that does not exist yet, on this node only.</summary>
+    private PartitionedTopic CreatePartitionedTopicHere(string name, int partitions)
+    {
+        lock (_gate)
+        {
+            if (ListPartitionedTopics().Count >= MaxPartitionedTopics)
+            {
+                throw new ArgumentException("Too many partitioned topics.", nameof(name));
+            }
+
+            var topic = PartitionedTopic.Create(PartitionedDirectory(name), partitions, _options.LogOptions);
+            topic.Owner = this;
+            return _partitioned[name] = topic;
+        }
+    }
+
+    public PartitionedTopic? GetPartitionedTopic(string name)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            return PartitionedTopic.IsValidName(name) ? OpenPartitioned(name) : null;
+        }
+    }
+
+    public IReadOnlyList<string> ListPartitionedTopics()
+    {
+        var root = Path.Combine(_dataDirectory, "partitioned");
+        return Directory.Exists(root)
+            ? Directory.EnumerateDirectories(root, "t-*").Select(d => Path.GetFileName(d)[2..]).Order(StringComparer.Ordinal).ToList()
+            : [];
+    }
+
+    private string PartitionedDirectory(string name) => Path.Combine(_dataDirectory, "partitioned", "t-" + name);
+
+    private PartitionedTopic? OpenPartitioned(string name)
+    {
+        if (_partitioned.TryGetValue(name, out var open))
+        {
+            return open;
+        }
+
+        return File.Exists(Path.Combine(PartitionedDirectory(name), "partitions"))
+            ? _partitioned[name] = PartitionedTopic.Open(PartitionedDirectory(name), _options.LogOptions).OwnedBy(this)
+            : null;
+    }
+
     public StreamEngine CreateStream(string name, IReadOnlyList<RoutingRule>? rules = null)
     {
         ValidateName(name);
+        if (Replicator is not null)
+        {
+            return Replicate<StreamEngine>("stream.create", name, Json(rules ?? []));
+        }
+
         lock (_gate)
         {
             ThrowIfDisposed();
@@ -100,7 +315,8 @@ public sealed class MacbethBroker : IDisposable
                 return existing;
             }
 
-            var stream = new StreamEngine(name, _log, Path.Combine(_dataDirectory, "streams", name), rules);
+            RefuseCaseCollision(_streams.Keys, name);
+            var stream = new StreamEngine(name, _log, Path.Combine(_dataDirectory, "streams", name), rules) { Owner = this };
             _streams[name] = stream;
             SaveDefinitions();
             return stream;
@@ -110,6 +326,11 @@ public sealed class MacbethBroker : IDisposable
     public QueueLeaseEngine CreateQueue(string name, IReadOnlyList<RoutingRule>? rules = null, QueueOptions? options = null)
     {
         ValidateName(name);
+        if (Replicator is not null)
+        {
+            return Replicate<QueueLeaseEngine>("queue.create", name, Json(rules ?? []), Json(options ?? new QueueOptions()));
+        }
+
         lock (_gate)
         {
             ThrowIfDisposed();
@@ -118,11 +339,12 @@ public sealed class MacbethBroker : IDisposable
                 return existing;
             }
 
+            RefuseCaseCollision(_queues.Keys, name);
             var queueDirectory = Path.Combine(_dataDirectory, "queues", name);
             var deadLetters = new PartitionLog(Path.Combine(queueDirectory, "dlq"), _options.LogOptions);
             _deadLetterLogs[name] = deadLetters;
 
-            var queue = new QueueLeaseEngine(name, _log, queueDirectory, rules, deadLetters, options);
+            var queue = NewQueue(name, queueDirectory, rules, deadLetters, options);
             _queues[name] = queue;
             SaveDefinitions();
             return queue;
@@ -181,6 +403,11 @@ public sealed class MacbethBroker : IDisposable
     /// </summary>
     public int ReplayDeadLetters(string queue, int maxCount = 1000)
     {
+        if (Replicator is not null)
+        {
+            return Replicate<int>("queue.replay", queue, Number(maxCount));
+        }
+
         lock (_gate)
         {
             ThrowIfDisposed();
@@ -221,11 +448,17 @@ public sealed class MacbethBroker : IDisposable
     /// <summary>Compacts the main log by key and applies size retention. Returns the number of segments removed.</summary>
     public int ApplyRetention()
     {
+        if (Cluster is not null)
+        {
+            return 0; // offsets must stay the same on every node
+        }
+
         lock (_gate)
         {
             ThrowIfDisposed();
             _log.Compact();
-            return _log.ApplyRetention(_options.RetentionMaxBytes);
+            return _log.ApplyRetention(_options.RetentionMaxBytes)
+                + ListPartitionedTopics().Sum(name => OpenPartitioned(name)?.ApplyRetention(_options.RetentionMaxBytes) ?? 0);
         }
     }
 
@@ -249,6 +482,11 @@ public sealed class MacbethBroker : IDisposable
                 dlq.Dispose();
             }
 
+            foreach (var topic in _partitioned.Values)
+            {
+                topic.Dispose();
+            }
+
             _log.Dispose();
         }
     }
@@ -268,18 +506,21 @@ public sealed class MacbethBroker : IDisposable
             {
                 case "stream":
                     _streams[definition.Name] = new StreamEngine(
-                        definition.Name, _log, Path.Combine(_dataDirectory, "streams", definition.Name), definition.Rules);
+                        definition.Name, _log, Path.Combine(_dataDirectory, "streams", definition.Name), definition.Rules) { Owner = this };
                     break;
                 case "queue":
                     var queueDirectory = Path.Combine(_dataDirectory, "queues", definition.Name);
                     var deadLetters = new PartitionLog(Path.Combine(queueDirectory, "dlq"), _options.LogOptions);
                     _deadLetterLogs[definition.Name] = deadLetters;
-                    _queues[definition.Name] = new QueueLeaseEngine(
-                        definition.Name, _log, queueDirectory, definition.Rules, deadLetters, definition.QueueOptions);
+                    _queues[definition.Name] = NewQueue(definition.Name, queueDirectory, definition.Rules, deadLetters, definition.QueueOptions);
                     break;
             }
         }
     }
+
+    private QueueLeaseEngine NewQueue(string name, string directory, IReadOnlyList<RoutingRule>? rules, PartitionLog deadLetters, QueueOptions? options) =>
+        new(name, _log, directory, rules, deadLetters, options, clockMs: () => Replicating.Now,
+            exchangeAccepts: (topic, offset) => Exchanges.Accepts(name, topic, offset), owner: this);
 
     private void SaveDefinitions()
     {
@@ -298,11 +539,22 @@ public sealed class MacbethBroker : IDisposable
 
     private string DefinitionsPath => Path.Combine(_dataDirectory, "definitions.json");
 
+    /// <summary>Two names that differ only in case would share one directory on Windows.</summary>
+    private static void RefuseCaseCollision(IEnumerable<string> existing, string name)
+    {
+        if (existing.Contains(name, StringComparer.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("The same name in different case already exists.", nameof(name));
+        }
+    }
+
+    /// <summary>A name becomes a directory name: one plain path segment, valid on Windows and Linux.</summary>
     private static void ValidateName(string name)
     {
-        if (string.IsNullOrWhiteSpace(name) || name.Length > 128 || name.Contains('/') || name.Contains('\\') || name.Contains(".."))
+        if (string.IsNullOrWhiteSpace(name) || name.Length > 128 || name[0] == '.' || name[^1] is '.' or ' '
+            || name.Contains("..") || name.AsSpan().IndexOfAny("/\\:*?\"<>|") >= 0 || name.Any(char.IsControl))
         {
-            throw new ArgumentException("Names must be 1-128 characters and must not contain path separators or '..'.", nameof(name));
+            throw new ArgumentException("Names must be 1-128 characters, without path separators, ':*?\"<>|' or '..', and must not start or end with a dot.", nameof(name));
         }
     }
 

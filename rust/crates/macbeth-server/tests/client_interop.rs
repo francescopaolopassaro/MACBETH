@@ -2,31 +2,36 @@
 
 use macbeth_client::{with_retry, Client};
 use macbeth_core::spill::SpillingPublisher;
+use std::io::{Read, Write};
 use std::process::{Child, Command};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Server {
     child: Child,
     addr: String,
-    data: std::path::PathBuf,
+    /// Holds the data directory and the files the server keeps beside it (`data.queues`, `data.groups`, ...).
+    root: std::path::PathBuf,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.data);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
 fn start(port: u16, tag: &str) -> Server {
-    let data = std::env::temp_dir().join(format!("macbeth-client-interop-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&data);
+    // Process ids are reused: everything of an earlier run with the same id must go.
+    let root = std::env::temp_dir().join(format!("macbeth-client-interop-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let data = root.join("data");
     let child = Command::new(env!("CARGO_BIN_EXE_macbeth-server"))
-        .args(["--data", data.to_str().unwrap(), "--port", &port.to_string(), "--bind", "127.0.0.1"])
+        .args(["--data", data.to_str().unwrap(), "--port", &port.to_string(), "--bind", "127.0.0.1", "--mqtt-port", "0"])
         .spawn()
         .expect("start macbeth-server");
-    Server { child, addr: format!("127.0.0.1:{port}"), data }
+    Server { child, addr: format!("127.0.0.1:{port}"), root }
 }
 
 fn connect_when_ready(addr: &str) -> Client {
@@ -94,4 +99,305 @@ fn retry_waits_for_a_server_that_starts_late_and_overflow_is_refused_when_full()
     assert!(sent, "a live server takes the message directly");
     assert_eq!(c.queue_stats("orders").unwrap().ready, 1);
 
+}
+
+#[test]
+fn partitions_and_consumer_groups_with_the_rust_client() {
+    let server = start(18853, "partitions");
+    let mut c = connect_when_ready(&server.addr);
+    c.partition_create("orders", 4).unwrap();
+    let first = c.partition_publish("orders", Some("device-7"), b"v1", Some(("p1", 1))).unwrap();
+    assert!(!first.duplicate);
+    assert!(c.partition_publish("orders", Some("device-7"), b"v1", Some(("p1", 1))).unwrap().duplicate);
+
+    let a = c.group_join("orders", "billing", "a", 30_000).unwrap();
+    assert_eq!(a.partitions, vec![0, 1, 2, 3]);
+    let record = c.group_poll("orders", "billing", "a", a.generation, 10).unwrap().remove(0);
+    assert_eq!((record.key.as_deref(), record.payload.as_slice()), (Some("device-7"), b"v1".as_slice()));
+    c.group_commit_partition("orders", "billing", "a", a.generation, record.partition, record.offset + 1).unwrap();
+    assert!(c.group_poll("orders", "billing", "a", a.generation, 10).unwrap().is_empty());
+
+    c.group_join("orders", "billing", "b", 30_000).unwrap();
+    assert!(c.group_poll("orders", "billing", "a", a.generation, 10).is_err(), "old generation");
+    assert_eq!(c.group_heartbeat("orders", "billing", "a").unwrap().partitions, vec![0, 1]);
+    c.group_leave("orders", "billing", "b").unwrap();
+    let a = c.group_heartbeat("orders", "billing", "a").unwrap();
+    assert_eq!(a.partitions.len(), 4);
+
+    let mut transaction = macbeth_client::Transaction::default();
+    transaction.publish("audit", b"a").publish_to_topic("orders", Some("device-7"), b"v2").commit_offset(
+        "orders", "billing", "a", a.generation, record.partition, record.offset + 2,
+    );
+    assert!(c.commit_transaction(&transaction, Some(("t1", 1))).is_err(), "offset past the end");
+    let mut transaction = macbeth_client::Transaction::default();
+    transaction.publish("audit", b"a").publish_to_topic("orders", Some("device-7"), b"v2");
+    let done = c.commit_transaction(&transaction, Some(("t1", 1))).unwrap();
+    assert_eq!(done.partitioned, vec![(record.partition, record.offset + 1)]);
+    assert!(c.commit_transaction(&transaction, Some(("t1", 1))).unwrap().duplicate);
+
+    c.partition_grow("orders", 6).unwrap();
+    assert!(c.partition_grow("orders", 2).is_err());
+    let a = c.group_heartbeat("orders", "billing", "a").unwrap();
+    assert_eq!(a.partitions.len(), 6);
+    // Long polling: nothing to read, so the server holds the request for the wait.
+    c.create_queue("slow", 5, 30_000).unwrap();
+    let started = Instant::now();
+    assert!(c.queue_dequeue_wait("slow", 1, Duration::from_millis(300)).unwrap().is_empty());
+    assert!(started.elapsed() >= Duration::from_millis(300));
+}
+
+#[test]
+fn metrics_are_served_and_need_the_token() {
+    let dir = std::env::temp_dir().join(format!("macbeth-metrics-http-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("token"), "line-token-0123456789").unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_macbeth-server"))
+        .args(["--port", "18857", "--metrics-port", "18858", "--data"])
+        .arg(dir.join("data"))
+        .arg("--token-file")
+        .arg(dir.join("token"))
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let server = Server { child, addr: "127.0.0.1:18857".into(), root: dir.clone() };
+    let get = |headers: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match std::net::TcpStream::connect("127.0.0.1:18858") {
+                Ok(s) => break s,
+                Err(e) if Instant::now() > deadline => panic!("{e}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        write!(stream, "GET /metrics HTTP/1.1\r\n{headers}\r\n").unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    assert!(get("").starts_with("HTTP/1.1 401"));
+    assert!(get("Authorization: Bearer wrong\r\n").starts_with("HTTP/1.1 401"));
+    let answer = get("Authorization: Bearer line-token-0123456789\r\n");
+    assert!(answer.starts_with("HTTP/1.1 200") && answer.contains("macbeth_log_next_offset 0"), "{answer}");
+    drop(server);
+}
+
+#[test]
+fn the_rust_client_speaks_tls_with_a_client_certificate_and_a_token() {
+    macro_rules! fixture {
+        ($name:literal) => {
+            (concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/fixtures/tls/", $name), include_bytes!(concat!("../../../../tests/fixtures/tls/", $name)).as_slice())
+        };
+    }
+    let (ca_path, ca) = fixture!("ca.pem");
+    let (cert_path, _) = fixture!("server.pem");
+    let (key_path, _) = fixture!("server-key.pem");
+    let (_, client_cert) = fixture!("client.pem");
+    let (_, client_key) = fixture!("client-key.pem");
+    let root = std::env::temp_dir().join(format!("macbeth-client-interop-tls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let data = root.join("data");
+    let token = "rust-tls-token-0123456789";
+    let child = Command::new(env!("CARGO_BIN_EXE_macbeth-server"))
+        .args(["--data", data.to_str().unwrap(), "--port", "18854", "--mqtt-port", "0"])
+        .args(["--tls-cert", cert_path, "--tls-key", key_path, "--client-ca", ca_path])
+        .env("MACBETH_TOKEN", token)
+        .spawn()
+        .expect("start macbeth-server");
+    let _server = Server { child, addr: "127.0.0.1:18854".into(), root };
+
+    let config = macbeth_client::tls_config(ca, Some((client_cert, client_key))).unwrap();
+    let mut client = None;
+    for _ in 0..100 {
+        match Client::connect_tls("127.0.0.1:18854", "localhost", config.clone(), Some(token)) {
+            Ok(c) => {
+                client = Some(c);
+                break;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let mut client = client.expect("TLS connection");
+    let offset = client.publish("secure/a", b"secret").unwrap();
+    assert_eq!(client.read(offset, 1).unwrap()[0].2, b"secret");
+
+    assert!(Client::connect_tls("127.0.0.1:18854", "localhost", config, Some("wrong-token-0123456789")).is_err());
+    let anonymous = macbeth_client::tls_config(ca, None).unwrap();
+    assert!(Client::connect_tls("127.0.0.1:18854", "localhost", anonymous, Some(token)).is_err(), "a client certificate is required");
+}
+
+/// Three real server processes with mutual TLS: publishes go to the leader, every node gets them, and killing the
+/// leader makes another one take over without losing anything acknowledged.
+#[test]
+fn a_cluster_of_three_replicates_and_fails_over() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    fn ask(port: u16, line: &str) -> Vec<String> {
+        let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else { return vec![] };
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(stream, "{line}").unwrap();
+        let mut lines = Vec::new();
+        for reply in BufReader::new(stream).lines() {
+            let Ok(reply) = reply else { break };
+            let last = !line.starts_with("READ") || reply == "END" || reply.starts_with("ERR");
+            lines.push(reply);
+            if last {
+                break;
+            }
+        }
+        lines
+    }
+
+    fn wait<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(value) = check() {
+                return value;
+            }
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    const PORTS: [u16; 3] = [19201, 19202, 19203];
+    const RAFT: [u16; 3] = [19204, 19205, 19206];
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures/tls");
+    let pem = |name: &str| fixtures.join(name).to_string_lossy().into_owned();
+    let root = std::env::temp_dir().join(format!("macbeth-cluster-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let spawn = |i: usize| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_macbeth-server"));
+        command.args(["--data", &root.join(format!("n{i}")).to_string_lossy(), "--port", &PORTS[i].to_string(), "--mqtt-port", "0"]);
+        command.args(["--cluster-id", &format!("n{i}"), "--cluster-listen", &format!("127.0.0.1:{}", RAFT[i])]);
+        for other in (0..3).filter(|o| *o != i) {
+            command.args(["--cluster-peer", &format!("n{other}=localhost:{}", RAFT[other])]);
+        }
+        command.args(["--cluster-tls-ca", &pem("ca.pem"), "--cluster-tls-cert", &pem("server.pem"), "--cluster-tls-key", &pem("server-key.pem")]);
+        command.args(["--cluster-tls-client-cert", &pem("client.pem"), "--cluster-tls-client-key", &pem("client-key.pem")]);
+        command.env("MACBETH_CLUSTER_TOKEN", "cluster-token-0123456789").stdout(std::process::Stdio::null());
+        // Snapshots very often, so that restarts and the lagging node below go through them.
+        command.args(["--cluster-snapshot-entries", "8"]);
+        command.spawn().unwrap()
+    };
+    struct Nodes([Option<std::process::Child>; 3]);
+    impl Drop for Nodes {
+        fn drop(&mut self) {
+            for child in self.0.iter_mut().flatten() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    let mut nodes = Nodes([Some(spawn(0)), Some(spawn(1)), Some(spawn(2))]);
+    let leader = |skip: Option<usize>| {
+        (0..3).filter(|i| Some(*i) != skip).find(|&i| ask(PORTS[i], "CLUSTER").first().is_some_and(|r| r.contains(" leader ")))
+    };
+
+    let first = wait("a leader", || leader(None));
+    let follower = (first + 1) % 3;
+    assert!(wait("a known leader", || ask(PORTS[follower], "PUB t aGk=").pop().filter(|r| !r.ends_with(" -"))).starts_with("ERR not leader n"));
+    assert_eq!(ask(PORTS[first], "PUB t/a b25l"), ["OK 0"]);
+    // Long polling on a follower answers at once: waiting there would be for nothing.
+    assert_eq!(ask(PORTS[first], "QCREATE empty 5 1000"), ["OK created"]);
+    wait("the empty queue", || ask(PORTS[follower], "QSTATS empty").pop().filter(|r| r.starts_with("STATS ")));
+    let started = Instant::now();
+    assert!(ask(PORTS[follower], "QDEQ empty 1 4000")[0].starts_with("ERR not leader n"));
+    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    assert_eq!(ask(PORTS[first], "COMPACT"), ["ERR not available in cluster mode"]);
+    // Queues, exchanges, partitioned topics, offsets and transactions: everything below must survive the leader.
+    let one = |port: u16, line: &str| ask(port, line).join(" | ");
+    assert_eq!(one(PORTS[first], "QCREATE jobs 5 600000"), "OK created");
+    assert_eq!(one(PORTS[first], "XDECLARE ev fanout"), "OK");
+    assert_eq!(one(PORTS[first], "XBIND ev jobs x"), "OK");
+    assert_eq!(one(PORTS[first], "XPUB ev k am9iMQ=="), "OK 1");
+    assert_eq!(one(PORTS[first], "QPUB jobs t am9iMg== 9"), "OK 1");
+    let lease = ask(PORTS[first], "QDEQ jobs 1");
+    let token = lease[0].split(' ').nth(1).unwrap().to_string();
+    assert_eq!(one(PORTS[first], "PCREATE orders 2"), "OK 2");
+    let stored = one(PORTS[first], "PPUB orders azE= b25l p1 1");
+    assert!(stored.starts_with("OK "), "{stored}");
+    assert!(one(PORTS[first], "PPUB orders azE= b25l p1 1").starts_with("DUP "), "the sequence is remembered");
+    let joined = one(PORTS[first], "PJOIN orders g m1 600000");
+    let generation = joined.split(' ').nth(1).unwrap().to_string();
+    let partition = stored.split(' ').nth(1).unwrap().to_string();
+    assert_eq!(one(PORTS[first], &format!("PCOMMIT orders g m1 {generation} {partition} 1")), "OK");
+    let transaction = |port: u16, sequence: u64| {
+        let mut c = macbeth_client::Client::connect(&format!("127.0.0.1:{port}")).unwrap();
+        let mut t = macbeth_client::Transaction::default();
+        t.publish_to_topic("orders", Some("k1"), b"two");
+        c.commit_transaction(&t, Some(("tx", sequence))).unwrap()
+    };
+    assert!(!transaction(PORTS[first], 1).duplicate);
+    for port in PORTS {
+        wait("replication", || (ask(port, "READ 0 10").len() == 2).then_some(()));
+    }
+
+    let mut killed = nodes.0[first].take().unwrap();
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    let second = wait("a new leader", || leader(Some(first)));
+    assert_eq!(one(PORTS[second], "PGROW orders 3"), "OK 3");
+    assert_eq!(ask(PORTS[second], "PUB t/b dHdv"), ["OK 1"]);
+
+    // The queue kept its state: one message leased (its token still works), one ready.
+    assert_eq!(one(PORTS[second], "QSTATS jobs"), "STATS ready=1 delayed=0 leased=1 dead=0");
+    assert_eq!(one(PORTS[second], &format!("QACK jobs {token}")), "OK 1");
+    assert!(one(PORTS[second], "QDEQ jobs 1").contains("am9iMQ=="));
+    assert_eq!(one(PORTS[second], "XPUB ev k am9iMw=="), "OK 1");
+    // The partitioned topic, the producer sequences and the committed offsets too.
+    assert!(one(PORTS[second], "PPUB orders azE= b25l p1 1").starts_with("DUP "));
+    assert!(transaction(PORTS[second], 1).duplicate);
+    assert_eq!(one(PORTS[second], "PLAG orders g"), "OK 1");
+
+    // The old leader comes back as a follower and catches up, at the same offsets.
+    nodes.0[first] = Some(spawn(first));
+    let expected = ask(PORTS[second], "READ 0 10");
+    assert_eq!(expected.len(), 3);
+    wait("catching up", || (ask(PORTS[first], "READ 0 10") == expected).then_some(()));
+    // Rebuilt from the replicated log after the restart.
+    let stats = one(PORTS[second], "QSTATS jobs");
+    wait("the queue on the restarted node", || (one(PORTS[first], "QSTATS jobs") == stats).then_some(()));
+    wait("the offsets on the restarted node", || (one(PORTS[first], "PLAG orders g") == "OK 1").then_some(()));
+
+    // A node that lost its disk gets the state from the leader: its log no longer starts at the beginning.
+    let log_of = |i: usize| std::fs::read_to_string(root.join(format!("n{i}.raft")).join("raft.log")).unwrap_or_default();
+    wait("a shortened log", || log_of(second).starts_with("B ").then_some(()));
+    let lost = (0..3).find(|i| *i != second).unwrap();
+    let mut killed = nodes.0[lost].take().unwrap();
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    for entry in std::fs::read_dir(&root).unwrap().map(Result::unwrap) {
+        if entry.file_name().to_string_lossy().starts_with(&format!("n{lost}")) {
+            let path = entry.path();
+            if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }.unwrap();
+        }
+    }
+    let mut client = macbeth_client::Client::connect(&format!("127.0.0.1:{}", PORTS[second])).unwrap();
+    for i in 0..1300 {
+        client.publish("bulk/a", format!("m{i}").as_bytes()).unwrap(); // more than one chunk
+    }
+    assert_eq!(one(PORTS[second], "GCOMMIT readers 7"), "OK 7");
+    let last = ask(PORTS[second], "READ 1298 10");
+    assert!(last.len() > 1, "{last:?}");
+
+    let snapshot_of = |i: usize| std::fs::read_to_string(root.join(format!("n{i}.raft")).join("raft.snapshot")).unwrap_or_default();
+    nodes.0[lost] = Some(spawn(lost));
+    wait("the main log", || (ask(PORTS[lost], "READ 1298 10") == last).then_some(()));
+    assert_eq!(ask(PORTS[lost], "READ 0 3"), ask(PORTS[second], "READ 0 3"));
+    let stats = one(PORTS[second], "QSTATS jobs");
+    wait("the queue", || (one(PORTS[lost], "QSTATS jobs") == stats).then_some(()));
+    wait("the partition offsets", || (one(PORTS[lost], "PLAG orders g") == one(PORTS[second], "PLAG orders g")).then_some(()));
+    wait("the group offsets", || (one(PORTS[lost], "GLAG readers") == one(PORTS[second], "GLAG readers")).then_some(()));
+    assert!(snapshot_of(lost).starts_with("SNAP "), "it received one");
+    // And it works as a member: the cluster goes on with it when another node stops.
+    let mut killed = nodes.0[second].take().unwrap();
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    let third = wait("a third leader", || leader(Some(second)));
+    assert_eq!(one(PORTS[third], "XPUB ev k am9iNA=="), "OK 1");
+    assert!(one(PORTS[third], "PPUB orders azE= b25l p1 1").starts_with("DUP "), "producer sequences came with the snapshot");
+    drop(nodes);
+    let _ = std::fs::remove_dir_all(&root);
 }

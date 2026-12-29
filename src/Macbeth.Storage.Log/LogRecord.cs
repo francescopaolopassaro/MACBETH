@@ -6,7 +6,7 @@ namespace Macbeth.Storage.Log;
 public sealed record LogRecord(long Offset, MessageEnvelope Envelope);
 
 /// <summary>Tuning knobs for a <see cref="PartitionLog"/>.</summary>
-public sealed class PartitionLogOptions
+public sealed record PartitionLogOptions
 {
     /// <summary>A segment is rolled once appending would exceed this size.</summary>
     public long SegmentMaxBytes { get; init; } = 64L * 1024 * 1024;
@@ -19,4 +19,10 @@ public sealed class PartitionLogOptions
 
     /// <summary>When true, every append is fsynced before returning (durable, slower).</summary>
     public bool FlushOnAppend { get; init; } = true;
+
+    /// <summary>When set, the oldest whole segments are deleted on each roll while the total size exceeds this value. Null keeps everything.</summary>
+    public long? RetentionMaxBytes { get; init; }
+
+    /// <summary>When set, the oldest whole segments whose last record is older than this are deleted on each roll. Null keeps everything.</summary>
+    public TimeSpan? RetentionMaxAge { get; init; }
 }

@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Cluster: replication and failover - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Cluster: replication and failover</h1>
+<p>Several nodes hold the same data. One of them is the leader and accepts changes; if it stops, the others elect a new one. A change is acknowledged only after a majority of the nodes has it on disk, so it survives the loss of any minority: with 3 nodes one may fail, with 5 nodes two. Messages, queues, exchanges, partitioned topics, consumer group offsets and transactions are replicated. The algorithm is Raft, with a pre-vote.</p>
+<h2>Start a Rust cluster</h2>
+<pre>MACBETH_CLUSTER_TOKEN=... macbeth-server --data ./n1 --cluster-id n1 --cluster-listen 127.0.0.1:7001 \
+  --cluster-peer n2=127.0.0.1:7002 --cluster-peer n3=127.0.0.1:7003</pre>
+<p>Start each node with its own id, address, data directory and the other two as peers. Across machines add mutual TLS (required there): <code>--cluster-tls-ca</code>, <code>--cluster-tls-cert</code>, <code>--cluster-tls-key</code> (used to listen), and <code>--cluster-tls-client-cert</code>, <code>--cluster-tls-client-key</code> (used to connect; default to the former, so one certificate needs both server and client use). The token can also come from <code>--cluster-token-file</code>. The line protocol and MQTT keep their own options.</p>
+<h2>Start a .NET cluster</h2>
+<pre>Macbeth__Cluster__NodeId=n1
+Macbeth__Cluster__Listen=127.0.0.1:7001
+Macbeth__Cluster__Peers__n2=127.0.0.1:7002
+Macbeth__Cluster__Peers__n3=127.0.0.1:7003
+Macbeth__Cluster__Token=...
+# off this machine: Macbeth__Cluster__Tls__AuthorityPath, CertificatePath (PFX), ClientCertificatePath, CertificatePassword</pre>
+<p>In code: <code>ClusterNode.Start(broker, new ClusterOptions { ... })</code>. <code>GET /cluster</code> (with an API key) shows the node, its role, the term and the leader.</p>
+<h2>What is replicated, and how</h2>
+<p>The cluster replicates <b>commands</b>: every node runs the committed ones in the same order, with the time chosen by the leader, so all hold the same state. The replicated log is the only source: a node rebuilds its data from it at every start.</p>
+<table>
+<tr><th></th><th>.NET nodes</th><th>Rust nodes</th><th>.NET and Rust together</th></tr>
+<tr><td>Main log, MQTT publishes</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><td>Partitioned topics, group offsets</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><td>Transactions</td><td>yes</td><td>yes</td><td>yes</td></tr>
+<tr><td>Queues and exchanges</td><td>yes</td><td>yes</td><td>refused</td></tr>
+<tr><td>Streams and their offsets</td><td>yes</td><td>(Rust groups: yes)</td><td>refused</td></tr>
+</table>
+<p>Queues and streams of the two implementations work differently (.NET queues are cursors over the main log, Rust queues are stores of their own), so they need a cluster of one implementation.</p>
+<h2>Using it</h2>
+<ul>
+<li>Write to the leader. A follower answers <code>ERR not leader n2</code> (Rust); the .NET broker throws <code>NotLeaderException</code> (HTTP 503 with <code>leader</code>). This includes taking messages from a queue, which changes its state.</li>
+<li>.NET code does not change: the broker, its queues, streams, topics and transactions replicate by themselves. Create the broker with <code>new BrokerOptions { Replicated = true }</code> (the server does).</li>
+<li>Rust line protocol: all the queue, exchange, partition, transaction and group commands, plus <code>CLUSTER</code> (<code>OK node role term leader messages</code>). Reads (<code>READ</code>, <code>QSTATS</code>, <code>PLAG</code>, <code>GLAG</code>) are answered by any node, a follower possibly a little behind.</li>
+<li>Group membership (join, heartbeat, poll) lives on the leader: after a failover members get "rebalance" and join again. Committed offsets are kept.</li>
+<li>Lease tokens stay valid on the new leader.</li>
+<li>MQTT clients must publish to the leader: a follower closes the connection (MQTT 3.1.1 cannot redirect). Subscribers of any node receive committed messages.</li>
+<li>If no majority answers within 5 seconds the request fails with a timeout. It may still be committed later: use producer sequences (partitions, transactions) or tolerate duplicates.</li>
+</ul>
+<h2>Not replicated</h2>
+<ul>
+<li>MQTT retained messages and sessions, deduplication keys, presence: they stay on the node that has them. A last will sent to a follower is lost.</li>
+<li>Retention and compaction are off, so that offsets stay the same everywhere.</li>
+</ul>
+<h2>Limits</h2>
+<ul>
+<li>A node needs an empty data directory when it first joins.</li>
+<li>The list of nodes is fixed; there is no online membership change.</li>
+<li>No snapshots: the replicated log is kept whole and grows without limit; it is read in full at every start, which takes longer as it grows; each entry uses a little memory; messages are stored twice on each node.</li>
+<li>One replicated log and one leader for everything: adding nodes adds safety, not speed. A command is at most 3 MB.</li>
+<li>After a crash a subscriber may get a few messages again.</li>
+<li>Peers prove they belong with the CA-signed certificate and the token; a holder of both can claim any node name.</li>
+</ul>
+<h2>Tested</h2>
+<ul>
+<li>A simulated network with lost, late and reordered messages, partitions and restarts (150 runs, both implementations): never two leaders in a term, never two different committed entries at one position.</li>
+<li>Three real Rust servers with mutual TLS; three .NET nodes with mutual TLS; one .NET node with two Rust servers. In the first two, queues, exchanges, partitioned topics, offsets, transactions and lease tokens are checked after the leader stops and after it returns; in the mixed one, partitioned topics and transactions.</li>
+<li>Not tested: machines on a real network, long runs, full disks, or an external checker such as Jepsen.</li>
+</ul>
+<h2>Performance</h2>
+<p>Measured once: three nodes on one Windows development machine, release build, MQTT QoS 1, 100 bytes. Proposals that arrive together share one disk flush.</p>
+<table>
+<tr><th>Cluster</th><th>1 publisher</th><th>32 publishers</th></tr>
+<tr><td>Rust</td><td>750 msg/s, p99 5 ms</td><td>7,864 msg/s, p99 10 ms</td></tr>
+<tr><td>.NET</td><td>846 msg/s, p99 2 ms</td><td>7,093 msg/s, p99 12 ms</td></tr>
+</table>
+<p>Real machines add network delay; this has not been measured.</p>
+</main></body>
+</html>

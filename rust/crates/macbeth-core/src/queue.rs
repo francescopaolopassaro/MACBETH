@@ -10,6 +10,8 @@ pub struct Message {
     pub offset: u64,
     pub topic: String,
     pub payload: Vec<u8>,
+    /// 0 to 9; a higher value is delivered first. Equal priorities keep their arrival order.
+    pub priority: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +20,19 @@ pub struct Lease {
     pub message: Message,
     pub attempt: u32,
     pub expires_at_ms: u64,
+}
+
+/// A state change that a durable owner must journal: a message became dead, or a dead message went back to ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueEvent {
+    Dead(u64),
+    Revived(u64),
+    /// A nack set a delay: the message is hidden until `visible_at_ms`.
+    Delayed(u64, u64),
+    /// A delay ended: the message is ready again.
+    Promoted(u64),
+    /// A message was delivered; `attempt` is its delivery number.
+    Attempt(u64, u32),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,6 +52,18 @@ impl Default for QueueOptions {
     }
 }
 
+/// One piece of the whole state of a queue, for a replica's snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Saved {
+    Counters { next_offset: u64, token_seq: u64, ttl_ms: Option<u64> },
+    Ready(Message),
+    Delayed { visible_at_ms: u64, message: Message, attempts: u32 },
+    Leased(Lease),
+    Dead(Message),
+    Attempts { offset: u64, attempts: u32 },
+    EnqueuedAt { offset: u64, at_ms: u64 },
+}
+
 #[derive(Debug, Default)]
 pub struct WorkQueue {
     options: Option<QueueOptions>,
@@ -49,6 +76,7 @@ pub struct WorkQueue {
     token_seq: u64,
     ttl_ms: Option<u64>,
     enqueued_at: HashMap<u64, u64>,
+    events: Vec<QueueEvent>,
 }
 
 impl WorkQueue {
@@ -73,11 +101,76 @@ impl WorkQueue {
 
     /// Enqueue with the current time, so that the TTL can be applied.
     pub fn enqueue_at(&mut self, now_ms: u64, topic: &str, payload: &[u8]) -> u64 {
+        self.enqueue_with_priority(now_ms, topic, payload, 0)
+    }
+
+    /// Enqueue with a priority from 0 (lowest) to 9 (highest). Values above 9 are clamped.
+    pub fn enqueue_with_priority(&mut self, now_ms: u64, topic: &str, payload: &[u8], priority: u8) -> u64 {
         let offset = self.next_offset;
         self.next_offset += 1;
         self.enqueued_at.insert(offset, now_ms);
-        self.ready.push_back(Message { offset, topic: topic.to_string(), payload: payload.to_vec() });
+        let priority = priority.min(9);
+        self.ready.push_back(Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority });
         offset
+    }
+
+    fn push_dead(&mut self, message: Message) {
+        self.events.push(QueueEvent::Dead(message.offset));
+        self.dead.push(message);
+    }
+
+    /// Returns and clears the state changes since the last call, in order. Durable owners journal them.
+    pub fn take_events(&mut self) -> Vec<QueueEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Restores the delivery count of a message that is ready or delayed (from a journal).
+    pub fn restore_attempts(&mut self, offset: u64, attempt: u32) {
+        self.attempts.insert(offset, attempt);
+    }
+
+    /// Restores a delayed message from a journal: it becomes ready at `visible_at_ms`.
+    pub fn restore_delayed(&mut self, offset: u64, topic: &str, payload: &[u8], priority: u8, visible_at_ms: u64) {
+        self.ensure_next_offset(offset + 1);
+        let message = Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority: priority.min(9) };
+        self.delayed.push((visible_at_ms, message, 0));
+    }
+
+    /// Restores a dead message from a journal (it stays dead, it is not delivered).
+    pub fn restore_dead(&mut self, offset: u64, topic: &str, payload: &[u8], priority: u8) {
+        self.ensure_next_offset(offset + 1);
+        self.dead.push(Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority: priority.min(9) });
+    }
+
+    /// Restores a message with a known offset (used when replaying a durable journal). Ready at once.
+    pub fn enqueue_restored(&mut self, offset: u64, topic: &str, payload: &[u8], priority: u8) {
+        self.ensure_next_offset(offset + 1);
+        self.ready.push_back(Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority: priority.min(9) });
+    }
+
+    /// Makes sure the next offset assigned is at least `next`, so that offsets are never reused after a restore.
+    pub fn ensure_next_offset(&mut self, next: u64) {
+        if next > self.next_offset {
+            self.next_offset = next;
+        }
+    }
+
+    /// Offset of the message behind a lease token, if the lease is active.
+    pub fn lease_offset(&self, token: &str) -> Option<u64> {
+        self.leased.get(token).map(|l| l.message.offset)
+    }
+
+    /// Removes the next message to deliver: the highest priority, and the earliest one among equals.
+    fn take_next(&mut self) -> Option<Message> {
+        let mut best: Option<usize> = None;
+        for (i, m) in self.ready.iter().enumerate() {
+            match best {
+                None => best = Some(i),
+                Some(b) if m.priority > self.ready[b].priority => best = Some(i),
+                _ => {}
+            }
+        }
+        best.and_then(|i| self.ready.remove(i))
     }
 
     /// Enqueue without a clock: such messages never expire.
@@ -93,7 +186,7 @@ impl WorkQueue {
             let born = self.enqueued_at.get(&message.offset).copied().unwrap_or(now_ms);
             if now_ms.saturating_sub(born) > ttl {
                 self.enqueued_at.remove(&message.offset);
-                self.dead.push(message);
+                self.push_dead(message);
             } else {
                 kept.push_back(message);
             }
@@ -104,13 +197,15 @@ impl WorkQueue {
     /// Reclaims expired leases and delayed messages that are due. Called by dequeue.
     fn promote(&mut self, now_ms: u64) {
         self.expire_ready(now_ms);
-        let expired: Vec<String> = self
+        // In offset order (latest first, as each goes to the front): replicas must requeue identically.
+        let mut expired: Vec<(u64, String)> = self
             .leased
             .iter()
             .filter(|(_, l)| l.expires_at_ms <= now_ms)
-            .map(|(t, _)| t.clone())
+            .map(|(t, l)| (l.message.offset, t.clone()))
             .collect();
-        for token in expired {
+        expired.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, token) in expired {
             if let Some(lease) = self.leased.remove(&token) {
                 self.requeue_or_dead(lease.message, lease.attempt);
             }
@@ -119,6 +214,7 @@ impl WorkQueue {
         while i < self.delayed.len() {
             if self.delayed[i].0 <= now_ms {
                 let (_, message, _) = self.delayed.remove(i);
+                self.events.push(QueueEvent::Promoted(message.offset));
                 self.ready.push_back(message);
             } else {
                 i += 1;
@@ -128,7 +224,7 @@ impl WorkQueue {
 
     fn requeue_or_dead(&mut self, message: Message, attempts: u32) {
         if attempts >= self.opts().max_deliveries {
-            self.dead.push(message);
+            self.push_dead(message);
         } else {
             self.ready.push_front(message);
         }
@@ -141,13 +237,14 @@ impl WorkQueue {
         let lease_ms = self.opts().lease_ms;
         let mut out = Vec::new();
         while out.len() < max {
-            let Some(message) = self.ready.pop_front() else { break };
+            let Some(message) = self.take_next() else { break };
             let attempt = self.attempts.get(&message.offset).copied().unwrap_or(0) + 1;
             if attempt > max_deliveries {
-                self.dead.push(message);
+                self.push_dead(message);
                 continue;
             }
             self.attempts.insert(message.offset, attempt);
+            self.events.push(QueueEvent::Attempt(message.offset, attempt));
             self.token_seq += 1;
             let token = format!("{:x}-{}", message.offset, self.token_seq);
             let lease = Lease { token: token.clone(), message, attempt, expires_at_ms: now_ms + lease_ms };
@@ -174,16 +271,23 @@ impl WorkQueue {
         let attempts = lease.attempt;
         if attempts >= self.opts().max_deliveries {
             self.attempts.remove(&lease.message.offset);
-            self.dead.push(lease.message);
+            self.push_dead(lease.message);
         } else if delay_ms == 0 {
             self.ready.push_front(lease.message);
         } else {
-            self.delayed.push((now_ms + delay_ms, lease.message, attempts));
+            let visible_at = now_ms + delay_ms;
+            self.events.push(QueueEvent::Delayed(lease.message.offset, visible_at));
+            self.delayed.push((visible_at, lease.message, attempts));
         }
         true
     }
 
     /// Dead-lettered messages, oldest first.
+    /// Topic and payload of a dead message, to publish it on a dead-letter topic.
+    pub fn dead_message(&self, offset: u64) -> Option<(String, Vec<u8>)> {
+        self.dead.iter().find(|m| m.offset == offset).map(|m| (m.topic.clone(), m.payload.clone()))
+    }
+
     pub fn dead_letters(&self) -> &[Message] {
         &self.dead
     }
@@ -194,12 +298,61 @@ impl WorkQueue {
         let moved: Vec<Message> = self.dead.drain(..take).collect();
         for message in moved.iter() {
             self.attempts.remove(&message.offset);
+            self.events.push(QueueEvent::Revived(message.offset));
         }
         let n = moved.len();
         for message in moved.into_iter().rev() {
             self.ready.push_front(message);
         }
         n
+    }
+
+    /// True when a dequeue at `now_ms` may give something.
+    pub fn has_due(&self, now_ms: u64) -> bool {
+        !self.ready.is_empty()
+            || self.delayed.iter().any(|d| d.0 <= now_ms)
+            || self.leased.values().any(|l| l.expires_at_ms <= now_ms)
+    }
+
+    pub fn options(&self) -> QueueOptions {
+        self.opts()
+    }
+
+    /// The whole state, in an order that does not depend on hashing.
+    pub fn export(&self) -> Vec<Saved> {
+        let mut out = vec![Saved::Counters { next_offset: self.next_offset, token_seq: self.token_seq, ttl_ms: self.ttl_ms }];
+        out.extend(self.ready.iter().cloned().map(Saved::Ready));
+        out.extend(self.delayed.iter().map(|(at, m, n)| Saved::Delayed { visible_at_ms: *at, message: m.clone(), attempts: *n }));
+        let mut leased: Vec<&Lease> = self.leased.values().collect();
+        leased.sort_unstable_by_key(|l| l.message.offset);
+        out.extend(leased.into_iter().cloned().map(Saved::Leased));
+        out.extend(self.dead.iter().cloned().map(Saved::Dead));
+        let mut attempts: Vec<_> = self.attempts.iter().collect();
+        attempts.sort_unstable();
+        out.extend(attempts.into_iter().map(|(&offset, &attempts)| Saved::Attempts { offset, attempts }));
+        let mut born: Vec<_> = self.enqueued_at.iter().collect();
+        born.sort_unstable();
+        out.extend(born.into_iter().map(|(&offset, &at_ms)| Saved::EnqueuedAt { offset, at_ms }));
+        out
+    }
+
+    /// Puts back one piece of `export`, in the same order, into a new queue.
+    pub fn import(&mut self, saved: Saved) {
+        match saved {
+            Saved::Counters { next_offset, token_seq, ttl_ms } => (self.next_offset, self.token_seq, self.ttl_ms) = (next_offset, token_seq, ttl_ms),
+            Saved::Ready(message) => self.ready.push_back(message),
+            Saved::Delayed { visible_at_ms, message, attempts } => self.delayed.push((visible_at_ms, message, attempts)),
+            Saved::Leased(lease) => {
+                self.leased.insert(lease.token.clone(), lease);
+            }
+            Saved::Dead(message) => self.dead.push(message),
+            Saved::Attempts { offset, attempts } => {
+                self.attempts.insert(offset, attempts);
+            }
+            Saved::EnqueuedAt { offset, at_ms } => {
+                self.enqueued_at.insert(offset, at_ms);
+            }
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -298,5 +451,16 @@ mod tests {
         q.enqueue_at(0, "t", b"x");
         assert_eq!(q.dequeue(10_000_000, 1).len(), 1);
         assert!(q.dead_letters().is_empty());
+    }
+
+    #[test]
+    fn higher_priority_is_dequeued_first_and_ties_keep_arrival_order() {
+        let mut q = WorkQueue::new(QueueOptions::default()).unwrap();
+        q.enqueue_with_priority(0, "jobs", b"low1", 0);
+        q.enqueue_with_priority(0, "jobs", b"high", 9);
+        q.enqueue_with_priority(0, "jobs", b"low2", 0);
+        q.enqueue_with_priority(0, "jobs", b"mid", 5);
+        let order: Vec<Vec<u8>> = q.dequeue(0, 4).into_iter().map(|l| l.message.payload).collect();
+        assert_eq!(order, vec![b"high".to_vec(), b"mid".to_vec(), b"low1".to_vec(), b"low2".to_vec()]);
     }
 }

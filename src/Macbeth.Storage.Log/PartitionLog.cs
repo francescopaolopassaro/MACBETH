@@ -26,9 +26,14 @@ public sealed class PartitionLog : IDisposable
     private readonly PartitionLogOptions _options;
     private readonly List<Segment> _segments = [];
     private readonly object _gate = new();
+    private readonly object _syncGate = new();
+    private long _durableOffset; // every record below this offset is on disk
+    // A handle of its own for flushing: Windows serialises the operations of one open file.
+    private Microsoft.Win32.SafeHandles.SafeFileHandle? _flushHandle;
     private FileStream? _active;
     private long _nextOffset;
     private bool _disposed;
+    private bool _faulted;
 
     public PartitionLog(string directory, PartitionLogOptions? options = null)
     {
@@ -52,10 +57,117 @@ public sealed class PartitionLog : IDisposable
     }
 
     /// <summary>Appends an envelope and returns the offset assigned to it.</summary>
+    /// <remarks>With <see cref="PartitionLogOptions.FlushOnAppend"/> it returns once the record is on disk.</remarks>
     public long Append(MessageEnvelope envelope) => AppendInternal(envelope, preservedOffset: null);
 
-    /// <summary>Appends with an explicit offset (used by compaction). The offset must not be below <see cref="NextOffset"/>.</summary>
-    private long AppendInternal(MessageEnvelope envelope, long? preservedOffset)
+    /// <summary>
+    /// Appends without waiting for the disk. Call <see cref="WaitDurable"/> before acknowledging it: a caller that
+    /// serialises appends with its own lock releases it in between, so that one disk flush covers many messages.
+    /// </summary>
+    public long AppendBuffered(MessageEnvelope envelope) => AppendInternal(envelope, preservedOffset: null, wait: false);
+
+    /// <summary>
+    /// Returns when the record at <paramref name="offset"/> is on disk (group commit: whoever flushes does it for all
+    /// the records written so far). Does nothing when <see cref="PartitionLogOptions.FlushOnAppend"/> is off.
+    /// </summary>
+    public void WaitDurable(long offset)
+    {
+        if (!_options.FlushOnAppend)
+        {
+            return;
+        }
+
+        lock (_syncGate)
+        {
+            while (Volatile.Read(ref _durableOffset) <= offset)
+            {
+                Microsoft.Win32.SafeHandles.SafeFileHandle handle;
+                long end;
+                lock (_gate)
+                {
+                    ThrowIfDisposed();
+                    handle = _flushHandle ??= File.OpenHandle(_active!.Name, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                    end = _nextOffset;
+                }
+
+                try
+                {
+                    RandomAccess.FlushToDisk(handle);
+                }
+                catch (ObjectDisposedException)
+                {
+                    continue; // the segment was closed meanwhile, and it is flushed before closing
+                }
+
+                MarkDurable(end);
+            }
+        }
+    }
+
+    private void MarkDurable(long offset)
+    {
+        long seen;
+        while ((seen = Volatile.Read(ref _durableOffset)) < offset && Interlocked.CompareExchange(ref _durableOffset, offset, seen) != seen)
+        {
+        }
+    }
+
+    /// <summary>Flushes and closes the active segment.</summary>
+    private void CloseActive()
+    {
+        _flushHandle?.Dispose();
+        _flushHandle = null;
+        if (_active is null)
+        {
+            return;
+        }
+
+        if (_options.FlushOnAppend)
+        {
+            _active.Flush(flushToDisk: true);
+            MarkDurable(_nextOffset);
+        }
+
+        _active.Dispose();
+        _active = null;
+    }
+
+    /// <summary>
+    /// Stops readers and other writers until disposed (on the same thread), so that several appends become visible
+    /// together. Use <see cref="AppendBuffered"/> and <see cref="FlushHeld"/> while holding it, not <see cref="WaitDurable"/>.
+    /// </summary>
+    public IDisposable Hold()
+    {
+        Monitor.Enter(_gate);
+        return new Held(_gate);
+    }
+
+    /// <summary>Forces the appended records to the disk. The caller holds the log (<see cref="Hold"/>).</summary>
+    public void FlushHeld()
+    {
+        if (!Monitor.IsEntered(_gate))
+        {
+            throw new InvalidOperationException("The log is not held.");
+        }
+
+        if (_options.FlushOnAppend)
+        {
+            _active!.Flush(flushToDisk: true);
+            MarkDurable(_nextOffset);
+        }
+    }
+
+    /// <summary>Refuses every further append until the log is opened again (a change was left half done).</summary>
+    public void Fault()
+    {
+        lock (_gate)
+        {
+            _faulted = true;
+        }
+    }
+
+    /// <summary>Throws when <see cref="Append"/> would refuse the envelope.</summary>
+    public void Validate(MessageEnvelope envelope)
     {
         ArgumentNullException.ThrowIfNull(envelope);
         if (!TopicMatcher.IsValidTopicName(envelope.Topic))
@@ -70,17 +182,44 @@ public sealed class PartitionLog : IDisposable
         }
 
         var keyBytes = envelope.Key is null ? 0 : Encoding.UTF8.GetByteCount(envelope.Key);
-        var bodyLength = MinBodyLength + keyBytes + topicBytes + envelope.Payload.Length;
-        if (bodyLength > _options.MaxRecordBodyBytes)
+        if (MinBodyLength + keyBytes + topicBytes + envelope.Payload.Length > _options.MaxRecordBodyBytes)
         {
             throw new ArgumentException("Record exceeds MaxRecordBodyBytes.", nameof(envelope));
         }
+    }
 
+    private sealed class Held(object gate) : IDisposable
+    {
+        public void Dispose() => Monitor.Exit(gate);
+    }
+
+    /// <summary>Appends with an explicit offset (used by compaction). The offset must not be below <see cref="NextOffset"/>.</summary>
+    private long AppendInternal(MessageEnvelope envelope, long? preservedOffset, bool wait = true)
+    {
+        var appended = Write(envelope, preservedOffset);
+        if (wait)
+        {
+            WaitDurable(appended);
+        }
+
+        return appended;
+    }
+
+    private long Write(MessageEnvelope envelope, long? preservedOffset)
+    {
+        Validate(envelope);
+        var topicBytes = Encoding.UTF8.GetByteCount(envelope.Topic);
+        var keyBytes = envelope.Key is null ? 0 : Encoding.UTF8.GetByteCount(envelope.Key);
+        var bodyLength = MinBodyLength + keyBytes + topicBytes + envelope.Payload.Length;
         var frameLength = HeaderLength + bodyLength;
 
         lock (_gate)
         {
             ThrowIfDisposed();
+            if (_faulted)
+            {
+                throw new IOException("The log refuses appends after a failed transaction: restart to complete it.");
+            }
 
             if (preservedOffset is long po && po < _nextOffset)
             {
@@ -120,7 +259,7 @@ public sealed class PartitionLog : IDisposable
                 BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(4), Crc32C.HashToUInt32(body));
 
                 _active!.Write(frame, 0, frameLength);
-                _active.Flush(_options.FlushOnAppend);
+                _active.Flush(flushToDisk: false); // to the operating system; the disk is waited for outside the lock
             }
             finally
             {
@@ -177,6 +316,66 @@ public sealed class PartitionLog : IDisposable
         }
 
         return results;
+    }
+
+    /// <summary>Drops every record from <paramref name="offset"/> on (what a replica appended after its last snapshot).</summary>
+    public void TruncateTo(long offset)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            if (offset >= _nextOffset)
+            {
+                if (offset > _nextOffset) throw new InvalidDataException("The log ends before that offset.");
+                return;
+            }
+
+            CloseActive();
+            // Whole segments from that offset on go; one stays, so that the numbering goes on.
+            var keep = _segments.Count - 1;
+            while (keep > 0 && _segments[keep].BaseOffset >= offset) keep--;
+            foreach (var later in _segments.Skip(keep + 1))
+            {
+                File.Delete(later.Path);
+                File.Delete(SegmentIndexFile.PathFor(later.Path));
+            }
+
+            var path = _segments[keep].Path;
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+            {
+                var header = new byte[HeaderLength + 8]; // length, checksum, offset
+                long position = 0;
+                while (position + header.Length <= fs.Length)
+                {
+                    fs.Position = position;
+                    fs.ReadExactly(header);
+                    if (BinaryPrimitives.ReadInt64LittleEndian(header.AsSpan(HeaderLength)) >= offset) break;
+                    position += HeaderLength + BinaryPrimitives.ReadInt32LittleEndian(header);
+                }
+
+                fs.SetLength(position);
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Delete(SegmentIndexFile.PathFor(path));
+            _segments.Clear();
+            Recover();
+            lock (_syncGate) _durableOffset = Math.Min(_durableOffset, offset);
+        }
+    }
+
+    /// <summary>Forces to disk every segment that holds records from <paramref name="offset"/> on.</summary>
+    public void SyncFrom(long offset)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            foreach (var segment in _segments.Where(s => s.NextOffset > offset))
+            {
+                using var handle = File.OpenHandle(segment.Path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                RandomAccess.FlushToDisk(handle);
+            }
+        }
     }
 
     /// <summary>
@@ -256,19 +455,42 @@ public sealed class PartitionLog : IDisposable
         {
             ThrowIfDisposed();
 
-            var all = Read(0, int.MaxValue);
+            // First pass: the latest offset of each key (only keys are kept in memory, not payloads).
             var latest = new Dictionary<string, long>(StringComparer.Ordinal);
-            foreach (var record in all)
+            for (long from = 0; ;)
             {
-                if (record.Envelope.Key is { } key)
+                var batch = Read(from, 4096);
+                if (batch.Count == 0) break;
+                foreach (var record in batch)
                 {
-                    latest[key] = record.Offset;
+                    if (record.Envelope.Key is { } key)
+                    {
+                        latest[key] = record.Offset;
+                    }
                 }
+
+                from = batch[^1].Offset + 1;
             }
 
-            var survivors = all.Where(r =>
-                r.Envelope.Key is null ||
-                (latest[r.Envelope.Key] == r.Offset && r.Envelope.Payload.Length > 0));
+            // Second pass: copy the survivors in batches.
+            IEnumerable<LogRecord> Survivors()
+            {
+                for (long from = 0; ;)
+                {
+                    var batch = Read(from, 4096);
+                    if (batch.Count == 0) yield break;
+                    foreach (var r in batch)
+                    {
+                        if (r.Envelope.Key is null || (latest[r.Envelope.Key] == r.Offset && r.Envelope.Payload.Length > 0))
+                        {
+                            yield return r;
+                        }
+                    }
+
+                    from = batch[^1].Offset + 1;
+                }
+            }
+            var survivors = Survivors();
 
             var tempDirectory = _directory + ".compacting";
             if (Directory.Exists(tempDirectory))
@@ -277,7 +499,15 @@ public sealed class PartitionLog : IDisposable
             }
 
             var nextOffset = _nextOffset;
-            using (var temp = new PartitionLog(tempDirectory, _options))
+            // The temporary log must keep every survivor, so retention is switched off for it.
+            var tempOptions = new PartitionLogOptions
+            {
+                SegmentMaxBytes = _options.SegmentMaxBytes,
+                IndexIntervalBytes = _options.IndexIntervalBytes,
+                MaxRecordBodyBytes = _options.MaxRecordBodyBytes,
+                FlushOnAppend = _options.FlushOnAppend,
+            };
+            using (var temp = new PartitionLog(tempDirectory, tempOptions))
             {
                 foreach (var record in survivors)
                 {
@@ -287,8 +517,7 @@ public sealed class PartitionLog : IDisposable
                 temp.EnsureNextOffset(nextOffset);
             }
 
-            _active?.Dispose();
-            _active = null;
+            CloseActive();
             _segments.Clear();
 
             var oldDirectory = _directory + ".old";
@@ -318,13 +547,59 @@ public sealed class PartitionLog : IDisposable
             var removed = 0;
             while (_segments.Count > 1 && _segments.Sum(s => s.Size) > maxTotalBytes)
             {
-                var oldest = _segments[0];
-                _segments.RemoveAt(0);
-                File.Delete(oldest.Path);
+                RemoveOldest();
                 removed++;
             }
 
             return removed;
+        }
+    }
+
+    /// <summary>
+    /// Retention by age: deletes the oldest whole segments whose last record is older than <paramref name="maxAge"/>
+    /// at <paramref name="nowMs"/>. The active segment is never deleted. Returns the number of segments removed.
+    /// </summary>
+    public int ApplyRetentionByAge(long nowMs, TimeSpan maxAge)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+
+            var removed = 0;
+            var cutoff = nowMs - (long)maxAge.TotalMilliseconds;
+            while (_segments.Count > 1 && _segments[0].LastTimestamp >= 0 && _segments[0].LastTimestamp < cutoff)
+            {
+                RemoveOldest();
+                removed++;
+            }
+
+            return removed;
+        }
+    }
+
+    /// <summary>Deletes the oldest segment and its index file. Never called on the active segment.</summary>
+    private void RemoveOldest()
+    {
+        var oldest = _segments[0];
+        _segments.RemoveAt(0);
+        File.Delete(oldest.Path);
+        var index = SegmentIndexFile.PathFor(oldest.Path);
+        if (File.Exists(index))
+        {
+            File.Delete(index);
+        }
+    }
+
+    private void ApplyConfiguredRetention()
+    {
+        if (_options.RetentionMaxBytes is { } maxBytes)
+        {
+            ApplyRetention(maxBytes);
+        }
+
+        if (_options.RetentionMaxAge is { } maxAge)
+        {
+            ApplyRetentionByAge(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), maxAge);
         }
     }
 
@@ -347,8 +622,7 @@ public sealed class PartitionLog : IDisposable
             }
 
             _disposed = true;
-            _active?.Dispose();
-            _active = null;
+            CloseActive();
             if (_segments.Count > 0)
             {
                 PersistIndex(_segments[^1]);
@@ -489,7 +763,7 @@ public sealed class PartitionLog : IDisposable
 
     private void RollSegment(long baseOffset)
     {
-        _active?.Dispose();
+        CloseActive();
         if (_segments.Count > 0)
         {
             PersistIndex(_segments[^1]);
@@ -498,6 +772,7 @@ public sealed class PartitionLog : IDisposable
         var segment = new Segment(baseOffset, Path.Combine(_directory, $"{baseOffset:D20}.log"));
         _segments.Add(segment);
         OpenActive(segment);
+        ApplyConfiguredRetention();
     }
 
     private static void PersistIndex(Segment segment)
@@ -515,8 +790,8 @@ public sealed class PartitionLog : IDisposable
 
     private void OpenActive(Segment segment)
     {
-        _active?.Dispose();
-        _active = new FileStream(segment.Path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read, 1 << 16);
+        CloseActive();
+        _active = new FileStream(segment.Path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.ReadWrite, 1 << 16);
         _active.Seek(0, SeekOrigin.End);
     }
 

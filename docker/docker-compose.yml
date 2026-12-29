@@ -29,6 +29,8 @@ services:
       ConnectionStrings__redis: "redis:6379"
       Macbeth__Mqtt__Username: "${MACBETH_MQTT_USER:-}"
       Macbeth__Mqtt__Password: "${MACBETH_MQTT_PASSWORD:-}"
+      # Without a user the broker listens on loopback only (unreachable from outside the container).
+      Macbeth__Mqtt__AllowAnonymous: "${MACBETH_MQTT_ALLOW_ANONYMOUS:-false}"
     ports:
       - "1883:1883"   # MQTT
       - "8080:8080"   # HTTP Control Plane

@@ -11,9 +11,18 @@
 <tr><td>Login</td><td>Default password must be changed; 12-character minimum; session tokens stored as hashes.</td></tr>
 <tr><td>Secrets at rest</td><td>AES-256-GCM with a random nonce for every value.</td></tr>
 <tr><td>Transport</td><td>TLS and optional mutual TLS for MQTT.</td></tr>
+<tr><td>Cluster peers</td><td>Shared token, and mutual TLS (required off one machine).</td></tr>
 <tr><td>Topic ACL</td><td>Per-user rules for publish and subscribe.</td></tr>
 <tr><td>Commands</td><td>No shell. Executables are chosen from an allow-list.</td></tr>
 </table>
+<h2>Broker limits and defaults</h2>
+<ul>
+<li>.NET MQTT without users listens on <code>127.0.0.1</code> only, unless <code>Macbeth:Mqtt:AllowAnonymous</code> is <code>true</code>.</li>
+<li>A last will is published only for an accepted login and on a topic the client may publish to.</li>
+<li>Stream, queue and group names cannot leave the data directory, and names that differ only in case are refused (they would share files on Windows).</li>
+<li>One connection per client id; limits on connections, subscriptions and unreleased QoS 2 publishes.</li>
+<li>Rust server: see "Running it in production" on the Rust server page.</li>
+</ul>
 <h2>Not yet in place</h2>
 <ul>
 <li>Login rate limiting and account lockout.</li>

@@ -12,4 +12,8 @@ public sealed record MessageEnvelope(
     string Topic,
     ReadOnlyMemory<byte> Payload,
     long TimestampMs,
-    string? Key = null);
+    string? Key = null)
+{
+    /// <summary>Highest MQTT QoS to deliver this publish with. Not stored in the log.</summary>
+    public byte DeliveryQos { get; init; } = 2;
+}

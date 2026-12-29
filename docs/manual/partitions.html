@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Partitions and consumer groups - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Partitioned topics and consumer groups</h1>
+<p>A partitioned topic is several independent logs. Messages with the same key always go to the same partition, so they stay in order. The members of a consumer group share the partitions and work in parallel. The rules are the same on the .NET broker and on the Rust server.</p>
+<h2>Rules</h2>
+<ul>
+<li>1 to 256 partitions. They can be added later, never removed. Partition = FNV-1a 32 of the key, modulo the count. Without a key the partitions rotate.</li>
+<li>Members share the partitions evenly and keep what they had when the group changes (sticky): only what must move does. A join, a leave, an expired session or new partitions change the <b>generation</b>. There is no cooperative protocol: every member must take the new generation before it goes on.</li>
+<li>A poll or a commit with an old generation is refused (HTTP 409, <code>ERR rebalance</code>): join again and use the new assignment.</li>
+<li>A poll reads from the committed offsets, so uncommitted messages are returned again: delivery is at least once.</li>
+<li>A session lasts 30 seconds by default; join, heartbeat, poll and commit renew it.</li>
+<li>Names of topics, groups, members and producers: lower-case letters, digits, <code>- _ .</code>, up to 64 characters.</li>
+</ul>
+<h2>Adding partitions</h2>
+<p><code>topic.AddPartitions(8)</code>, <code>PUT /api/v1/partitioned/{topic}/partitions</code> <code>{ partitions }</code>, <code>PGROW topic 8</code>, <code>MacbethRustClient.AddPartitionsAsync</code>, <code>Client::partition_grow</code>. Stored messages stay where they are; a key may now map to another partition, so its order is not kept across the change. Members join again.</p>
+<h2>Long polling</h2>
+<p>A poll can wait, up to 30 seconds, until there is something to read: <code>PollAsync(group, member, generation, max, wait)</code>, <code>?waitSeconds=</code> over HTTP, a sixth value of <code>PPOLL</code> in milliseconds, <code>group_poll_wait</code> in Rust. Waiting is not a heartbeat: keep it shorter than the session. The server checks every 10 ms.</p>
+<h2>Idempotent producer</h2>
+<p>Send a producer id and a sequence that grows with every message. After a timeout, send the same sequence again: it is not stored twice. A sequence at or below the last one is always treated as a duplicate, so a producer must send one message at a time and never reuse a sequence, also after it restarts.</p>
+<h2>.NET, inside the broker</h2>
+<pre>var topic = broker.CreatePartitionedTopic("orders", 4);
+topic.Publish(new MessageEnvelope("orders", payload, now, "customer-17"), "billing-api", 42);
+
+var mine = topic.Join("billing", "worker-1");
+foreach (var m in topic.Poll("billing", "worker-1", mine.Generation, 100))
+{
+    Process(m.Record);
+    topic.Commit("billing", "worker-1", mine.Generation, m.Partition, m.Record.Offset + 1);
+}</pre>
+<h2>HTTP API of the .NET server</h2>
+<table>
+<tr><th>Request</th><th>Body or query</th></tr>
+<tr><td><code>POST /api/v1/partitioned</code></td><td><code>{ name, partitions }</code></td></tr>
+<tr><td><code>POST /api/v1/partitioned/{topic}/messages</code></td><td><code>{ payload, key, producerId, sequence }</code></td></tr>
+<tr><td><code>POST .../groups/{group}/members/{member}</code></td><td>join: <code>{ sessionTimeoutMs }</code></td></tr>
+<tr><td><code>GET .../members/{member}/records</code></td><td><code>?generation=&amp;max=&amp;waitSeconds=</code></td></tr>
+<tr><td><code>POST .../groups/{group}/commit</code></td><td><code>{ member, generation, partition, nextOffset }</code></td></tr>
+<tr><td><code>DELETE .../members/{member}</code></td><td>leave</td></tr>
+<tr><td><code>GET .../groups/{group}/lag</code></td><td></td></tr>
+</table>
+<h2>Rust server (line protocol)</h2>
+<table>
+<tr><th>Command</th><th>Reply</th></tr>
+<tr><td><code>PCREATE topic partitions</code></td><td><code>OK partitions</code></td></tr>
+<tr><td><code>PPUB topic keyB64|- payloadB64 [producer sequence]</code></td><td><code>OK partition offset</code> or <code>DUP partition offset</code></td></tr>
+<tr><td><code>PJOIN topic group member [sessionMs]</code>, <code>PBEAT</code></td><td><code>OK generation 0,2</code></td></tr>
+<tr><td><code>PGROW topic partitions</code></td><td><code>OK partitions</code></td></tr>
+<tr><td><code>PPOLL topic group member generation max [waitMs]</code></td><td><code>R partition offset timestampMs keyB64|- payloadB64</code> lines, then <code>END</code></td></tr>
+<tr><td><code>PCOMMIT topic group member generation partition next</code></td><td><code>OK</code></td></tr>
+<tr><td><code>PLEAVE</code>, <code>PLAG topic group</code>, <code>PCOMPACT topic</code></td><td><code>OK</code></td></tr>
+</table>
+<p>Clients: <code>MacbethRustClient.JoinGroupAsync</code>, <code>PollGroupAsync</code>, <code>CommitPartitionAsync</code>; in Rust <code>macbeth_client::Client::group_join</code>, <code>group_poll</code>, <code>group_commit_partition</code>.</p>
+<h2>Limits</h2>
+<ul>
+<li>Partitions give parallel consumers, not more disks. Failover comes from the <a href="cluster.html">cluster</a>, which has one leader for all partitions.</li>
+<li>Partitions cannot be removed.</li>
+<li>MQTT publishes do not go into partitioned topics.</li>
+<li>Group membership is in memory: after a restart members join again; committed offsets are kept.</li>
+<li>For several messages and offsets together see <a href="transactions.html">Transactions</a>. No performance measurements yet.</li>
+</ul>
+</main></body>
+</html>

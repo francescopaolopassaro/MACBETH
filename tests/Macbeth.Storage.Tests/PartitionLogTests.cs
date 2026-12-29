@@ -190,4 +190,97 @@ public sealed class PartitionLogTests : IDisposable
         Assert.Equal(20, reopened.NextOffset);
         Assert.Equal(20, reopened.Read(0, 1000).Count);
     }
+
+    private static MessageEnvelope Keyed(long ts, string key, string text) => new("state/t", Encoding.UTF8.GetBytes(text), ts, key);
+
+    [Fact]
+    public void Retention_by_age_removes_old_segments_and_their_index_files()
+    {
+        var dir = Path.Combine(_root, "age");
+        var options = new PartitionLogOptions { SegmentMaxBytes = 300, IndexIntervalBytes = 64, FlushOnAppend = false };
+        using var log = new PartitionLog(dir, options);
+        for (var i = 0; i < 60; i++) log.Append(At(1_000 + i, $"a{i}"));
+        var before = Directory.GetFiles(dir, "*.log").Length;
+        Assert.True(before > 2);
+
+        var removed = log.ApplyRetentionByAge(nowMs: 1_000 + 10_000, maxAge: TimeSpan.FromSeconds(5));
+        Assert.True(removed > 0);
+        Assert.True(log.EarliestOffset > 0);
+        // Every remaining segment has an index file, and no index file is left for a deleted segment.
+        var logNames = Directory.GetFiles(dir, "*.log").Select(Path.GetFileNameWithoutExtension).ToHashSet();
+        foreach (var idx in Directory.GetFiles(dir, "*.idx"))
+        {
+            Assert.Contains(Path.GetFileNameWithoutExtension(idx), logNames); // no orphan index files
+        }
+        Assert.Equal(60, log.NextOffset);
+        Assert.Equal("a59", Encoding.UTF8.GetString(log.Read(59, 1)[0].Envelope.Payload.Span));
+    }
+
+    [Fact]
+    public void Retention_on_roll_keeps_the_log_under_its_size_limit()
+    {
+        var dir = Path.Combine(_root, "roll");
+        var options = new PartitionLogOptions { SegmentMaxBytes = 300, IndexIntervalBytes = 64, FlushOnAppend = false, RetentionMaxBytes = 1_000 };
+        using var log = new PartitionLog(dir, options);
+        for (var i = 0; i < 300; i++) log.Append(At(i, $"s{i}"));
+        var total = Directory.GetFiles(dir, "*.log").Sum(f => new FileInfo(f).Length);
+        Assert.True(total <= 1_000 + 300, $"total {total} exceeds the limit");
+        Assert.True(log.EarliestOffset > 0);
+        Assert.Equal(300, log.NextOffset);
+    }
+
+    [Fact]
+    public void Compaction_keeps_the_latest_value_per_key_and_drops_tombstones_across_segments()
+    {
+        var dir = Path.Combine(_root, "compact");
+        var options = new PartitionLogOptions { SegmentMaxBytes = 300, IndexIntervalBytes = 64, FlushOnAppend = false };
+        using var log = new PartitionLog(dir, options);
+        for (var i = 0; i < 200; i++)
+        {
+            var key = $"k{i % 10}";
+            log.Append(Keyed(i, key, $"v{i}"));
+        }
+        log.Append(Keyed(500, "gone", "x"));
+        log.Append(Keyed(501, "gone", "")); // tombstone
+        log.Append(new MessageEnvelope("state/t", Encoding.UTF8.GetBytes("nokey"), 502));
+
+        log.Compact();
+
+        var all = log.Read(0, 10_000);
+        var values = all.Where(r => r.Envelope.Key is not null).ToDictionary(r => r.Envelope.Key!, r => Encoding.UTF8.GetString(r.Envelope.Payload.Span));
+        Assert.Equal(10, values.Count(kv => kv.Key.StartsWith("k", StringComparison.Ordinal)));
+        Assert.Equal("v199", values["k9"]);
+        Assert.Equal("v190", values["k0"]);
+        Assert.False(values.ContainsKey("gone"));
+        Assert.Contains(all, r => Encoding.UTF8.GetString(r.Envelope.Payload.Span) == "nokey");
+        Assert.Equal(203, log.NextOffset);
+    }
+
+    [Fact]
+    public async Task Concurrent_durable_appends_lose_nothing_across_segment_rolls()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "macbeth-group-commit", Guid.NewGuid().ToString("N"));
+        var options = new PartitionLogOptions { SegmentMaxBytes = 512 };
+        try
+        {
+            using (var log = new PartitionLog(directory, options))
+            {
+                await Task.WhenAll(Enumerable.Range(0, 8).Select(t => Task.Run(() =>
+                {
+                    for (var i = 0; i < 50; i++)
+                    {
+                        var offset = log.AppendBuffered(new MessageEnvelope("t", System.Text.Encoding.UTF8.GetBytes($"{t}-{i}"), 1));
+                        log.WaitDurable(offset);
+                    }
+                })));
+            }
+
+            using var reopened = new PartitionLog(directory, options);
+            Assert.Equal(400, reopened.Read(0, 1000).Count);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
 }

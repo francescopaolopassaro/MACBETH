@@ -43,13 +43,18 @@ public sealed class QueueLeaseEngine : IDisposable
 {
     private const int ScanBatchSize = 64;
 
+    private readonly MacbethBroker? _owner;
+    private readonly System.Collections.Concurrent.ConcurrentQueue<MessageEnvelope> _announce = new(); // dead-letter publications
     private readonly PartitionLog _log;
     private readonly PartitionLog? _deadLetterLog;
     private readonly string _journalPath;
     private readonly Func<long> _clockMs;
+    private readonly Func<string, long, bool>? _exchangeAccepts;
     private readonly object _gate = new();
 
-    private readonly Queue<long> _ready = new();
+    private readonly ReadyQueue _ready = new();
+    private readonly HashSet<long> _preQueued = new();
+    private readonly Dictionary<long, int> _priorities = new(); // from the journal ('P' lines); 0 when absent
     private readonly Dictionary<long, Lease> _inFlight = new();
     private readonly Dictionary<string, long> _tokens = new(StringComparer.Ordinal);
     private readonly Dictionary<long, long> _delayed = new();          // offset -> readyAtMs
@@ -68,8 +73,25 @@ public sealed class QueueLeaseEngine : IDisposable
         IReadOnlyList<RoutingRule>? rules = null,
         PartitionLog? deadLetterLog = null,
         QueueOptions? options = null,
-        Func<long>? clockMs = null)
+        Func<long>? clockMs = null,
+        Func<string, long, bool>? exchangeAccepts = null)
+        : this(name, log, stateDirectory, rules, deadLetterLog, options, clockMs, exchangeAccepts, owner: null)
     {
+    }
+
+    internal QueueLeaseEngine(
+        string name,
+        PartitionLog log,
+        string stateDirectory,
+        IReadOnlyList<RoutingRule>? rules,
+        PartitionLog? deadLetterLog,
+        QueueOptions? options,
+        Func<long>? clockMs,
+        Func<string, long, bool>? exchangeAccepts,
+        MacbethBroker? owner)
+    {
+        _owner = owner;
+        _exchangeAccepts = exchangeAccepts;
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _deadLetterLog = deadLetterLog;
@@ -90,6 +112,12 @@ public sealed class QueueLeaseEngine : IDisposable
 
     public string Name { get; }
 
+    /// <summary>Records published to an exchange are taken through bindings only; all the others through the queue rules.</summary>
+    private bool Takes(string topic, long offset) =>
+        topic.StartsWith(ExchangeRegistry.TopicPrefix, StringComparison.Ordinal)
+            ? _exchangeAccepts?.Invoke(topic, offset) ?? false
+            : RoutingRule.AnyMatches(Rules, topic);
+
     public IReadOnlyList<RoutingRule> Rules { get; }
 
     public QueueOptions Options { get; }
@@ -97,8 +125,67 @@ public sealed class QueueLeaseEngine : IDisposable
     /// <summary>Leases up to <paramref name="maxCount"/> messages. Expired leases and due delayed messages are handled first.</summary>
     public IReadOnlyList<Lease> Dequeue(int maxCount, TimeSpan? leaseDuration = null)
     {
+        try
+        {
+            return DequeueCore(maxCount, leaseDuration);
+        }
+        finally
+        {
+            Announce();
+        }
+    }
+
+    /// <summary>Like <see cref="Dequeue"/>, but waits up to <paramref name="wait"/> for a message (long polling).</summary>
+    public async Task<IReadOnlyList<Lease>> DequeueAsync(int maxCount, TimeSpan wait, TimeSpan? leaseDuration = null, CancellationToken ct = default)
+    {
+        // Only the leader of a cluster hands out messages: elsewhere there is nothing to wait for.
+        if (_owner?.Cluster is { Role: not Replication.RaftRole.Leader }) return Dequeue(maxCount, leaseDuration);
+        var until = Environment.TickCount64 + (long)wait.TotalMilliseconds;
+        while (true)
+        {
+            if (HasDue())
+            {
+                // What is due may not be for this queue: then keep waiting.
+                var leases = Dequeue(maxCount, leaseDuration);
+                if (leases.Count > 0 || Environment.TickCount64 >= until) return leases;
+            }
+            else if (Environment.TickCount64 >= until)
+            {
+                return [];
+            }
+
+            await Task.Delay(10, ct).ConfigureAwait(false);
+        }
+    }
+
+    private bool HasDue()
+    {
+        lock (_gate)
+        {
+            var now = _clockMs();
+            return _ready.Count > 0 || _cursor < _log.NextOffset
+                || _delayed.Values.Any(at => at <= now) || _inFlight.Values.Any(l => l.ExpiresAtMs <= now);
+        }
+    }
+
+    /// <summary>Tells subscribers about dead-letter publications, outside the lock.</summary>
+    private void Announce()
+    {
+        while (_announce.TryDequeue(out var message))
+        {
+            _owner?.RaisePublished(message);
+        }
+    }
+
+    private IReadOnlyList<Lease> DequeueCore(int maxCount, TimeSpan? leaseDuration)
+    {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxCount);
         var duration = leaseDuration ?? Options.DefaultLeaseDuration;
+        if (_owner?.Replicator is not null)
+        {
+            return _owner.Replicate<IReadOnlyList<Lease>>("queue.dequeue", Name, MacbethBroker.Number(maxCount),
+                leaseDuration is null ? null : MacbethBroker.Number(leaseDuration.Value.Ticks));
+        }
 
         lock (_gate)
         {
@@ -117,7 +204,7 @@ public sealed class QueueLeaseEngine : IDisposable
 
                 var offset = _ready.Dequeue();
                 var record = ReadRecordUnlocked(offset);
-                if (record is null || !RoutingRule.AnyMatches(Rules, record.Envelope.Topic))
+                if (record is null || !Takes(record.Envelope.Topic, offset))
                 {
                     MarkDoneUnlocked(offset);
                     continue;
@@ -136,12 +223,15 @@ public sealed class QueueLeaseEngine : IDisposable
                     continue;
                 }
 
-                var token = Guid.NewGuid().ToString("N");
+                // Every node of a cluster must make the same token.
+                var token = Replicating.Nonce is { } nonce && Replicating.Applying
+                    ? string.Create(CultureInfo.InvariantCulture, $"{nonce}-{offset:x}")
+                    : Guid.NewGuid().ToString("N");
                 var expires = now + (long)duration.TotalMilliseconds;
                 AppendJournalUnlocked($"L {offset} {attempt}");
                 _attempts[offset] = attempt;
 
-                var lease = new Lease(token, offset, record.Envelope, expires, attempt);
+                var lease = new Lease(token, offset, Presented(record), expires, attempt);
                 _inFlight[offset] = lease;
                 _tokens[token] = offset;
                 leases.Add(lease);
@@ -152,8 +242,43 @@ public sealed class QueueLeaseEngine : IDisposable
     }
 
     /// <summary>Acknowledges a lease. Returns false when the token is unknown (expired, already acknowledged, or invalid).</summary>
+    /// <summary>
+    /// Appends a message to the queue's log and makes it ready at the given priority (0 lowest, 9 highest).
+    /// Higher priorities are dequeued first; equal priorities keep arrival order. The priority is written to the
+    /// journal and survives a restart. A crash between the log append and the journal line leaves priority 0.
+    /// </summary>
+    public long EnqueueWithPriority(MessageEnvelope envelope, int priority)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        if (_owner?.Replicator is not null)
+        {
+            return _owner.Replicate<long>("queue.enqueue", [Name, MacbethBroker.Number(priority), .. MacbethBroker.Arguments(envelope)]);
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var offset = _log.Append(envelope);
+            var clamped = Math.Clamp(priority, 0, 9);
+            if (clamped != 0)
+            {
+                // Journal before applying, so a restart keeps the priority. Priority 0 needs no line (it is the default).
+                AppendJournalUnlocked($"P {offset} {clamped}");
+            }
+
+            _preQueued.Add(offset);
+            _ready.Enqueue(offset, clamped);
+            return offset;
+        }
+    }
+
     public bool Ack(string token)
     {
+        if (_owner?.Replicator is not null)
+        {
+            return _owner.Replicate<bool>("queue.ack", Name, token);
+        }
+
         lock (_gate)
         {
             ThrowIfDisposed();
@@ -164,6 +289,7 @@ public sealed class QueueLeaseEngine : IDisposable
 
             _tokens.Remove(token);
             _inFlight.Remove(offset);
+            _ready.Forget(offset);
             MarkDoneUnlocked(offset);
             return true;
         }
@@ -175,6 +301,23 @@ public sealed class QueueLeaseEngine : IDisposable
     /// </summary>
     public bool Nack(string token, TimeSpan delay = default)
     {
+        try
+        {
+            return NackCore(token, delay);
+        }
+        finally
+        {
+            Announce();
+        }
+    }
+
+    private bool NackCore(string token, TimeSpan delay)
+    {
+        if (_owner?.Replicator is not null)
+        {
+            return _owner.Replicate<bool>("queue.nack", Name, token, MacbethBroker.Number(delay.Ticks));
+        }
+
         lock (_gate)
         {
             ThrowIfDisposed();
@@ -221,6 +364,11 @@ public sealed class QueueLeaseEngine : IDisposable
     /// <summary>Returns expired leases to the ready set. Returns how many were reclaimed.</summary>
     public int ReclaimExpired()
     {
+        if (_owner?.Cluster is not null)
+        {
+            return 0; // done by the next dequeue, at the same time on every node
+        }
+
         lock (_gate)
         {
             ThrowIfDisposed();
@@ -267,9 +415,14 @@ public sealed class QueueLeaseEngine : IDisposable
             foreach (var record in batch)
             {
                 _cursor = record.Offset + 1;
-                if (RoutingRule.AnyMatches(Rules, record.Envelope.Topic))
+                if (_preQueued.Remove(record.Offset))
                 {
-                    _ready.Enqueue(record.Offset);
+                    continue; // already queued with a priority by EnqueueWithPriority
+                }
+
+                if (Takes(record.Envelope.Topic, record.Offset))
+                {
+                    _ready.Enqueue(record.Offset, _priorities.GetValueOrDefault(record.Offset));
                 }
                 else
                 {
@@ -290,7 +443,7 @@ public sealed class QueueLeaseEngine : IDisposable
 
     private int ReclaimExpiredUnlocked(long now)
     {
-        var expired = _inFlight.Values.Where(l => l.ExpiresAtMs <= now).ToList();
+        var expired = _inFlight.Values.Where(l => l.ExpiresAtMs <= now).OrderBy(l => l.Offset).ToList();
         foreach (var lease in expired)
         {
             _inFlight.Remove(lease.Offset);
@@ -303,7 +456,7 @@ public sealed class QueueLeaseEngine : IDisposable
 
     private void PromoteDelayedUnlocked(long now)
     {
-        var due = _delayed.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToList();
+        var due = _delayed.Where(kv => kv.Value <= now).Select(kv => kv.Key).Order().ToList();
         foreach (var offset in due)
         {
             _delayed.Remove(offset);
@@ -316,7 +469,9 @@ public sealed class QueueLeaseEngine : IDisposable
         _deadLetterLog?.Append(record.Envelope);
         if (Options.DeadLetterTopic is { Length: > 0 } dlx)
         {
-            _log.Append(new MessageEnvelope(dlx, record.Envelope.Payload, record.Envelope.TimestampMs, record.Envelope.Key));
+            var copy = new MessageEnvelope(dlx, record.Envelope.Payload, record.Envelope.TimestampMs, record.Envelope.Key);
+            _log.Append(copy);
+            _announce.Enqueue(copy);
         }
         MarkDoneUnlocked(record.Offset);
     }
@@ -378,10 +533,81 @@ public sealed class QueueLeaseEngine : IDisposable
 
     private void AppendJournalUnlocked(string line)
     {
+        // In a cluster the replicated log and its snapshots are the journal: this one would only grow.
+        if (_owner?.Replicated == true) return;
         var bytes = System.Text.Encoding.ASCII.GetBytes(line + "\n");
         _journal.Write(bytes, 0, bytes.Length);
         _journal.Flush(flushToDisk: true);
     }
+
+    // ---- snapshots of a replica ----
+
+    internal void Export(List<string> lines)
+    {
+        lock (_gate)
+        {
+            void Add(FormattableString line) => lines.Add(FormattableString.Invariant(line));
+            Add($"NC {Name} {_cursor} {_watermark}");
+            foreach (var (offset, priority) in _ready.InOrder()) Add($"NR {Name} {offset} {priority}");
+            foreach (var (offset, priority) in _ready.Priorities.OrderBy(p => p.Key)) Add($"NP {Name} {offset} {priority}");
+            foreach (var (offset, priority) in _priorities.OrderBy(p => p.Key)) Add($"NJ {Name} {offset} {priority}");
+            foreach (var offset in _preQueued.Order()) Add($"NU {Name} {offset}");
+            foreach (var lease in _inFlight.Values.OrderBy(l => l.Offset)) Add($"NF {Name} {lease.Offset} {lease.Token} {lease.ExpiresAtMs} {lease.Attempt}");
+            foreach (var (offset, at) in _delayed.OrderBy(d => d.Key)) Add($"NY {Name} {offset} {at}");
+            foreach (var (offset, attempts) in _attempts.OrderBy(a => a.Key)) Add($"NA {Name} {offset} {attempts}");
+            foreach (var offset in _done.Order()) Add($"ND {Name} {offset}");
+        }
+    }
+
+    /// <summary>Puts back one line of <see cref="Export"/>, in the same order, into a new queue.</summary>
+    internal void Import(string[] f)
+    {
+        static long Number(string text) => long.Parse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+        lock (_gate)
+        {
+            var offset = Number(f[2]);
+            switch (f[0])
+            {
+                case "NC":
+                    (_cursor, _watermark) = (offset, Number(f[3]));
+                    break;
+                case "NR":
+                    _ready.Enqueue(offset, (int)Number(f[3]));
+                    break;
+                case "NP":
+                    _ready.Remember(offset, (int)Number(f[3]));
+                    break;
+                case "NJ":
+                    _priorities[offset] = (int)Number(f[3]);
+                    break;
+                case "NU":
+                    _preQueued.Add(offset);
+                    break;
+                case "NF":
+                    var record = ReadRecordUnlocked(offset) ?? throw new InvalidDataException("A leased message is not in the log.");
+                    _inFlight[offset] = new Lease(f[3], offset, Presented(record), Number(f[4]), (int)Number(f[5]));
+                    _tokens[f[3]] = offset;
+                    break;
+                case "NY":
+                    _delayed[offset] = Number(f[3]);
+                    break;
+                case "NA":
+                    _attempts[offset] = (int)Number(f[3]);
+                    break;
+                case "ND":
+                    _done.Add(offset);
+                    break;
+                default:
+                    throw new InvalidDataException("Bad snapshot.");
+            }
+        }
+    }
+
+    /// <summary>A consumer of an exchange message sees the routing key, not the internal topic.</summary>
+    private static MessageEnvelope Presented(LogRecord record) =>
+        record.Envelope.Topic.StartsWith(ExchangeRegistry.TopicPrefix, StringComparison.Ordinal)
+            ? record.Envelope with { Topic = record.Envelope.Topic[(record.Envelope.Topic.IndexOf('/', ExchangeRegistry.TopicPrefix.Length) + 1)..] }
+            : record.Envelope;
 
     /// <summary>Rebuilds state from the journal. Malformed lines (for example a torn last line) are ignored.</summary>
     private void Replay()
@@ -419,6 +645,9 @@ public sealed class QueueLeaseEngine : IDisposable
                 case "N" when parts.Length >= 3 && long.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var at):
                     readyAt[value] = at;
                     break;
+                case "P" when parts.Length >= 3 && int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var prio):
+                    _priorities[value] = Math.Clamp(prio, 0, 9);
+                    break;
             }
         }
 
@@ -452,7 +681,7 @@ public sealed class QueueLeaseEngine : IDisposable
                 }
                 else
                 {
-                    _ready.Enqueue(record.Offset);
+                    _ready.Enqueue(record.Offset, _priorities.GetValueOrDefault(record.Offset));
                 }
             }
         }
@@ -461,4 +690,40 @@ public sealed class QueueLeaseEngine : IDisposable
     }
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+
+    /// <summary>Ready offsets ordered by priority (highest first), then by arrival. Priorities are remembered per offset until acknowledged.</summary>
+    private sealed class ReadyQueue : IEnumerable<long>
+    {
+        private readonly PriorityQueue<long, (int Rank, long Seq)> _heap = new();
+        private readonly Dictionary<long, int> _priority = new();
+        private long _seq;
+
+        public int Count => _heap.Count;
+
+        public void Enqueue(long offset) => Enqueue(offset, _priority.GetValueOrDefault(offset));
+
+        public void Enqueue(long offset, int priority)
+        {
+            var clamped = Math.Clamp(priority, 0, 9);
+            _priority[offset] = clamped;
+            _heap.Enqueue(offset, (-clamped, _seq++));
+        }
+
+        public long Dequeue() => _heap.Dequeue();
+
+        /// <summary>The ready offsets as they would come out, with the priority each was queued at.</summary>
+        public IEnumerable<(long Offset, int Priority)> InOrder() =>
+            _heap.UnorderedItems.OrderBy(i => i.Priority).Select(i => (i.Element, -i.Priority.Rank));
+
+        /// <summary>Priorities kept for offsets until they are acknowledged.</summary>
+        public IReadOnlyDictionary<long, int> Priorities => _priority;
+
+        public void Remember(long offset, int priority) => _priority[offset] = priority;
+
+        public void Forget(long offset) => _priority.Remove(offset);
+
+        public IEnumerator<long> GetEnumerator() => _heap.UnorderedItems.Select(item => item.Element).GetEnumerator();
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
 }

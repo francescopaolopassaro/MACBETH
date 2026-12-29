@@ -43,6 +43,8 @@ public static class MacbethOrchestraEndpoints
         api.MapMacbethSecrets();
         api.MapMacbethPlatform();
         api.MapMacbethServices();
+        api.MapMacbethPartitions();
+        api.MapMacbethExchanges();
 
         app.MapGet(prefix + "/health", ([FromServices] MacbethBroker broker) => Safe(() => Results.Ok(new
         {
@@ -124,10 +126,11 @@ public static class MacbethOrchestraEndpoints
             return Results.Ok(queue.Stats());
         }));
 
-        api.MapPost("/queues/{name}/dequeue", ([FromServices] MacbethBroker broker, string name, int? max, int? leaseSeconds) => Safe(() =>
+        api.MapPost("/queues/{name}/dequeue", ([FromServices] MacbethBroker broker, string name, int? max, int? leaseSeconds, int? waitSeconds, CancellationToken ct) => SafeAsync(async () =>
         {
             var queue = broker.GetQueue(name) ?? throw new KeyNotFoundException($"Queue '{name}' does not exist.");
-            var leases = queue.Dequeue(max ?? 1, leaseSeconds.HasValue ? TimeSpan.FromSeconds(leaseSeconds.Value) : null);
+            var leases = await queue.DequeueAsync(max ?? 1, TimeSpan.FromSeconds(Math.Clamp(waitSeconds ?? 0, 0, 30)),
+                leaseSeconds.HasValue ? TimeSpan.FromSeconds(leaseSeconds.Value) : null, ct);
             return Results.Ok(leases.Select(l => new
             {
                 token = l.Token,
@@ -181,7 +184,25 @@ public static class MacbethOrchestraEndpoints
         return app;
     }
 
-    private static IResult Safe(Func<IResult> action)
+    /// <summary><see cref="Safe"/> for an action that has to wait.</summary>
+    internal static async Task<IResult> SafeAsync(Func<Task<IResult>> action)
+    {
+        try
+        {
+            return await action();
+        }
+        catch (Exception ex)
+        {
+            var captured = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+            return Safe(() =>
+            {
+                captured.Throw();
+                throw ex;
+            });
+        }
+    }
+
+    internal static IResult Safe(Func<IResult> action)
     {
         try
         {
@@ -194,6 +215,22 @@ public static class MacbethOrchestraEndpoints
         catch (ArgumentException ex)
         {
             return Results.BadRequest(new { error = ex.Message });
+        }
+        catch (GroupRebalanceException ex)
+        {
+            return Results.Conflict(new { error = ex.Message });
+        }
+        catch (Macbeth.Delivery.Replication.NotLeaderException ex)
+        {
+            return Results.Json(new { error = ex.Message, leader = ex.Leader }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+        catch (TimeoutException ex)
+        {
+            return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status504GatewayTimeout);
+        }
+        catch (NotSupportedException ex)
+        {
+            return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status501NotImplemented);
         }
         catch (ObjectDisposedException)
         {
@@ -239,6 +276,20 @@ public static class MacbethOrchestraEndpoints
             sb.Append("macbeth_queue_inflight{queue=\"").Append(name).Append("\"} ").Append(stats.InFlight).Append('\n');
             sb.Append("macbeth_queue_delayed{queue=\"").Append(name).Append("\"} ").Append(stats.Delayed).Append('\n');
             sb.Append("macbeth_queue_watermark{queue=\"").Append(name).Append("\"} ").Append(stats.Watermark).Append('\n');
+        }
+
+        foreach (var name in broker.ListStreams())
+        {
+            if (broker.GetStream(name) is not { } stream) continue;
+            foreach (var group in stream.ListGroups())
+            {
+                sb.Append("macbeth_group_lag{group=\"").Append(group).Append("\",stream=\"").Append(name).Append("\"} ").Append(stream.Lag(group)).Append('\n');
+            }
+        }
+
+        if (broker.Cluster is { } cluster)
+        {
+            sb.Append("macbeth_cluster_leader ").Append(cluster.Role == Macbeth.Delivery.Replication.RaftRole.Leader ? 1 : 0).Append('\n');
         }
 
         if (mqtt is not null)

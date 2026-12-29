@@ -14,6 +14,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="..\Macbeth.Delivery\Macbeth.Delivery.csproj" />
+    <ProjectReference Include="..\Macbeth.Orchestra\Macbeth.Orchestra.csproj" />
+    <ProjectReference Include="..\Macbeth.Protocol.Mqtt\Macbeth.Protocol.Mqtt.csproj" />
   </ItemGroup>
 
 </Project>

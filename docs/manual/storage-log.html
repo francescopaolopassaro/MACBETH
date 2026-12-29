@@ -15,9 +15,22 @@
 <h2>Time lookup</h2>
 <pre>long? offset = log.FindOffsetByTimestamp(timestampMs);  // first record at or after the time, or null</pre>
 <p>Segments are skipped by their last timestamp. Inside a segment, a binary search on the sparse time index picks a starting point, so only a short range is read. Timestamps must grow with offsets, which is the normal case for messages published in order.</p>
+<h2>Retention</h2>
+<p>Old data is removed by whole segments, never from the middle of a file. The active segment is never removed.</p>
+<table>
+<tr><th>Setting or call</th><th>Effect</th></tr>
+<tr><td><code>RetentionMaxBytes</code></td><td>On each roll, the oldest segments are deleted while the total size is above this value.</td></tr>
+<tr><td><code>RetentionMaxAge</code></td><td>On each roll, the oldest segments whose last record is older than this are deleted.</td></tr>
+<tr><td><code>ApplyRetention(maxBytes)</code>, <code>ApplyRetentionByAge(nowMs, maxAge)</code></td><td>Run retention on demand. Return the number of segments removed.</td></tr>
+</table>
+<p>Deleting a segment also deletes its <code>.idx</code> file. Consumers that read below the new earliest offset start from the earliest remaining record.</p>
+<h2>Compaction by key</h2>
+<p>Rust: the server exposes it as <code>COMPACT</code> on the live log (see the Rust server page); the crate function <code>compact</code> works on a directory that no process has open.</p>
+<p><code>Compact()</code> keeps the latest record of each key and removes keys whose latest record is a tombstone (an empty payload). Records without a key are kept. Offsets are preserved. The log is read in batches, and only the keys are held in memory. The new log is built in a sibling directory and then swapped in.</p>
 <h2>Limits</h2>
 <ul>
-<li>Retention (delete segments by size or age) and compaction by key are not implemented yet.</li>
+<li>Compaction is an offline operation: do not run it while consumers are reading the same log. Queue and stream positions are not rewritten.</li>
+<li>Rust (<code>macbeth-log</code>) has <code>retain_bytes</code>, <code>retain_age</code> and <code>compact(dir, segmentMaxBytes)</code> with the same rules. They are not yet exposed through the Rust server commands.</li>
 <li>The index is sparse: one entry every <code>IndexIntervalBytes</code> bytes (default 4096).</li>
 </ul>
 </main></body>

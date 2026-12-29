@@ -31,6 +31,9 @@ public sealed partial class StreamEngine
 
     public string Name { get; }
 
+    /// <summary>The broker that owns the stream: in a cluster, commits go through its replicated log.</summary>
+    internal MacbethBroker? Owner { get; set; }
+
     public IReadOnlyList<RoutingRule> Rules { get; }
 
     /// <summary>Reads up to <paramref name="maxCount"/> matching records after the group's committed offset.</summary>
@@ -87,9 +90,26 @@ public sealed partial class StreamEngine
     {
         ValidateGroup(group);
         ArgumentOutOfRangeException.ThrowIfNegative(nextOffset);
+        if (Owner?.Replicator is not null)
+        {
+            Owner.Replicate<bool>("stream.commit", Name, group, MacbethBroker.Number(nextOffset));
+            return;
+        }
 
+        Store(group, nextOffset);
+    }
+
+    /// <summary>Writes the offset on this node only.</summary>
+    internal void Store(string group, long nextOffset)
+    {
         lock (_gate)
         {
+            // Two names that differ only in case would share one file on Windows.
+            if (ListGroups().Any(g => g != group && string.Equals(g, group, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new ArgumentException("A consumer group with the same name in different case exists.", nameof(group));
+            }
+
             var path = OffsetPath(group);
             var temp = path + ".tmp";
             using (var fs = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -131,12 +151,10 @@ public sealed partial class StreamEngine
     public long SeekToTimestamp(string group, long timestampMs)
     {
         ValidateGroup(group);
-        lock (_gate)
-        {
-            var offset = _log.FindOffsetByTimestamp(timestampMs) ?? _log.NextOffset;
-            Commit(group, offset);
-            return offset;
-        }
+        // Not under the lock: in a cluster the commit waits for other nodes.
+        var offset = _log.FindOffsetByTimestamp(timestampMs) ?? _log.NextOffset;
+        Commit(group, offset);
+        return offset;
     }
 
     private long GetCommittedUnlocked(string group)
@@ -161,6 +179,6 @@ public sealed partial class StreamEngine
         }
     }
 
-    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z")]
     private static partial Regex GroupNamePattern();
 }

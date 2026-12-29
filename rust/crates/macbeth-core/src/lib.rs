@@ -11,6 +11,9 @@ pub mod spill;
 pub mod frame;
 pub mod tenant;
 pub mod topic;
+pub mod acl;
+pub mod password;
+pub mod raft;
 
 pub use frame::{decode_frame, encode_frame, Envelope, Error, Record};
 pub use topic::{is_valid_filter, is_valid_topic_name, matches};

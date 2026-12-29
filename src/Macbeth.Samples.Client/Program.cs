@@ -4,6 +4,8 @@
 // Configuration (first match wins):
 //   ConnectionStrings:macbeth  -> mqtt://host:1883   (injected automatically by the Aspire AppHost)
 //   MACBETH_HTTP               -> http://localhost:8080 (Control Plane base URL)
+//   MACBETH_API_KEY            -> key of the HTTP API
+//   MACBETH_MQTT_USER/PASSWORD -> when the broker requires them (all injected by WithMacbeth)
 
 using System.Net.Http.Json;
 using System.Text;
@@ -21,6 +23,10 @@ var endpoint = host.Services.GetRequiredService<IOptions<MacbethClientOptions>>(
 var mqttPort = endpoint.Port > 0 ? endpoint.Port : 1883;
 var httpBase = Environment.GetEnvironmentVariable("MACBETH_HTTP") ?? "http://localhost:8080";
 using var http = new HttpClient { BaseAddress = new Uri(httpBase) };
+if (Environment.GetEnvironmentVariable("MACBETH_API_KEY") is { Length: > 0 } apiKey)
+{
+    http.DefaultRequestHeaders.Add("X-Api-Key", apiKey);
+}
 
 const string queueName = "alerts";
 const string streamName = "everything";
@@ -36,11 +42,12 @@ await http.PostAsJsonAsync("/api/v1/queues", new
     maxDeliveries = 3,
     leaseSeconds = 10,
 });
-await http.PostAsJsonAsync("/api/v1/streams", new { name = streamName, rules = Array.Empty<object>() });
+(await http.PostAsJsonAsync("/api/v1/streams", new { name = streamName, rules = Array.Empty<object>() })).EnsureSuccessStatusCode();
 
 // 2. Publish readings over MQTT. Values from 30 upwards are "bad" and will be rejected by the worker.
 await using var publisher = new MqttClient();
-await publisher.ConnectAsync(endpoint.Host, mqttPort, clientId: "sample-publisher", keepAliveSeconds: 30);
+await publisher.ConnectAsync(endpoint.Host, mqttPort, clientId: "sample-publisher", keepAliveSeconds: 30,
+    username: Environment.GetEnvironmentVariable("MACBETH_MQTT_USER"), password: Environment.GetEnvironmentVariable("MACBETH_MQTT_PASSWORD"));
 
 for (var value = 20; value < 40; value++)
 {

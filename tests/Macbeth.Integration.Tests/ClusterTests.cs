@@ -1,0 +1,300 @@
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using Macbeth.Core;
+using Macbeth.Delivery;
+using Macbeth.Delivery.Replication;
+using Macbeth.Protocol.Mqtt;
+using Macbeth.Sdk;
+
+namespace Macbeth.Integration.Tests;
+
+public sealed class ClusterTests : IDisposable
+{
+    private const string Token = "cluster-token-0123456789";
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "macbeth-cluster", Guid.NewGuid().ToString("N"));
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+        }
+        catch (IOException)
+        {
+            // a killed server may still hold a file for a moment
+        }
+    }
+
+    private static X509Certificate2 Pfx(string name)
+    {
+        using var pem = X509Certificate2.CreateFromPemFile(RustMqttInteropTests.FixturePath(name + ".pem"), RustMqttInteropTests.FixturePath(name + "-key.pem"));
+        return X509CertificateLoader.LoadPkcs12(pem.Export(X509ContentType.Pkcs12), null);
+    }
+
+    private static ClusterTls Tls() => new(Pfx("server"), Pfx("client"), X509CertificateLoader.LoadCertificateFromFile(RustMqttInteropTests.FixturePath("ca.pem")));
+
+    private (MacbethBroker Broker, ClusterNode Node) Start(int i, int[] ports, ClusterTls? tls)
+    {
+        var broker = new MacbethBroker(Path.Combine(_root, "n" + i), new BrokerOptions { Replicated = true });
+        var node = ClusterNode.Start(broker, new ClusterOptions
+        {
+            NodeId = "n" + i,
+            Listen = "127.0.0.1:" + ports[i],
+            Peers = Enumerable.Range(0, ports.Length).Where(o => o != i).ToDictionary(o => "n" + o, o => "localhost:" + ports[o]),
+            Token = Token,
+            Tls = tls,
+        });
+        return (broker, node);
+    }
+
+    private static async Task<T> WaitAsync<T>(string what, Func<T?> check) where T : class
+    {
+        var clock = Stopwatch.StartNew();
+        while (true)
+        {
+            if (check() is { } value) return value;
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), "timed out waiting for " + what);
+            await Task.Delay(50);
+        }
+    }
+
+    private static MessageEnvelope Message(string text) => new("t/x", Encoding.UTF8.GetBytes(text), 1);
+
+    private static string[] Texts(MacbethBroker broker) => [.. broker.Log.Read(0, 100).Select(r => Encoding.UTF8.GetString(r.Envelope.Payload.Span))];
+
+    [Fact]
+    public async Task Three_nodes_replicate_over_mutual_tls_and_fail_over()
+    {
+        int[] ports = [19101, 19102, 19103];
+        var tls = Tls();
+        var nodes = Enumerable.Range(0, 3).Select(i => ((MacbethBroker Broker, ClusterNode Node)?)Start(i, ports, tls)).ToArray();
+        try
+        {
+            int[] Alive() => [.. Enumerable.Range(0, 3).Where(i => nodes[i] is not null)];
+            async Task<int> LeaderAsync() => int.Parse(await WaitAsync("a leader", () => Alive().Where(i => nodes[i]!.Value.Node.Role == RaftRole.Leader).Select(i => i.ToString()).FirstOrDefault()));
+
+            var first = await LeaderAsync();
+            var follower = (first + 1) % 3;
+            await WaitAsync("a known leader", () => nodes[follower]!.Value.Node.Leader);
+
+            // MQTT subscribers of a follower get what the leader accepts, at the QoS of the publish.
+            await using var mqtt = new MqttServer(nodes[follower]!.Value.Broker, new MqttServerOptions { Port = 0, IpAddress = "127.0.0.1" });
+            await mqtt.StartAsync();
+            await using var subscriber = new MqttClient();
+            await subscriber.ConnectAsync("127.0.0.1", mqtt.LocalPort, "watcher");
+            await subscriber.SubscribeAsync("t/#", 2);
+
+            Assert.Equal(0, nodes[first]!.Value.Broker.Publish(Message("one") with { DeliveryQos = 1 }));
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+            {
+                var received = await subscriber.Messages.ReadAsync(timeout.Token);
+                Assert.Equal(("one", (byte)1), (Encoding.UTF8.GetString(received.Payload), received.Qos));
+            }
+
+            var refused = Assert.Throws<NotLeaderException>(() => nodes[follower]!.Value.Broker.Publish(Message("no")));
+            Assert.Equal("n" + first, refused.Leader);
+            foreach (var i in Alive()) await WaitAsync("replication", () => Texts(nodes[i]!.Value.Broker) is ["one"] ? "ok" : null);
+
+            // Queues, streams, exchanges, partitioned topics, offsets and transactions: all must survive the leader.
+            var leader = nodes[first]!.Value.Broker;
+            var queue = leader.CreateQueue("jobs", [new RoutingRule(ExchangeType.Topic, "jobs/#")], new QueueOptions { DefaultLeaseDuration = TimeSpan.FromMinutes(10) });
+            var stream = leader.CreateStream("audit", [new RoutingRule(ExchangeType.Topic, "jobs/#")]);
+            leader.DeclareExchange("ev", ExchangeType.Fanout);
+            leader.Bind("ev", "jobs", "x");
+            Assert.Equal(1, leader.PublishToExchange("ev", "k", "via-exchange"u8.ToArray()));
+            queue.EnqueueWithPriority(new MessageEnvelope("jobs/urgent", "urgent"u8.ToArray(), 1), 9);
+            var lease = Assert.Single(queue.Dequeue(1));
+            Assert.Equal("urgent", Encoding.UTF8.GetString(lease.Message.Payload.Span));
+            stream.Commit("g", 2);
+
+            var orders = leader.CreatePartitionedTopic("orders", 2);
+            var stored = orders.Publish(new MessageEnvelope("orders", "a"u8.ToArray(), 1, "k1"), "p1", 1);
+            Assert.True(orders.Publish(new MessageEnvelope("orders", "a"u8.ToArray(), 1, "k1"), "p1", 1).Duplicate);
+            var member = orders.Join("g", "m1", TimeSpan.FromMinutes(10));
+            orders.Commit("g", "m1", member.Generation, stored.Partition, 1);
+            var done = leader.BeginTransaction().PublishToTopic("orders", "b"u8.ToArray(), "k1").Commit("tx", 1);
+            Assert.Equal(stored.Partition, Assert.Single(done.Partitioned).Partition);
+            Assert.Throws<KeyNotFoundException>(() => leader.BeginTransaction().PublishToTopic("missing", "x"u8.ToArray()).Commit());
+            Assert.Throws<NotLeaderException>(() => nodes[follower]!.Value.Broker.CreateQueue("other"));
+            orders.AddPartitions(3);
+            var empty = leader.CreateQueue("empty", [new RoutingRule(ExchangeType.Direct, "nothing")]);
+            Assert.Empty(empty.Dequeue(1)); // passes over the log: nothing is left to look at
+            var passed = empty.Stats().Cursor;
+            await WaitAsync("the empty queue", () => nodes[follower]!.Value.Broker.GetQueue("empty") is { } e && e.Stats().Cursor == passed ? "ok" : null);
+            // Long polling on a follower must say so, not look like an empty queue.
+            await Assert.ThrowsAsync<NotLeaderException>(() => nodes[follower]!.Value.Broker.GetQueue("empty")!.DequeueAsync(1, TimeSpan.Zero));
+            foreach (var i in Alive())
+            {
+                await WaitAsync("the partitioned topic", () => nodes[i]!.Value.Broker.GetPartitionedTopic("orders") is { } p && p.Lag("g") == 1 ? "ok" : null);
+            }
+
+            Assert.Throws<NotLeaderException>(() => nodes[follower]!.Value.Broker.GetPartitionedTopic("orders")!.Join("g", "m2"));
+            var before = nodes[first]!.Value.Broker.Log.NextOffset;
+
+            nodes[first]!.Value.Node.Dispose();
+            nodes[first]!.Value.Broker.Dispose();
+            nodes[first] = null;
+            var second = await LeaderAsync();
+            var next = nodes[second]!.Value.Broker;
+            Assert.Equal(before, next.Publish(Message("two")));
+
+            // The lease taken on the old leader is still good; the queue holds what was not delivered.
+            var jobs = next.GetQueue("jobs")!;
+            Assert.Equal((1, 1), (jobs.Stats().InFlight, jobs.Dequeue(5).Count));
+            Assert.True(jobs.Ack(lease.Token));
+            Assert.Equal(2, next.GetStream("audit")!.GetCommitted("g"));
+            Assert.Equal(1, next.PublishToExchange("ev", "k", "again"u8.ToArray()));
+            var topic = next.GetPartitionedTopic("orders")!;
+            Assert.Equal(3, topic.PartitionCount);
+            Assert.True(topic.Publish(new MessageEnvelope("orders", "a"u8.ToArray(), 1, "k1"), "p1", 1).Duplicate);
+            Assert.True(next.BeginTransaction().PublishToTopic("orders", "b"u8.ToArray(), "k1").Commit("tx", 1).Duplicate);
+            Assert.Equal(1, topic.Lag("g"));
+
+            nodes[first] = Start(first, ports, tls); // comes back and rebuilds everything from the log
+            var expected = Texts(next);
+            await WaitAsync("catching up", () => Texts(nodes[first]!.Value.Broker).SequenceEqual(expected) ? "ok" : null);
+            var stats = jobs.Stats();
+            await WaitAsync("the queue", () => nodes[first]!.Value.Broker.GetQueue("jobs") is { } q && q.Stats() == stats ? "ok" : null);
+            await WaitAsync("the offsets", () => nodes[first]!.Value.Broker.GetPartitionedTopic("orders")?.Lag("g") == 1 ? "ok" : null);
+        }
+        finally
+        {
+            foreach (var node in nodes)
+            {
+                node?.Node.Dispose();
+                node?.Broker.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public void A_cluster_without_tls_is_limited_to_this_machine_and_needs_a_token_and_an_empty_log()
+    {
+        using var broker = new MacbethBroker(Path.Combine(_root, "n"), new BrokerOptions { Replicated = true });
+        var options = new ClusterOptions { NodeId = "a", Listen = "127.0.0.1:19104", Peers = new Dictionary<string, string> { ["b"] = "192.0.2.1:7000" }, Token = Token };
+        Assert.Throws<ArgumentException>(() => ClusterNode.Start(broker, options));
+        Assert.Throws<ArgumentException>(() => ClusterNode.Start(broker, options with { Peers = new Dictionary<string, string>(), Token = "short" }));
+        broker.Publish(Message("already here"));
+        Assert.Throws<InvalidOperationException>(() => ClusterNode.Start(broker, options with { Peers = new Dictionary<string, string>() }));
+    }
+
+    /// <summary>One .NET node and two Rust servers in the same cluster: same wire format, same offsets.</summary>
+    [Fact]
+    public async Task A_mixed_cluster_of_dotnet_and_rust_nodes_works_and_fails_over()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..", "rust"));
+        var exe = Path.Combine(root, "target", "debug", "macbeth-server.exe");
+        if (!File.Exists(exe)) return; // build it first: cargo build -p macbeth-server
+
+        int[] raft = [19111, 19112, 19113];
+        int[] line = [0, 19114, 19115];
+        var servers = new List<Process>();
+        foreach (var i in new[] { 1, 2 })
+        {
+            var peers = string.Join(' ', new[] { 0, 1, 2 }.Where(o => o != i).Select(o => $"--cluster-peer n{o}=127.0.0.1:{raft[o]}"));
+            var start = new ProcessStartInfo(exe, $"--data \"{Path.Combine(_root, "r" + i)}\" --port {line[i]} --mqtt-port 0 --cluster-id n{i} --cluster-listen 127.0.0.1:{raft[i]} {peers}")
+            { UseShellExecute = false, CreateNoWindow = true };
+            start.Environment["MACBETH_CLUSTER_TOKEN"] = Token;
+            servers.Add(Process.Start(start)!);
+        }
+
+        using var broker = new MacbethBroker(Path.Combine(_root, "dotnet"), new BrokerOptions { Replicated = true });
+        using var node = ClusterNode.Start(broker, new ClusterOptions
+        {
+            NodeId = "n0",
+            Listen = "127.0.0.1:" + raft[0],
+            Peers = new Dictionary<string, string> { ["n1"] = "127.0.0.1:" + raft[1], ["n2"] = "127.0.0.1:" + raft[2] },
+            Token = Token,
+        });
+        try
+        {
+            var clients = new Dictionary<int, MacbethRustClient>();
+            foreach (var i in new[] { 1, 2 })
+            {
+                for (var attempt = 0; !clients.ContainsKey(i); attempt++)
+                {
+                    try { clients[i] = await MacbethRustClient.ConnectAsync("127.0.0.1", line[i]); }
+                    catch (SocketException) when (attempt < 100) { await Task.Delay(100); }
+                }
+            }
+
+            // Publishes on whichever node leads, trying again while an election runs.
+            async Task<long> PublishAsync(string text, int[] rust)
+            {
+                var clock = Stopwatch.StartNew();
+                while (true)
+                {
+                    try
+                    {
+                        if (node.Role == RaftRole.Leader) return broker.Publish(Message(text));
+                        foreach (var i in rust)
+                        {
+                            try { return await clients[i].PublishAsync("t/x", Encoding.UTF8.GetBytes(text)); }
+                            catch (InvalidOperationException) { } // not the leader
+                        }
+                    }
+                    catch (NotLeaderException) { }
+
+                    Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), "no leader accepted the publish");
+                    await Task.Delay(100);
+                }
+            }
+
+            // Partitioned topics and transactions mean the same on both: create on whoever leads, read everywhere.
+            async Task<T> OnLeaderAsync<T>(Func<T> dotnet, Func<MacbethRustClient, Task<T>> rust, int[] ids)
+            {
+                var clock = Stopwatch.StartNew();
+                while (true)
+                {
+                    try
+                    {
+                        if (node.Role == RaftRole.Leader) return dotnet();
+                        foreach (var i in ids)
+                        {
+                            try { return await rust(clients[i]); }
+                            catch (InvalidOperationException) { } // not the leader
+                        }
+                    }
+                    catch (NotLeaderException) { }
+
+                    Assert.True(clock.Elapsed < TimeSpan.FromSeconds(20), "no leader accepted the command");
+                    await Task.Delay(100);
+                }
+            }
+
+            await OnLeaderAsync(() => { broker.CreatePartitionedTopic("orders", 2); return true; },
+                async c => { await c.CreatePartitionedTopicAsync("orders", 2); return true; }, [1, 2]);
+            await OnLeaderAsync(() => broker.BeginTransaction().PublishToTopic("orders", "t"u8.ToArray(), "k1").Commit("tx", 1).Duplicate,
+                async c => (await c.CommitTransactionAsync(new RustTransaction().PublishToTopic("orders", "t"u8.ToArray(), "k1"), "tx", 1)).Duplicate, [1, 2]);
+            await WaitAsync("the topic on the .NET node", () => broker.GetPartitionedTopic("orders")?.Lag("nobody") == 1 ? "ok" : null);
+
+            Assert.Equal(0, await PublishAsync("one", [1, 2]));
+            await WaitAsync("the .NET node", () => Texts(broker) is ["one"] ? "ok" : null);
+            foreach (var i in new[] { 1, 2 })
+            {
+                await WaitAsync("a Rust node", () => clients[i].ReadAsync(0, 10).GetAwaiter().GetResult().Count == 1 ? "ok" : null);
+            }
+
+            // Whoever leads, losing one of the three nodes leaves a majority.
+            servers[0].Kill(entireProcessTree: true);
+            servers[0].WaitForExit();
+            Assert.True(await OnLeaderAsync(() => broker.BeginTransaction().PublishToTopic("orders", "t"u8.ToArray(), "k1").Commit("tx", 1).Duplicate,
+                async c => (await c.CommitTransactionAsync(new RustTransaction().PublishToTopic("orders", "t"u8.ToArray(), "k1"), "tx", 1)).Duplicate, [2]));
+            Assert.Equal(1, await PublishAsync("two", [2]));
+            await WaitAsync("the .NET node", () => Texts(broker) is ["one", "two"] ? "ok" : null);
+            await WaitAsync("the Rust node", () => clients[2].ReadAsync(0, 10).GetAwaiter().GetResult().Count == 2 ? "ok" : null);
+            foreach (var client in clients.Values) await client.DisposeAsync();
+        }
+        finally
+        {
+            foreach (var server in servers)
+            {
+                if (!server.HasExited) server.Kill(entireProcessTree: true);
+                server.WaitForExit();
+                server.Dispose();
+            }
+        }
+    }
+}

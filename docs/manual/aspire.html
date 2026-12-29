@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Aspire - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>.NET Aspire: one AppHost, four ways to run MACBETH</h1>
+<p>A service is connected with <code>.WithMacbeth(macbeth)</code>, whatever runs behind it. The mode comes from configuration.</p>
+<pre>// AppHost/Program.cs
+using Macbeth.Aspire.Hosting;
+
+var builder = DistributedApplication.CreateBuilder(args);
+var macbeth = builder.AddMacbethFromConfiguration("macbeth");
+
+builder.AddProject&lt;Projects.MyService&gt;("my-service")
+       .WithMacbeth(macbeth);
+
+builder.Build().Run();</pre>
+<p>The AppHost project uses the Aspire SDK (<code>&lt;Project Sdk="Aspire.AppHost.Sdk/17.0.2"&gt;</code>) and references <code>Macbeth.Aspire.Hosting</code> with <code>IsAspireProjectResource="false"</code>.</p>
+<h2>Modes</h2>
+<table>
+<tr><th><code>Macbeth:Mode</code></th><th>Method</th><th>What runs</th><th>Variables for the service</th></tr>
+<tr><td><code>Library</code> (default)</td><td><code>AddMacbeth</code></td><td>the broker inside the AppHost: nothing to install</td><td><code>MACBETH_HTTP</code>, <code>MACBETH_API_KEY</code></td></tr>
+<tr><td><code>Server</code></td><td><code>AddExistingMacbeth</code></td><td>nothing: a server already running on a machine</td><td>those configured below</td></tr>
+<tr><td><code>Docker</code></td><td><code>AddMacbethServer</code></td><td>the .NET server in a container, data in a volume</td><td><code>MACBETH_HTTP</code>, <code>MACBETH_API_KEY</code>, <code>MACBETH_MQTT_USER</code>, <code>MACBETH_MQTT_PASSWORD</code></td></tr>
+<tr><td><code>Rust</code></td><td><code>AddMacbethRust</code></td><td>the Rust server as a local process</td><td><code>MACBETH_TCP</code>, <code>MACBETH_TOKEN</code></td></tr>
+</table>
+<p>Every mode also gives the connection string <code>ConnectionStrings__macbeth</code> = <code>mqtt://host:port</code>.</p>
+<h2>An existing server</h2>
+<pre>dotnet run --project src/Macbeth.Aspire.AppHost -- --Macbeth:Mode=Server \
+  --Macbeth:MqttUrl=mqtt://broker.local:1883 --Macbeth:HttpUrl=http://broker.local:8080</pre>
+<p>Settings: <code>MqttUrl</code> (required), <code>HttpUrl</code>, <code>ApiKey</code>, <code>Tcp</code> and <code>Token</code> (Rust server), <code>MqttUser</code>, <code>MqttPassword</code>. Keep keys and passwords in user secrets or environment variables (<code>Macbeth__ApiKey</code>).</p>
+<h2>Rust server</h2>
+<p>The program is taken from <code>executablePath</code>, then <code>MACBETH_SERVER_PATH</code>, then a build under <code>rust/target</code>, then <code>cargo run</code>, then the <code>PATH</code>. A token is generated at each start; dependents wait until the port answers.</p>
+<h2>Limits</h2>
+<ul>
+<li>Library mode is for development and tests: it stops with the AppHost, MQTT is anonymous on loopback, retention is not applied, containers cannot reach it.</li>
+<li>Docker mode builds <code>docker/Dockerfile.server</code> when run from the repository. <b>It has not been run yet.</b></li>
+<li>Existing server: the AppHost does not check that the server answers. <code>AddMacbethClient</code> does not read the MQTT credentials: pass them to the client yourself.</li>
+<li>Neither TLS setting is passed to services yet.</li>
+</ul>
+<h2>Run and test</h2>
+<pre>dotnet run --project src/Macbeth.Aspire.AppHost
+dotnet test tests/Macbeth.Aspire.Tests</pre>
+<p>The tests start the real AppHost in library, existing-server and Rust mode. The Docker test runs only with <code>MACBETH_TEST_DOCKER=1</code> and Docker running.</p>
+</main></body>
+</html>

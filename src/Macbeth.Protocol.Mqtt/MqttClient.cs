@@ -33,6 +33,9 @@ public sealed class MqttClient : IAsyncDisposable
 
     public bool IsConnected => _tcp?.Connected == true && _disposed == 0;
 
+    /// <summary>True when the broker kept a persistent session for this client id (CONNACK session present flag).</summary>
+    public bool SessionPresent { get; private set; }
+
     public async Task ConnectAsync(
         string host,
         int port,
@@ -44,6 +47,7 @@ public sealed class MqttClient : IAsyncDisposable
         bool useTls = false,
         System.Security.Cryptography.X509Certificates.X509Certificate2? clientCertificate = null,
         System.Net.Security.RemoteCertificateValidationCallback? serverCertificateValidation = null,
+        bool cleanSession = true,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(clientId);
@@ -73,7 +77,7 @@ public sealed class MqttClient : IAsyncDisposable
             _stream = tls;
         }
 
-        await WriteAsync(BuildConnect(clientId, username, password, keepAliveSeconds, will), cancellationToken).ConfigureAwait(false);
+        await WriteAsync(BuildConnect(clientId, username, password, keepAliveSeconds, will, cleanSession), cancellationToken).ConfigureAwait(false);
 
         var ack = await MqttCodec.ReadPacketAsync(_stream, 1024, cancellationToken).ConfigureAwait(false);
         if (ack.Type != MqttCodec.ConnAck || ack.Body.Length != 2)
@@ -85,6 +89,8 @@ public sealed class MqttClient : IAsyncDisposable
         {
             throw new MqttProtocolException($"Connection refused by broker, return code {ack.Body[1]}.");
         }
+
+        SessionPresent = (ack.Body[0] & 0x01) != 0;
 
         _receiveLoop = Task.Run(() => ReceiveLoopAsync(_cts.Token));
         if (keepAliveSeconds > 0)
@@ -362,13 +368,13 @@ public sealed class MqttClient : IAsyncDisposable
         return (ushort)((next - 1) % 65535 + 1);
     }
 
-    private static byte[] BuildConnect(string clientId, string? username, string? password, ushort keepAlive, MqttWill? will)
+    private static byte[] BuildConnect(string clientId, string? username, string? password, ushort keepAlive, MqttWill? will, bool cleanSession)
     {
         using var body = new MemoryStream();
         WriteString(body, "MQTT");
         body.WriteByte(MqttCodec.ProtocolLevel311);
 
-        byte flags = 0x02; // clean session
+        byte flags = (byte)(cleanSession ? 0x02 : 0x00); // clean session flag
         if (will is not null)
         {
             flags |= 0x04;
