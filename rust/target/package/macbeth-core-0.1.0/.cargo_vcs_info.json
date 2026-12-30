@@ -1,0 +1,7 @@
+{
+  "git": {
+    "sha1": "7f14ebd3f5a9d04146c294f247facab492301ac1",
+    "dirty": true
+  },
+  "path_in_vcs": "rust/crates/macbeth-core"
+}

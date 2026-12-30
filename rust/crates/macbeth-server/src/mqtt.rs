@@ -5,6 +5,7 @@
 //! clients are accepted, as before.
 //! Not yet: QoS 2, retained messages, last will delivery, session persistence, topic ACLs.
 
+use crate::admin::Kept;
 use crate::mqtt_tls::{Link, LinkReader};
 use crate::State;
 use rustls::ServerConfig;
@@ -279,11 +280,7 @@ pub struct Broker {
     /// TLS configuration. None means plain TCP.
     tls: Option<Arc<ServerConfig>>,
     /// Topic access control. With no rules and the default allow, behaviour is unchanged.
-    acl: Acl,
     /// Retained messages: last payload per topic. An empty payload clears the topic.
-    retained: Mutex<HashMap<String, Vec<u8>>>,
-    /// Lines in the retained file; its lock orders the writers.
-    retained_lines: Mutex<usize>,
     /// Persistent sessions by client id. Written to the sessions file on every change, so they survive a restart.
     sessions: Mutex<HashMap<String, Session>>,
     /// Lines appended to the sessions file since it was last rewritten whole.
@@ -396,15 +393,12 @@ pub fn load_users(text: &str) -> io::Result<HashMap<String, String>> {
 
 impl Broker {
     pub fn new(state: Arc<State>, users: Option<HashMap<String, String>>, tls: Option<Arc<ServerConfig>>, acl: Acl) -> Self {
-        let retained = load_retained(&state.retained_file);
+        state.set_acl_base(acl);
         Self {
             subs: Mutex::new(Vec::new()),
             anonymous: AtomicU64::new(1),
             users,
             tls,
-            acl,
-            retained_lines: Mutex::new(retained.len()),
-            retained: Mutex::new(retained),
             sessions: Mutex::new(load_sessions(&state.sessions_file)),
             live: Mutex::new(HashMap::new()),
             appended: AtomicU64::new(0),
@@ -412,56 +406,15 @@ impl Broker {
         }
     }
 
-    /// Stores (or clears, for an empty payload) the retained message of a topic, and journals it.
-    fn set_retained(&self, topic: &str, payload: &[u8]) -> io::Result<()> {
-        {
-            let mut map = self.retained.lock().unwrap();
-            if payload.is_empty() {
-                map.remove(topic);
-            } else {
-                map.insert(topic.to_string(), payload.to_vec());
-            }
-        }
-        let path = &self.state.retained_file;
-        if path.as_os_str().is_empty() {
-            return Ok(());
-        }
-        // One writer at a time, writing what the map holds now: the file ends like the map.
-        let mut lines = self.retained_lines.lock().unwrap();
-        let (line, live) = {
-            let map = self.retained.lock().unwrap();
-            (retained_line(topic, map.get(topic).map_or(&[][..], Vec::as_slice)), map.len())
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if *lines >= 2 * live + 1000 {
-            let map = self.retained.lock().unwrap().clone();
-            write_retained(path, &map)?;
-            *lines = map.len();
-        } else {
-            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-            f.write_all(line.as_bytes())?;
-            f.sync_all()?;
-            *lines += 1;
-        }
-        Ok(())
-    }
-
     /// Publishes the last will of a connection that ended without DISCONNECT. The will is taken once.
     fn publish_will(&self, conn: &Conn) {
         let Some(will) = conn.will.lock().unwrap().take() else { return };
-        if !self.acl.is_allowed(&conn.user, Action::Publish, &will.topic) {
+        if !self.state.acl.read().unwrap().is_allowed(&conn.user, Action::Publish, &will.topic) {
             return;
         }
         if self.publish(&will.topic, &will.payload, will.qos).is_ok() && will.retain {
-            let _ = self.set_retained(&will.topic, &will.payload);
+            let _ = self.state.set_retained(&will.topic, &will.payload, None);
         }
-    }
-
-    /// Retained messages whose topic matches the filter.
-    fn retained_for(&self, filter: &str) -> Vec<(String, Vec<u8>)> {
-        self.retained.lock().unwrap().iter().filter(|(topic, _)| matches(filter, topic)).map(|(t, p)| (t.clone(), p.clone())).collect()
     }
 
     /// True when the CONNECT credentials are accepted.
@@ -483,6 +436,7 @@ impl Broker {
         }
         // Durable first: a publish is acknowledged only once it is in the log.
         self.state.append(&envelope)?;
+        self.state.feed(&envelope)?;
         self.fan_out(topic, payload, qos)
     }
 
@@ -757,7 +711,7 @@ fn handle(broker: &Broker, conn: &Arc<Conn>, p: Packet) -> io::Result<bool> {
                 return Err(invalid("invalid topic name"));
             }
             // A denied publish is dropped: not delivered and not logged. QoS 1 and 2 are still acknowledged.
-            let allowed = broker.acl.is_allowed(&conn.user, Action::Publish, &topic);
+            let allowed = broker.state.acl.read().unwrap().is_allowed(&conn.user, Action::Publish, &topic);
             match (qos, id) {
                 (2, Some(id)) => {
                     // Exactly once: the first PUBLISH with this id is delivered, a repeat before PUBREL is not.
@@ -765,7 +719,7 @@ fn handle(broker: &Broker, conn: &Arc<Conn>, p: Packet) -> io::Result<bool> {
                     if first_time && allowed {
                         broker.publish(&topic, &payload, qos)?;
                         if p.flags & 0x01 != 0 {
-                            broker.set_retained(&topic, &payload)?;
+                            broker.state.set_retained(&topic, &payload, None)?;
                         }
                     }
                     conn.send(&packet(PUBREC << 4, &id.to_be_bytes()))?;
@@ -774,7 +728,7 @@ fn handle(broker: &Broker, conn: &Arc<Conn>, p: Packet) -> io::Result<bool> {
                     if allowed {
                         broker.publish(&topic, &payload, qos)?;
                         if p.flags & 0x01 != 0 {
-                            broker.set_retained(&topic, &payload)?;
+                            broker.state.set_retained(&topic, &payload, None)?;
                         }
                     }
                     if let Some(id) = id {
@@ -825,7 +779,7 @@ fn handle(broker: &Broker, conn: &Arc<Conn>, p: Packet) -> io::Result<bool> {
                 let requested = c.u8()?;
                 if is_valid_filter(&filter)
                     && requested <= 2
-                    && broker.acl.is_allowed(&conn.user, Action::Subscribe, &filter)
+                    && broker.state.acl.read().unwrap().is_allowed(&conn.user, Action::Subscribe, &filter)
                     && broker.has_room_for(conn, &filter)
                 {
                     let qos = requested.min(2);
@@ -844,7 +798,7 @@ fn handle(broker: &Broker, conn: &Arc<Conn>, p: Packet) -> io::Result<bool> {
             conn.send(&packet(0x90, &body))?; // SUBACK
             // Retained messages go out after the SUBACK, with the retain flag set.
             for filter in &replay {
-                for (topic, payload) in broker.retained_for(filter) {
+                for (topic, crate::admin::Kept { payload, .. }) in broker.state.retained_for(&filter) {
                     let mut out = Vec::new();
                     put_string(&mut out, &topic);
                     out.extend(&payload);
@@ -882,15 +836,19 @@ fn handle(broker: &Broker, conn: &Arc<Conn>, p: Packet) -> io::Result<bool> {
 
 /// Reads the retained-message file: the last line for each topic wins, and an empty payload clears the topic. A line
 /// cut short by a stop is dropped, and the file is rewritten with one line for each topic.
-fn load_retained(path: &std::path::Path) -> HashMap<String, Vec<u8>> {
+pub(crate) fn load_retained(path: &std::path::Path) -> HashMap<String, Kept> {
     let mut map = HashMap::new();
     let Ok(text) = std::fs::read_to_string(path) else { return map };
     for line in text.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')) {
-        let Some((topic, encoded)) = line.trim_end_matches('\r').split_once('\t') else { continue };
+        // `topic<TAB>payload[<TAB>time<TAB>key]`; lines written before lack the last two.
+        let mut fields = line.trim_end_matches('\r').split('\t');
+        let (Some(topic), Some(encoded)) = (fields.next(), fields.next()) else { continue };
         if encoded.is_empty() {
             map.remove(topic);
         } else if let Some(payload) = crate::b64_decode(encoded) {
-            map.insert(topic.to_string(), payload);
+            let at_ms = fields.next().and_then(|t| t.parse().ok()).unwrap_or(0);
+            let key = fields.next().filter(|k| *k != "-").and_then(crate::b64_decode).and_then(|k| String::from_utf8(k).ok());
+            map.insert(topic.to_string(), Kept { payload, key, at_ms });
         }
     }
     if let Err(e) = write_retained(path, &map) {
@@ -899,20 +857,57 @@ fn load_retained(path: &std::path::Path) -> HashMap<String, Vec<u8>> {
     map
 }
 
-fn retained_line(topic: &str, payload: &[u8]) -> String {
-    format!("{topic}\t{}\n", if payload.is_empty() { String::new() } else { crate::b64_encode(payload) })
+fn retained_line(topic: &str, kept: Option<&Kept>) -> String {
+    match kept {
+        None => format!("{topic}\t\n"),
+        Some(k) => format!("{topic}\t{}\t{}\t{}\n", crate::b64_encode(&k.payload), k.at_ms, k.key.as_ref().map_or_else(|| "-".to_string(), |k| crate::b64_encode(k.as_bytes()))),
+    }
 }
 
-fn write_retained(path: &std::path::Path, map: &HashMap<String, Vec<u8>>) -> io::Result<()> {
+fn write_retained(path: &std::path::Path, map: &HashMap<String, Kept>) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
     let mut file = std::fs::File::create(&temporary)?;
-    for (topic, payload) in map {
-        file.write_all(retained_line(topic, payload).as_bytes())?;
+    for (topic, kept) in map {
+        file.write_all(retained_line(topic, Some(kept)).as_bytes())?;
     }
     file.sync_all()?;
     drop(file);
     std::fs::rename(&temporary, path)
+}
+
+impl State {
+    /// Stores (or clears, for an empty payload) the retained message of a topic, and journals it.
+    pub(crate) fn store_retained(&self, topic: &str, kept: Kept) -> io::Result<()> {
+        {
+            let map = &mut self.retained.lock().unwrap().map;
+            if kept.payload.is_empty() {
+                map.remove(topic);
+            } else {
+                map.insert(topic.to_string(), kept);
+            }
+        }
+        let path = &self.retained_file;
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        // One writer at a time, writing what the map holds now: the file ends like the map.
+        let mut retained = self.retained.lock().unwrap();
+        let line = retained_line(topic, retained.map.get(topic));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if retained.lines >= 2 * retained.map.len() + 1000 {
+            write_retained(path, &retained.map)?;
+            retained.lines = retained.map.len();
+        } else {
+            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+            f.write_all(line.as_bytes())?;
+            f.sync_all()?;
+            retained.lines += 1;
+        }
+        Ok(())
+    }
 }
 
 /// Session file format, one record per line, text fields in base64:
@@ -1429,7 +1424,7 @@ mod tests {
 
         // After a restart the file gives back only the topic that is still retained.
         let loaded = load_retained(&file);
-        assert_eq!(loaded.get("home/fan").map(|v| v.as_slice()), Some(b"off" as &[u8]));
+        assert_eq!(loaded.get("home/fan").map(|v| v.payload.as_slice()), Some(b"off" as &[u8]));
         assert!(!loaded.contains_key("home/light"));
         let _ = std::fs::remove_dir_all(&dir);
     }

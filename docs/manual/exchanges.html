@@ -34,5 +34,7 @@ XPUB docs type=pdf aGk=          -> OK 1</pre>
 <li>Rust copies the message into each queue: a crash in the middle can leave it in some of them only.</li>
 <li>Headers travel in the routing key; there are no message properties. No AMQP.</li>
 </ul>
+<h2>Words exchange (AMQP topic)</h2>
+<p>A <code>words</code> exchange matches routing keys made of words separated by dots: <code>*</code> stands for one word, <code>#</code> for any number. It is what an AMQP topic exchange is; it is also available as <code>ExchangeType.Words</code> and <code>XDECLARE name words</code>. The AMQP server is in <a href="amqp.html">AMQP 0-9-1</a>.</p>
 </main></body>
 </html>

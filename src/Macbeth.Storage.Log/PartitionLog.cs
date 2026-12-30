@@ -459,6 +459,15 @@ public sealed partial class PartitionLog : IDisposable
         }
     }
 
+    /// <summary>The size of the segment files.</summary>
+    public long TotalBytes
+    {
+        get
+        {
+            lock (_gate) return _segments.Sum(s => (long)s.Size);
+        }
+    }
+
     /// <summary>
     /// Log compaction by key: keeps only the latest record per key, removes keys whose latest record is a
     /// tombstone (empty payload), and keeps every record without a key. Offsets are preserved.

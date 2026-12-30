@@ -11,6 +11,10 @@ public static class SecretStoreFactory
     public const string Postgres = "postgres";
     public const string Redis = "redis";
 
+    /// <summary>The store of the database chosen at setup, encrypted; in memory when there is no setup.</summary>
+    public static ISecretStore ForSetup(string provider, string connectionString, Func<AesGcmProtector> masterKey) =>
+        provider == Memory ? new InMemorySecretStore() : Create(provider, connectionString, masterKey());
+
     public static ISecretStore Create(string provider, string connectionString, AesGcmProtector protector) =>
         new EncryptedSecretStore(CreateInner(provider, connectionString), protector);
 

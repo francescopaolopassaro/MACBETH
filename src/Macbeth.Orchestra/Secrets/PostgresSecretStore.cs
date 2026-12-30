@@ -11,7 +11,8 @@ public sealed class PostgresSecretStore(string connectionString) : ISecretStore
 {
     private MacbethDbContext CreateContext()
     {
-        var options = new DbContextOptionsBuilder<MacbethDbContext>().UseNpgsql(connectionString).Options;
+        var options = new DbContextOptionsBuilder<MacbethDbContext>().UseNpgsql(connectionString, o => o.EnableRetryOnFailure(3, TimeSpan.FromSeconds(1), [Npgsql.PostgresErrorCodes.AdminShutdown]))
+            .Options;
         return new MacbethDbContext(options);
     }
 

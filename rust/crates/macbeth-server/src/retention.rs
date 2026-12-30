@@ -85,12 +85,13 @@ impl State {
             return Ok(0);
         }
         let cluster = self.cluster.get();
+        let in_groups = cluster.map_or(Ok(0), |c| c.retain_groups())?;
         if cluster.is_some_and(|c| !c.is_leader()) {
-            return Ok(0);
+            return Ok(in_groups);
         }
         let plan = self.retention_plan(now_ms() as i64)?;
         if plan.is_empty() {
-            return Ok(0);
+            return Ok(in_groups);
         }
         match cluster {
             // Refused when the leadership was just lost: the new leader does it.
@@ -103,7 +104,7 @@ impl State {
                 self.reclaim()?;
             }
         }
-        Ok(plan.len())
+        Ok(in_groups + plan.len())
     }
 }
 

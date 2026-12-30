@@ -24,6 +24,16 @@ use macbeth_log::{Log, DEFAULT_SEGMENT_BYTES};
 use macbeth_core::queue::{QueueEvent, QueueOptions, WorkQueue};
 mod mqtt;
 mod mqtt_tls;
+mod amqp;
+mod http;
+mod http_admin;
+mod accounts;
+mod acl_changes;
+mod pg;
+mod setup;
+mod platform;
+mod web;
+mod json;
 mod exchanges;
 mod partitions;
 mod txn;
@@ -32,6 +42,7 @@ mod retention;
 mod snapshot;
 mod metrics;
 mod services;
+mod admin;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -135,6 +146,13 @@ pub struct State {
     listeners: Mutex<Vec<Listener>>,
     /// Set in cluster mode: the main log is then written only through the replicated log.
     pub cluster: std::sync::OnceLock<Arc<cluster::Cluster>>,
+    /// Dead-letter copies published while the queues were locked, to be offered to the queue rules afterwards.
+    pub to_feed: Mutex<Vec<Envelope>>,
+    pub acl: std::sync::RwLock<macbeth_core::acl::Acl>,
+    pub retained: Mutex<admin::Retained>,
+    pub streams: Mutex<admin::Streams>,
+    pub tenants: Mutex<admin::Tenants>,
+    pub acl_changes: Mutex<acl_changes::Changes>,
     /// How the message logs roll and how long they keep records.
     pub retention: retention::Retention,
 }
@@ -143,7 +161,7 @@ type Listener = Box<dyn Fn(&str, &[u8], u8) + Send + Sync>;
 
 impl State {
     pub fn new(log: Log, groups: Groups) -> Self {
-        Self { log: Mutex::new(log), queues: Mutex::new(HashMap::new()), groups: Mutex::new(groups), queues_dir: std::path::PathBuf::new(), max_connections: DEFAULT_MAX_CONNECTIONS, max_sessions: 10_000, partitioned: Mutex::new(HashMap::new()), partitioned_dir: std::path::PathBuf::new(), exchanges: Mutex::new(exchanges::Exchanges::default()), fsync: true, durable: Mutex::new(0), line_token: None, line_tls: None, services: Mutex::new(services::Services::default()), dead_letter_topics: Mutex::new(HashMap::new()), retained_file: std::path::PathBuf::new(), sessions_file: std::path::PathBuf::new(), session_expiry_ms: 0, transactions: Mutex::new(txn::Coordinator::default()), listeners: Mutex::new(Vec::new()), cluster: std::sync::OnceLock::new(), retention: retention::Retention::default() }
+        Self { log: Mutex::new(log), queues: Mutex::new(HashMap::new()), groups: Mutex::new(groups), queues_dir: std::path::PathBuf::new(), max_connections: DEFAULT_MAX_CONNECTIONS, max_sessions: 10_000, partitioned: Mutex::new(HashMap::new()), partitioned_dir: std::path::PathBuf::new(), exchanges: Mutex::new(exchanges::Exchanges::default()), fsync: true, durable: Mutex::new(0), line_token: None, line_tls: None, services: Mutex::new(services::Services::default()), dead_letter_topics: Mutex::new(HashMap::new()), retained_file: std::path::PathBuf::new(), sessions_file: std::path::PathBuf::new(), session_expiry_ms: 0, transactions: Mutex::new(txn::Coordinator::default()), listeners: Mutex::new(Vec::new()), cluster: std::sync::OnceLock::new(), to_feed: Mutex::new(Vec::new()), acl: std::sync::RwLock::new(macbeth_core::acl::Acl::new(true)), retained: Mutex::default(), streams: Mutex::default(), tenants: Mutex::default(), acl_changes: Mutex::default(), retention: retention::Retention::default() }
     }
 
     /// Appends to the log, on disk when `fsync` is set, and returns the offset.
@@ -153,6 +171,24 @@ impl State {
             self.wait_durable(offset)?;
         }
         Ok(offset)
+    }
+
+    /// Copies a message published to the log into the queues whose rules (made over HTTP) take its topic, once each.
+    /// Not to be called while the queues are locked.
+    pub fn feed(&self, envelope: &Envelope) -> io::Result<()> {
+        let queues: std::collections::BTreeSet<String> = {
+            let exchanges = self.exchanges.lock().unwrap();
+            http::RULES.iter().filter_map(|rule| exchanges.route(rule.0, &envelope.topic)).flatten().collect()
+        };
+        for queue in queues {
+            enqueue(self, &queue, &envelope.topic, &envelope.payload, 0)?;
+        }
+        Ok(())
+    }
+
+    fn feed_pending(&self) -> io::Result<()> {
+        let waiting = std::mem::take(&mut *self.to_feed.lock().unwrap());
+        waiting.iter().try_for_each(|envelope| self.feed(envelope))
     }
 
     pub fn on_publish(&self, listener: impl Fn(&str, &[u8], u8) + Send + Sync + 'static) {
@@ -190,6 +226,8 @@ impl State {
     /// Keeps MQTT retained messages in `path` so they survive a restart.
     pub fn with_retained_file(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.retained_file = path.into();
+        let map = mqtt::load_retained(&self.retained_file);
+        *self.retained.get_mut().unwrap() = admin::Retained { lines: map.len(), map };
         self
     }
 
@@ -232,8 +270,10 @@ fn persist_events(state: &State, name: &str, q: &mut WorkQueue) -> io::Result<()
             QueueEvent::Dead(offset) => {
                 // Dead-letter exchange: publish to the log first, then journal the death, so a crash cannot lose it.
                 if let (Some(topic), Some((_, payload))) = (dead_letter_topic.as_ref(), q.dead_message(offset)) {
-                    state.append(&Envelope::new(topic, payload.clone(), now_ms() as i64))?;
+                    let copy = Envelope::new(topic, payload.clone(), now_ms() as i64);
+                    state.append(&copy)?;
                     state.notify(topic, &payload, 2);
+                    state.to_feed.lock().unwrap().push(copy);
                 }
                 journal(format!("X {offset}"))?
             }
@@ -265,6 +305,7 @@ pub fn restore_queues(state: &State) -> io::Result<usize> {
         let mut max_offset: Option<u64> = None;
         let (mut ttl, mut max_length) = (None, None);
         let mut enqueued_at: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+        let mut client_data = None;
         for line in text.lines() {
             let f: Vec<&str> = line.split(' ').collect();
             match f.as_slice() {
@@ -280,6 +321,7 @@ pub fn restore_queues(state: &State) -> io::Result<usize> {
                     }
                 }
                 ["O", t, n] => (ttl, max_length) = (t.parse::<u64>().ok(), n.parse::<usize>().ok()),
+                ["D", data] => client_data = b64_decode(data).and_then(|d| String::from_utf8(d).ok()),
                 ["E", offset, prio, topic, b64, ref at @ ..] => {
                     if let (Ok(offset), Some(Ok(at))) = (offset.parse::<u64>(), at.first().map(|a| a.parse::<u64>())) {
                         enqueued_at.insert(offset, at);
@@ -335,6 +377,7 @@ pub fn restore_queues(state: &State) -> io::Result<usize> {
         }
         queue.set_ttl(ttl);
         queue.set_max_length(max_length);
+        queue.set_client_data(client_data);
         for (offset, (prio, topic, payload)) in pending {
             if let Some(&at) = enqueued_at.get(&offset) {
                 queue.restore_enqueued_at(offset, at);
@@ -416,6 +459,7 @@ fn handle(line: &str, state: &State, out: &mut impl Write) -> io::Result<()> {
                     let envelope = Envelope::new(topic, p, ts);
                     let offset = state.append(&envelope)?;
                     state.notify(&envelope.topic, &envelope.payload, 2);
+                    state.feed(&envelope)?;
                     writeln!(out, "OK {offset}")
                 }
                 _ => writeln!(out, "ERR bad topic or payload"),
@@ -521,13 +565,16 @@ fn handle(line: &str, state: &State, out: &mut impl Write) -> io::Result<()> {
         "QDEQ" => {
             let name = parts.next().unwrap_or("");
             let max = parts.next().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(1).min(1000);
+            // QDEQ <queue> <max> [wait ms] [lease ms]
+            let lease_ms = parts.next().map(str::trim).and_then(|rest| rest.split_whitespace().nth(1)).and_then(|s| s.parse::<u64>().ok()).filter(|ms| *ms > 0);
             let mut queues = state.queues.lock().unwrap();
             match queues.get_mut(name) {
                 Some(q) => {
-                    let leases = q.dequeue(now_ms(), max);
+                    let lease_ms = lease_ms.unwrap_or(q.options().lease_ms);
+                    let leases = q.dequeue_for(now_ms(), max, lease_ms);
                     persist_events(&state, name, q)?;
                     for lease in leases {
-                        writeln!(out, "L {} {} {} {} {}", lease.token, lease.message.offset, lease.attempt, lease.message.topic, b64_encode(&lease.message.payload))?;
+                        writeln!(out, "L {} {} {} {} {}", lease.token, lease.message.offset, lease.attempt, lease.message.topic, b64_encode(macbeth_core::queue::body_of(&lease.message.payload)))?;
                     }
                     writeln!(out, "END")
                 }
@@ -691,7 +738,8 @@ fn handle(line: &str, state: &State, out: &mut impl Write) -> io::Result<()> {
         }
         "GROUPS" => {
             let names = state.groups.lock().unwrap().list()?;
-            for name in names {
+            // Those of the streams of the HTTP API are not of the line protocol.
+            for name in names.into_iter().filter(|n| !n.contains('~')) {
                 writeln!(out, "GROUP {name}")?;
             }
             writeln!(out, "END")
@@ -821,26 +869,9 @@ fn serve(stream: TcpStream, state: Arc<State>) {
                 thread::sleep(wait);
             }
         }
-        // Long polling happens before the command runs (and before it is replicated, in a cluster).
-        if state.cluster.get().is_none_or(|c| c.is_leader()) {
-            wait_for_work(&line, &state);
-        }
-        // In cluster mode, what changes the data goes through the replicated log.
-        if let Some(cluster) = state.cluster.get() {
-            match replicated(cluster, &line, &state, &mut transaction, &mut writer) {
-                Ok(true) => {
-                    if writer.flush().is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                Ok(false) => {}
-                Err(_) => break,
-            }
-        }
         // BULK reads its payload lines from the same connection, so it is handled here rather than in `handle`.
         let mut words = line.split(' ');
-        if words.next().is_some_and(|w| w.eq_ignore_ascii_case("BULK")) {
+        if state.cluster.get().is_none() && words.next().is_some_and(|w| w.eq_ignore_ascii_case("BULK")) {
             let topic = words.next().unwrap_or("");
             match words.next().and_then(|c| c.parse::<usize>().ok()) {
                 Some(count) if count <= MAX_BULK => {
@@ -856,15 +887,30 @@ fn serve(stream: TcpStream, state: Arc<State>) {
             }
             continue;
         }
-        let done = if line.split_whitespace().next().is_some_and(txn::is_command) {
-            txn::handle(&line, &state, &mut transaction, &mut writer)
-        } else {
-            handle(&line, &state, &mut writer)
-        };
-        if done.is_err() || writer.flush().is_err() {
+        if run_line(&state, &line, &mut transaction, &mut writer).is_err() || writer.flush().is_err() {
             break;
         }
     }
+}
+
+/// Runs one command as a connection of the line protocol would (not `BULK`, which reads more lines).
+pub(crate) fn run_line(state: &State, line: &str, transaction: &mut Option<txn::Transaction>, out: &mut impl Write) -> io::Result<()> {
+    // Long polling happens before the command runs (and before it is replicated, in a cluster).
+    if state.cluster.get().is_none_or(|c| c.is_leader()) {
+        wait_for_work(line, state);
+    }
+    // In cluster mode, what changes the data goes through the replicated log.
+    if let Some(cluster) = state.cluster.get() {
+        if replicated(cluster, line, state, transaction, out)? {
+            return Ok(());
+        }
+    }
+    if line.split_whitespace().next().is_some_and(txn::is_command) {
+        txn::handle(line, state, transaction, out)?;
+    } else {
+        handle(line, state, out)?;
+    }
+    state.feed_pending()
 }
 
 /// Longest wait a QDEQ or PPOLL may ask for.
@@ -877,7 +923,7 @@ fn wait_for_work(line: &str, state: &State) {
     let wait = |i: usize| words.get(i).and_then(|w| w.parse::<u64>().ok()).unwrap_or(0).min(MAX_WAIT_MS);
     let command = words.first().map_or(String::new(), |w| w.to_ascii_uppercase());
     let (wait_ms, ready): (u64, Box<dyn Fn() -> bool + '_>) = match (command.as_str(), words.len()) {
-        ("QDEQ", 4) => (wait(3), Box::new(|| state.queues.lock().unwrap().get(words[1]).is_none_or(|q| q.has_due(now_ms())))),
+        ("QDEQ", 4 | 5) => (wait(3), Box::new(|| state.queues.lock().unwrap().get(words[1]).is_none_or(|q| q.has_due(now_ms())))),
         ("PPOLL", 7) => {
             let (Ok(Some(topic)), Ok(generation)) = (state.partitioned(words[1]), words[4].parse::<u64>()) else { return };
             (wait(6), Box::new(move || topic.lock().unwrap().has_records(words[2], words[3], generation)))
@@ -917,7 +963,15 @@ fn replicated(
                 Ok(()) => writeln!(out, "OK")?,
                 Err(e) => writeln!(out, "{}", e.reply())?,
             },
-            _ => writeln!(out, "ERR usage: CLUSTER [MEMBERS | ADD <node> <host:port> | REMOVE <node>]")?,
+            [what, topic] if what.eq_ignore_ascii_case("PARTITIONS") => match state.partitioned(topic)? {
+                Some(found) => {
+                    let count = found.lock().unwrap().partition_count();
+                    let leaders: Vec<String> = (0..count).map(|p| cluster.partition_leader(topic, p).unwrap_or_else(|| "-".to_string())).collect();
+                    writeln!(out, "OK {}", leaders.join(","))?;
+                }
+                None => writeln!(out, "ERR no such topic")?,
+            },
+            _ => writeln!(out, "ERR usage: CLUSTER [MEMBERS | ADD <node> <host:port> | REMOVE <node> | PARTITIONS <topic>]")?,
         },
         "PUB" => match (words.get(1), words.get(2).and_then(|p| b64_decode(p))) {
             (Some(topic), Some(payload)) if is_valid_topic_name(topic) => {
@@ -952,6 +1006,19 @@ fn replicated(
                 _ => None,
             };
             match (words.get(1), key, words.get(3).and_then(|p| b64_decode(p)), producer) {
+                (Some(topic), Some(key), Some(payload), Some((id, sequence))) if macbeth_log::partitioned::is_valid_name(topic) && cluster.partition_groups() > 0 => {
+                    let Some(found) = state.partitioned(topic)? else {
+                        writeln!(out, "ERR no such topic")?;
+                        return Ok(true);
+                    };
+                    let partitions = found.lock().unwrap().partition_count();
+                    let mut envelope = Envelope::new(*topic, payload, now_ms() as i64);
+                    envelope.key = key.strip_prefix('=').and_then(b64_decode).and_then(|k| String::from_utf8(k).ok());
+                    match cluster.publish_partitioned(&envelope, partitions, (id != "-").then_some((id, sequence))) {
+                        Ok(reply) => writeln!(out, "{}", reply.trim_end())?,
+                        Err(e) => writeln!(out, "{}", e.reply())?,
+                    }
+                }
                 (Some(topic), Some(key), Some(payload), Some((id, sequence))) if macbeth_log::partitioned::is_valid_name(topic) => {
                     execute(format!("PP {id} {sequence} {} {} {key} {}", now_ms(), b64_encode(topic.as_bytes()), b64_encode(&payload)), out)?;
                 }
@@ -1012,6 +1079,7 @@ fn bulk_publish(lines: &mut impl Iterator<Item = io::Result<String>>, topic: &st
                 let envelope = Envelope::new(topic, payload, now_ms() as i64);
                 let offset = state.log.lock().unwrap().append(&envelope)?;
                 state.notify(&envelope.topic, &envelope.payload, 2);
+                state.feed(&envelope)?;
                 if first < 0 {
                     first = offset;
                 }
@@ -1045,6 +1113,12 @@ fn main() -> io::Result<()> {
 
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
     let flag = |name: &str| args.iter().any(|a| a == name);
+    let setup_file: std::path::PathBuf = value("--setup-file").map_or_else(|| format!("{data}.setup.json").into(), Into::into);
+    let postgres_ca = value("--postgres-ca").map(std::fs::read).transpose()?;
+    // First-run wizard: choose the database, then start without --setup.
+    if flag("--setup") {
+        return setup::wizard(&mut io::stdin().lock(), &mut io::stdout(), &setup_file, postgres_ca.as_deref());
+    }
     // A cluster node rebuilds its data from the replicated log.
     let clustered = value("--cluster-id").is_some();
     if clustered {
@@ -1065,6 +1139,7 @@ fn main() -> io::Result<()> {
     let check_seconds = number("--retention-check-seconds", 600)?.max(1);
     let mut log = Log::open(&data, retention.segment_bytes.unwrap_or(DEFAULT_SEGMENT_BYTES))?;
     log.set_segment_max_age(retention.segment_age_ms);
+    let streams = admin::Streams::open(format!("{data}.streams").into())?;
     let mut server = State::new(log, Groups::open(&groups_dir)?)
         .with_queues_dir(&queues_dir)
         .with_retained_file(format!("{data}.retained"))
@@ -1074,6 +1149,9 @@ fn main() -> io::Result<()> {
     server.fsync = !flag("--no-fsync") && !clustered;
     server.retention = retention;
     server.partitioned_dir = format!("{data}.partitioned").into();
+    server.streams = Mutex::new(streams);
+    server.acl_changes = Mutex::new(acl_changes::Changes::open(format!("{data}.acl").into())?);
+    server.set_acl_base(macbeth_core::acl::Acl::new(true));
     server.open_transactions(format!("{data}.transaction").into())?;
     server.exchanges = Mutex::new(exchanges::Exchanges::open(format!("{data}.exchanges").into())?);
     if let Some(limit) = value("--max-connections") {
@@ -1142,7 +1220,12 @@ fn main() -> io::Result<()> {
             None => cluster::SNAPSHOT_EVERY,
         };
         let join = flag("--cluster-join");
-        cluster::Cluster::start(&state, cluster::Config { id: id.clone(), peers, token, tls, snapshot_every, join }, std::path::Path::new(&format!("{data}.raft")), listener)?;
+        let partition_groups = number("--cluster-partition-groups", 0)? as usize;
+        if partition_groups > cluster::MAX_PARTITION_GROUPS {
+            return Err(bad("--cluster-partition-groups takes 0 to 64"));
+        }
+        let groups = (0..partition_groups).map(|g| cluster::group_state(&data, g, retention)).collect::<io::Result<Vec<_>>>()?;
+        cluster::Cluster::start(&state, cluster::Config { id: id.clone(), peers, token, tls, snapshot_every, join, groups }, std::path::Path::new(&format!("{data}.raft")), listener)?;
         println!("cluster node {id} listening on {listen}");
     }
     if retention.max_age_ms.is_some() || retention.max_bytes.is_some() {
@@ -1196,6 +1279,97 @@ fn main() -> io::Result<()> {
             None => None,
         };
         thread::spawn(move || mqtt::serve(mqtt_listener, mqtt_state, users, tls, acl));
+    }
+    if let Some(amqp_port) = value("--amqp-port") {
+        let bad = |text: &str| io::Error::new(io::ErrorKind::InvalidInput, text.to_string());
+        let peers: std::collections::HashMap<String, String> = args
+            .windows(2)
+            .filter(|w| w[0] == "--amqp-peer")
+            .map(|w| w[1].split_once('=').map(|(n, a)| (n.to_string(), a.to_string())).ok_or_else(|| bad("--amqp-peer takes <node>=<host:port>")))
+            .collect::<io::Result<_>>()?;
+        let users = value("--amqp-users").map(|path| mqtt::load_users(&std::fs::read_to_string(path)?)).transpose()?;
+        if !loopback && users.is_none() && !flag("--allow-anonymous") {
+            return Err(bad("refusing to listen on the network without authentication: use --amqp-users <file>, or --allow-anonymous"));
+        }
+        let tls = match (value("--amqp-tls-cert"), value("--amqp-tls-key")) {
+            (Some(cert), Some(key)) => Some(mqtt_tls::load_config_with_client_ca(&std::fs::read(cert)?, &std::fs::read(key)?, None)?),
+            (None, None) => None,
+            _ => return Err(bad("--amqp-tls-cert and --amqp-tls-key must be given together")),
+        };
+        let amqp = amqp::Amqp::open(Arc::clone(&state), users, tls, peers)?;
+        let listener = TcpListener::bind(format!("{bind}:{amqp_port}"))?;
+        println!("AMQP 0-9-1 listening on {bind}:{amqp_port}");
+        thread::spawn(move || amqp.serve(listener));
+    }
+    if let Some(http_port) = value("--http-port") {
+        let bad = |text: &str| io::Error::new(io::ErrorKind::InvalidInput, text.to_string());
+        let read_key = |name: &str| -> io::Result<Option<String>> {
+            let key = value(name).map(std::fs::read_to_string).transpose()?.map(|k| k.trim().to_string());
+            if key.as_deref().is_some_and(|k| k.len() < 16) {
+                return Err(bad("an API key has at least 16 characters"));
+            }
+            Ok(key)
+        };
+        let master_key = match value("--master-key-file") {
+            Some(path) => Some(std::fs::read_to_string(path)?),
+            None => setup::master_key(&setup_file)?,
+        };
+        // The database: what the command line says, else what the setup wizard saved, else memory.
+        let chosen = setup::load(&setup_file, master_key.as_deref())?;
+        let password_of = |name: &str| -> io::Result<Option<String>> { Ok(value(name).map(std::fs::read_to_string).transpose()?.map(|p| p.trim().to_string())) };
+        let postgres_of = |name: &str| -> io::Result<Option<Arc<pg::Postgres>>> {
+            value(name).map(|path| pg::Postgres::open(&std::fs::read_to_string(path)?, postgres_ca.as_deref())).transpose()
+        };
+        for (redis, postgres) in [("--secrets-redis", "--secrets-postgres-file"), ("--state-redis", "--state-postgres-file")] {
+            if value(redis).is_some() && value(postgres).is_some() {
+                return Err(bad(&format!("choose one database: {redis} or {postgres}")));
+            }
+        }
+        let store = if let Some(address) = value("--secrets-redis") {
+            accounts::Store::Redis { address: address.to_string(), password: password_of("--secrets-redis-password-file")? }
+        } else if let Some(db) = postgres_of("--secrets-postgres-file")? {
+            accounts::Store::Postgres(db)
+        } else if let Some(chosen) = &chosen {
+            chosen.store(postgres_ca.as_deref())?
+        } else {
+            accounts::Store::Memory(Mutex::default())
+        };
+        if matches!(store, accounts::Store::Memory(_)) {
+            println!("accounts and secrets are in memory: run --setup, or give --secrets-postgres-file or --secrets-redis, to keep them");
+        }
+        {
+            let mut tenants = state.tenants.lock().unwrap();
+            if let Some(address) = value("--state-redis") {
+                tenants.redis = Some((address.to_string(), password_of("--state-redis-password-file")?));
+            } else if let Some(db) = postgres_of("--state-postgres-file")? {
+                tenants.postgres = Some(db);
+            } else {
+                match &store {
+                    // Without its own option the state follows the database of the setup.
+                    accounts::Store::Redis { address, password } if chosen.is_some() && value("--secrets-redis").is_none() => tenants.redis = Some((address.clone(), password.clone())),
+                    accounts::Store::Postgres(db) if chosen.is_some() && value("--secrets-postgres-file").is_none() => tenants.postgres = Some(Arc::clone(db)),
+                    _ => {}
+                }
+            }
+        }
+        let accounts = accounts::Accounts::open(store, master_key.as_deref())?;
+        let keys = http::Keys { admin: read_key("--api-key-file")?, reader: read_key("--api-reader-key-file")?, setup_admin: chosen.map(|c| c.admin_key_hash), accounts };
+        if keys.admin.is_none() && keys.reader.is_some() {
+            return Err(bad("--api-reader-key-file needs --api-key-file"));
+        }
+        // Also on this machine: a web page open in a browser can send requests to it.
+        if keys.admin.is_none() && keys.setup_admin.is_none() && !flag("--allow-anonymous") {
+            return Err(bad("the HTTP API needs a key: use --api-key-file, run --setup, or use --allow-anonymous"));
+        }
+        let tls = match (value("--http-tls-cert"), value("--http-tls-key")) {
+            (Some(cert), Some(key)) => Some(mqtt_tls::load_config_with_client_ca(&std::fs::read(cert)?, &std::fs::read(key)?, None)?),
+            (None, None) => None,
+            _ => return Err(bad("--http-tls-cert and --http-tls-key must be given together")),
+        };
+        let listener = TcpListener::bind(format!("{bind}:{http_port}"))?;
+        println!("HTTP API on {bind}:{http_port}/api/v1");
+        let state = Arc::clone(&state);
+        thread::spawn(move || http::serve(listener, state, keys, tls));
     }
     if let Some(metrics_port) = value("--metrics-port") {
         // Off this machine the numbers are only for who holds the token.
@@ -1401,6 +1575,43 @@ mod tests {
         let leases = ask(&state, "QDEQ short 5");
         let texts: Vec<_> = leases.lines().filter(|l| l.starts_with("L ")).map(|l| l.split(' ').nth(5).unwrap().to_string()).collect();
         assert_eq!(texts, [b64_encode(b"c"), b64_encode(b"d")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_put_in_a_queue_holds_its_place_and_priority_through_restarts() {
+        let dir = std::env::temp_dir().join(format!("macbeth-qdirect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let make_state = || {
+            let state = State::new(Log::open(dir.join("data"), DEFAULT_SEGMENT_BYTES).unwrap(), Groups::open(dir.join("g")).unwrap())
+                .with_queues_dir(dir.join("data.queues"));
+            restore_queues(&state).unwrap();
+            state
+        };
+        let ask = |state: &State, line: &str| {
+            let mut out = Vec::new();
+            handle(line, state, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let token = |reply: &str| reply.lines().next().unwrap().split(' ').nth(1).unwrap().to_string();
+        {
+            let state = make_state();
+            ask(&state, "QCREATE jobs 1 30000");
+            ask(&state, &format!("QPUB jobs anywhere/at-all {} 0", b64_encode(b"acked")));
+            let leased = ask(&state, "QDEQ jobs 1");
+            ask(&state, &format!("QACK jobs {}", token(&leased)));
+            ask(&state, &format!("QPUB jobs anywhere/at-all {} 7", b64_encode(b"urgent")));
+            let leased = ask(&state, "QDEQ jobs 1");
+            ask(&state, &format!("QNACK jobs {} 0", token(&leased)));
+        }
+
+        let state = make_state();
+        assert!(ask(&state, "QSTATS jobs").contains("ready=0 delayed=0 leased=0 dead=1"), "the acknowledged one must not come back");
+        ask(&state, &format!("QPUB jobs anywhere/at-all {} 0", b64_encode(b"ordinary")));
+        assert_eq!(ask(&state, "QREPLAY jobs 10").trim(), "OK 1");
+        let got = ask(&state, "QDEQ jobs 10");
+        let order: Vec<&str> = got.lines().filter_map(|l| l.split(' ').nth(5)).collect();
+        assert_eq!(order, [b64_encode(b"urgent"), b64_encode(b"ordinary")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

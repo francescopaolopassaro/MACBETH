@@ -14,6 +14,20 @@ public sealed record ExchangeBinding(string Exchange, string Queue, string Patte
 public sealed class ExchangeRegistry
 {
     public const string TopicPrefix = "$x/";
+    /// <summary>A message put straight into one queue is logged under <c>$q/{queue}/{topic}</c>: nothing else takes it.</summary>
+    public const string QueuePrefix = "$q/";
+
+    /// <summary>The priority an exchange publish carries in its internal topic, <c>$x/{exchange};{priority}/{key}</c>.</summary>
+    internal static int PriorityOf(string topic)
+    {
+        if (!topic.StartsWith(TopicPrefix, StringComparison.Ordinal)) return 0;
+        var slash = topic.IndexOf('/', TopicPrefix.Length);
+        return slash > 2 && topic[slash - 2] == ';' && char.IsAsciiDigit(topic[slash - 1]) ? topic[slash - 1] - '0' : 0;
+    }
+
+    /// <summary>Topics that only the broker writes.</summary>
+    public static bool IsReserved(string topic) =>
+        topic.StartsWith(TopicPrefix, StringComparison.Ordinal) || topic.StartsWith(QueuePrefix, StringComparison.Ordinal);
     /// <summary>A destination that starts with this is an exchange: what matches is routed again there.</summary>
     public const string ExchangePrefix = "x:";
     private const int MaxBindings = 10_000;
@@ -37,9 +51,9 @@ public sealed class ExchangeRegistry
 
     internal void Declare(string name, ExchangeType type)
     {
-        if (!PartitionedTopic.IsValidName(name))
+        if (!IsValidName(name))
         {
-            throw new ArgumentException("Exchange names are 1-64 lower-case letters, digits, '-', '_' or '.', starting and ending with a letter or digit.", nameof(name));
+            throw new ArgumentException("Exchange names are 1-127 letters, digits, '-', '_' or '.'.", nameof(name));
         }
 
         if (!Enum.IsDefined(type))
@@ -59,6 +73,9 @@ public sealed class ExchangeRegistry
             Save();
         }
     }
+
+    private static bool IsValidName(string? name) =>
+        name is { Length: >= 1 and <= 127 } && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
 
     public ExchangeType? TypeOf(string name)
     {
@@ -82,13 +99,34 @@ public sealed class ExchangeRegistry
                 ExchangeType.Fanout => true,
                 ExchangeType.Topic => TopicMatcher.IsValidFilter(pattern),
                 ExchangeType.Headers => RoutingRule.IsHeadersPattern(pattern),
-                _ => TopicMatcher.IsValidTopicName(pattern),
+                ExchangeType.Words => !pattern.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)),
+                _ => pattern.Length == 0 || TopicMatcher.IsValidTopicName(pattern),
             };
             if (!valid) throw new ArgumentException("The binding pattern is not valid for this exchange.", nameof(pattern));
             if (_bindings.Any(b => b.To is null && b.Exchange == exchange && b.Queue == queue && b.Pattern == pattern)) return;
             if (_bindings.Count >= MaxBindings) throw new ArgumentException("Too many bindings.");
             _bindings.Add(new ExchangeBinding(exchange, queue, pattern, offset, null));
             Save();
+        }
+    }
+
+    /// <summary>Forgets the bindings to a queue (or <c>x:exchange</c>), including the closed ones.</summary>
+    internal void RemoveDestination(string destination)
+    {
+        lock (_gate)
+        {
+            if (_bindings.RemoveAll(b => b.Queue == destination) > 0) Save();
+        }
+    }
+
+    internal bool Remove(string name)
+    {
+        lock (_gate)
+        {
+            if (!_exchanges.Remove(name)) return false;
+            _bindings.RemoveAll(b => b.Exchange == name || b.Queue == ExchangePrefix + name);
+            Save();
+            return true;
         }
     }
 
@@ -141,6 +179,7 @@ public sealed class ExchangeRegistry
         var slash = topic.IndexOf('/', TopicPrefix.Length);
         if (slash < 0) return false;
         var exchange = topic[TopicPrefix.Length..slash];
+        if (exchange.IndexOf(';') is >= 0 and var mark) exchange = exchange[..mark]; // the priority of the message
         var routingKey = topic[(slash + 1)..];
         lock (_gate)
         {

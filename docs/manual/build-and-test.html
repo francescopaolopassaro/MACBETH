@@ -7,6 +7,7 @@
 <pre>dotnet build MACBETH.sln
 dotnet test MACBETH.sln</pre>
 <p>Test projects: <code>Macbeth.Storage.Tests</code> (log), <code>Macbeth.Delivery.Tests</code> (broker, queues, streams) and <code>Macbeth.Integration.Tests</code> (MQTT, HTTP API, login, secrets, platform, SDK, setup wizard).</p>
+<p>The PostgreSQL tests run only when <code>MACBETH_TEST_POSTGRES</code> is set (see <a href="databases.html">Databases</a>).</p>
 <h2>Rust</h2>
 <pre>cd rust
 cargo test</pre>

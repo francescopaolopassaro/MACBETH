@@ -118,6 +118,9 @@ pub(crate) fn commit_replicated(
         _ => return writeln!(out, "ERR usage"),
     };
     let Some(transaction) = open.take() else { return writeln!(out, "ERR no transaction") };
+    if cluster.partition_groups() > 0 && !transaction.partitioned.is_empty() {
+        return writeln!(out, "ERR with partition groups a transaction cannot publish to partitioned topics");
+    }
     if !cluster.is_leader() {
         return writeln!(out, "{}", cluster.not_leader().reply());
     }
@@ -193,6 +196,9 @@ pub(crate) fn apply_replicated(state: &State, f: &[&str], deliver: bool) -> io::
     drop(log);
     drop(topics);
     drop(coordinator);
+    for message in &messages {
+        state.feed(message)?;
+    }
     if deliver {
         messages.iter().for_each(|e| state.notify(&e.topic, &e.payload, 2));
     }
@@ -306,7 +312,9 @@ impl State {
         names.dedup();
         let open = self.open_topics(&names)?.ok_or_else(corrupt)?;
         let mut topics = open.iter().map(|(name, t)| (name.clone(), t.lock().unwrap())).collect();
-        apply(self, &mut coordinator, &mut self.log.lock().unwrap(), &text, &mut topics)?;
+        // What is applied only now still has to reach the queues of the routing rules.
+        let appended = apply(self, &mut coordinator, &mut self.log.lock().unwrap(), &text, &mut topics)?;
+        self.to_feed.lock().unwrap().extend(appended);
         fs::remove_file(&journal)
     }
 
@@ -398,6 +406,7 @@ impl State {
         drop(coordinator);
         for e in appended {
             self.notify(&e.topic, &e.payload, 2);
+            self.feed(&e)?;
         }
         Ok(Committed::Done { offsets, partitioned })
     }

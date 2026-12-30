@@ -5,13 +5,14 @@ description = "Rust client for the MACBETH server: publish, read, work queues, r
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 readme = "README.md"
 keywords = ["mqtt", "messaging", "iot", "broker", "queue"]
 categories = ["network-programming"]
 
 [dependencies]
-macbeth-core = { path = "../macbeth-core" }
+macbeth-core = { version = "0.1.0", path = "../macbeth-core" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 
 [features]

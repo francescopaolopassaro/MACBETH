@@ -49,6 +49,13 @@ public sealed record ClusterOptions
     public bool Join { get; init; }
 
     public TimeSpan CommitTimeout { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Replication groups of the partitions, each with a leader of its own; 0 (default) keeps every partition in the one
+    /// replicated log. The same on every node, and it cannot change once the cluster has data. With groups, a
+    /// transaction cannot publish to partitioned topics.
+    /// </summary>
+    public int PartitionGroups { get; init; }
 }
 
 /// <summary>
@@ -67,7 +74,11 @@ public sealed class ClusterNode : IDisposable
     private readonly object _gate = new();
     private readonly RaftNode _raft;
     private readonly FileRaftStorage _storage;
-    private readonly TcpListener _listener;
+    private readonly TcpListener? _listener; // the partition groups are reached through the listener of the node
+    private readonly ClusterNode? _meta; // set in a partition group
+    private readonly int _group;
+    private ClusterNode[] _groups = [];
+    private int _roundRobin;
     private readonly CancellationTokenSource _stop = new();
     private readonly Dictionary<string, (string Address, Channel<RaftMessage> Messages)> _peers = new(StringComparer.Ordinal);
     private readonly Dictionary<long, (long Term, TaskCompletionSource<Outcome> Answer)> _waiting = [];
@@ -87,13 +98,18 @@ public sealed class ClusterNode : IDisposable
     private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
     private bool _disposed;
 
-    private ClusterNode(MacbethBroker broker, ClusterOptions options)
+    private ClusterNode(MacbethBroker broker, ClusterOptions options, ClusterNode? parent, int group)
     {
         _broker = broker;
         _options = options;
-        var colon = options.Listen.LastIndexOf(':');
-        _listener = new TcpListener(IPAddress.Parse(options.Listen[..colon]), int.Parse(options.Listen[(colon + 1)..], CultureInfo.InvariantCulture));
-        _listener.Start();
+        (_meta, _group) = (parent, group);
+        if (parent is null)
+        {
+            var colon = options.Listen.LastIndexOf(':');
+            _listener = new TcpListener(IPAddress.Parse(options.Listen[..colon]), int.Parse(options.Listen[(colon + 1)..], CultureInfo.InvariantCulture));
+            _listener.Start();
+        }
+
         _directory = Path.Combine(broker.DataDirectory, "raft");
         _storage = new FileRaftStorage(_directory);
         if (MacbethBroker.ReadSnapshot(_directory) is var (meta, lines))
@@ -164,18 +180,166 @@ public sealed class ClusterNode : IDisposable
             throw new InvalidOperationException("Cluster mode needs an empty data directory.");
         }
 
-        var node = new ClusterNode(broker, options);
+        RecordGroups(broker.DataDirectory, options.PartitionGroups);
+        var node = new ClusterNode(broker, options, null, 0);
         broker.Cluster = node;
-        lock (node._gate)
+        node.Open();
+        node._groups = [.. Enumerable.Range(0, options.PartitionGroups)
+            .Select(g => new ClusterNode(broker.OpenShard(g), options with { PartitionGroups = 0 }, node, g))];
+        foreach (var group in node._groups)
         {
-            foreach (var (id, address) in options.Peers) node.Link(id, address);
-            node.LearnAddresses();
-            node.Apply();
+            group._broker.Cluster = group;
+            group.Open();
         }
 
         _ = Task.Run(node.AcceptLoopAsync);
-        _ = Task.Run(node.TickLoopAsync);
+        foreach (var one in node._groups.Append(node)) _ = Task.Run(one.TickLoopAsync);
+        foreach (var group in node._groups) _ = Task.Run(group.SuperviseLoopAsync);
         return node;
+    }
+
+    private void Open()
+    {
+        lock (_gate)
+        {
+            foreach (var (id, address) in _options.Peers) Link(id, address);
+            LearnAddresses();
+            Apply();
+        }
+    }
+
+    /// <summary>The number of groups decides where the records of a partition are: it is fixed with the first start.</summary>
+    private static void RecordGroups(string dataDirectory, int groups)
+    {
+        if (groups is < 0 or > MaxPartitionGroups) throw new ArgumentException($"A cluster has 0 to {MaxPartitionGroups} partition groups.");
+        var marker = Path.Combine(dataDirectory, "raft", "groups");
+        var had = File.Exists(marker) ? int.Parse(File.ReadAllText(marker), CultureInfo.InvariantCulture)
+            : File.Exists(Path.Combine(dataDirectory, "raft", "raft.log")) ? 0
+            : groups;
+        if (had != groups) throw new InvalidOperationException($"This data directory has {had} partition groups: that number cannot change.");
+        Directory.CreateDirectory(Path.Combine(dataDirectory, "raft"));
+        PartitionedTopic.WriteAtomic(marker, groups.ToString(CultureInfo.InvariantCulture));
+    }
+
+    // ---- partition groups ----
+
+    public const int MaxPartitionGroups = 64;
+
+    public int PartitionGroups => _groups.Length;
+
+    /// <summary>The group that replicates a partition: the same on every node, .NET or Rust.</summary>
+    public int GroupOf(string topic, int partition) => (int)(((long)PartitionedTopic.KeyHash(topic) + partition) % _groups.Length);
+
+    /// <summary>The node that takes the publishes of a partition, when known.</summary>
+    public string? PartitionLeader(string topic, int partition) => _groups.Length == 0 ? Leader : _groups[GroupOf(topic, partition)].Leader;
+
+    /// <summary>This node's copy of the partition; null until its first record arrives.</summary>
+    internal PartitionedTopic? Shard(string topic, int partition) =>
+        _groups[GroupOf(topic, partition)]._broker.GetPartitionedTopic(topic) is { } shard && partition < shard.PartitionCount ? shard : null;
+
+    /// <summary>Retention of the partitions held by the groups; each group's leader decides for it.</summary>
+    internal int RetainPartitions() => _groups.Sum(g => g._broker.ApplyRetention());
+
+    /// <summary>
+    /// Publishes to the group of the message's partition. A key decides the partition; without one, a partition this
+    /// node leads takes it, or, for a producer with sequence numbers, one that a retry finds again.
+    /// </summary>
+    internal PublishedMessage PublishPartitioned(string topic, int partitions, MessageEnvelope e, string? producerId, long sequence)
+    {
+        int partition;
+        if (e.Key is { } key)
+        {
+            partition = (int)(PartitionedTopic.KeyHash(key) % (uint)partitions);
+        }
+        else if (producerId is not null)
+        {
+            partition = (int)(PartitionedTopic.KeyHash(string.Create(CultureInfo.InvariantCulture, $"{producerId}/{sequence}")) % (uint)partitions);
+        }
+        else
+        {
+            var led = Enumerable.Range(0, partitions).Where(p => _groups[GroupOf(topic, p)].Role == RaftRole.Leader).ToList();
+            if (led.Count == 0) throw new NotLeaderException(PartitionLeader(topic, 0));
+            partition = led[(int)((uint)Interlocked.Increment(ref _roundRobin) % (uint)led.Count)];
+        }
+
+        var group = _groups[GroupOf(topic, partition)];
+        group.RequireLeader();
+        group.EnsureTopic(topic, partitions);
+        return (PublishedMessage)group.Execute(string.Create(CultureInfo.InvariantCulture,
+            $"PQ {partition} {producerId ?? "-"} {sequence} {e.TimestampMs} {Base64(topic)} {(e.Key is null ? "-" : "=" + Base64(e.Key))} {Convert.ToBase64String(e.Payload.Span)}"))!;
+    }
+
+    private static string Base64(string text) => Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
+
+    /// <summary>A group learns of a topic, or of its new partitions, from its own log: no order between logs matters.</summary>
+    private void EnsureTopic(string topic, int partitions)
+    {
+        var shard = _broker.GetPartitionedTopic(topic);
+        if (shard is null)
+        {
+            Execute(string.Create(CultureInfo.InvariantCulture, $"PC {topic} {partitions}"));
+        }
+        else if (shard.PartitionCount < partitions)
+        {
+            Execute(string.Create(CultureInfo.InvariantCulture, $"PG {topic} {partitions}"));
+        }
+    }
+
+    private string? AddressOf(string id)
+    {
+        lock (_gate)
+        {
+            var added = (_raft.Config?.Split(' ').Skip(2) ?? []).FirstOrDefault(p => p.StartsWith(id + "=", StringComparison.Ordinal));
+            return added?[(id.Length + 1)..] ?? _options.Peers.GetValueOrDefault(id);
+        }
+    }
+
+    /// <summary>The leader of a group gives it the members of the cluster, and hands over to the node meant to lead it.</summary>
+    private void Supervise()
+    {
+        if (Role != RaftRole.Leader) return;
+        var wanted = _meta!.Members;
+        var members = Members;
+        if (wanted.Except(members, StringComparer.Ordinal).FirstOrDefault() is { } missing)
+        {
+            if (_meta.AddressOf(missing) is { } address) AddNode(missing, address);
+        }
+        else if (members.Except(wanted, StringComparer.Ordinal).FirstOrDefault() is { } extra)
+        {
+            RemoveNode(extra);
+        }
+        else
+        {
+            // Spread over the nodes, so that each does part of the work.
+            var preferred = members[_group % members.Count];
+            lock (_gate)
+            {
+                if (!_disposed && preferred != _options.NodeId) Send(_raft.TransferLeadership(preferred));
+            }
+        }
+    }
+
+    private async Task SuperviseLoopAsync()
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(500));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_stop.Token).ConfigureAwait(false))
+            {
+                try
+                {
+                    Supervise();
+                }
+                catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or ArgumentException)
+                {
+                    // not the leader any more, or the node is not reachable: again later
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // stopping
+        }
     }
 
     private static bool Name(string name) => name.Length is >= 1 and <= 64 && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
@@ -255,6 +419,8 @@ public sealed class ClusterNode : IDisposable
     {
         var members = Members;
         if (!members.Contains(id, StringComparer.Ordinal) || members.Count < 2) throw new InvalidOperationException($"'{id}' is not a member, or the only one.");
+        // The groups of a removed leader elect another without it: the others must be a majority of what there was.
+        if (_groups.Length > 0 && members.Count < 3) throw new InvalidOperationException("With partition groups at least two nodes must remain.");
         Change(id, null, _options.CommitTimeout);
     }
 
@@ -311,6 +477,8 @@ public sealed class ClusterNode : IDisposable
 
         return string.Join(' ', new[] { "CF", string.Join(',', members) }.Concat(addresses));
     }
+
+    public string NodeId => _options.NodeId;
 
     public RaftRole Role
     {
@@ -589,7 +757,7 @@ public sealed class ClusterNode : IDisposable
             {
                 // Going on would leave this node different from the others: it leaves the cluster until restarted.
                 Console.Error.WriteLine($"cluster: stopping this node: {ex.Message}");
-                _ = Task.Run(Dispose);
+                _ = Task.Run((_meta ?? this).Dispose);
             }
         }
     }
@@ -631,7 +799,9 @@ public sealed class ClusterNode : IDisposable
                 stream = secure;
             }
 
-            await stream.WriteAsync(Encoding.UTF8.GetBytes($"HELLO {_options.NodeId} {_options.Token} dotnet\n"), timeout.Token).ConfigureAwait(false);
+            var groups = (_meta ?? this)._options.PartitionGroups;
+            var channel = groups == 0 ? string.Empty : string.Create(CultureInfo.InvariantCulture, $" {(_meta is null ? "-" : _group.ToString(CultureInfo.InvariantCulture))}/{groups}");
+            await stream.WriteAsync(Encoding.UTF8.GetBytes($"HELLO {_options.NodeId} {_options.Token} dotnet{channel}\n"), timeout.Token).ConfigureAwait(false);
             return (tcp, stream);
         }
         catch
@@ -716,7 +886,7 @@ public sealed class ClusterNode : IDisposable
         {
             try
             {
-                var tcp = await _listener.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false);
+                var tcp = await _listener!.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false);
                 _ = Task.Run(() => ReceiveAsync(tcp));
             }
             catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException)
@@ -771,9 +941,10 @@ public sealed class ClusterNode : IDisposable
                 }
             }
 
-            if ((await ReadLineAsync().ConfigureAwait(false)).Split(' ') is not ["HELLO", var from, var token, var implementation]
+            if ((await ReadLineAsync().ConfigureAwait(false)).Split(' ') is not ["HELLO", var from, var token, var implementation, .. var channel]
                 || !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(token), Encoding.UTF8.GetBytes(_options.Token))
-                || !Name(from)) // any node with the token (and the certificate): members change while the cluster runs
+                || !Name(from) // any node with the token (and the certificate): members change while the cluster runs
+                || Target(channel) is not { } target)
             {
                 return;
             }
@@ -785,7 +956,9 @@ public sealed class ClusterNode : IDisposable
             while (true)
             {
                 var message = await RaftWire.DecodeAsync(ReadLineAsync).ConfigureAwait(false);
-                Step((_, now) => Receive(from, message, now));
+                // A removed node is not told that it is gone: a group stops following it, and elects another leader.
+                if (target != this && message is Append or SnapshotChunk or TimeoutNow && !Members.Contains(from, StringComparer.Ordinal)) continue;
+                target.Step((_, now) => target.Receive(from, message, now));
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or SocketException or ObjectDisposedException
@@ -800,14 +973,28 @@ public sealed class ClusterNode : IDisposable
         }
     }
 
+    /// <summary>The log a connection is for: <c>g/n</c> names a partition group, <c>-/n</c> or nothing the main one.</summary>
+    private ClusterNode? Target(string[] words)
+    {
+        if (_groups.Length == 0) return words.Length == 0 ? this : null;
+        if (words.Length != 1 || words[0].Split('/') is not [var group, var count] || count != _groups.Length.ToString(CultureInfo.InvariantCulture))
+        {
+            Console.Error.WriteLine("cluster: refused a node with a different number of partition groups.");
+            return null;
+        }
+
+        return group == "-" ? this : int.TryParse(group, NumberStyles.None, CultureInfo.InvariantCulture, out var g) && g < _groups.Length ? _groups[g] : null;
+    }
+
     public void Dispose()
     {
+        foreach (var group in _groups) group.Dispose();
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
             _stop.Cancel();
-            _listener.Stop();
+            _listener?.Stop();
             foreach (var tcp in _incoming.Keys) tcp.Dispose();
             foreach (var (_, waiter) in _waiting) waiter.Answer.TrySetResult(new Outcome(Lost: true));
             _waiting.Clear();

@@ -35,7 +35,10 @@ impl State {
         }
         let mut topics = self.partitioned.lock().unwrap();
         if let Some(topic) = topics.get(name) {
-            return Ok(Some(Arc::clone(topic)));
+            let topic = Arc::clone(topic);
+            drop(topics);
+            self.attach_groups(name, &topic);
+            return Ok(Some(topic));
         }
         let dir = self.partitioned_dir.join(format!("t-{name}"));
         if !dir.join("partitions").exists() {
@@ -46,7 +49,16 @@ impl State {
         topic.set_segments(self.retention.segment_bytes, self.retention.segment_age_ms);
         let topic = Arc::new(Mutex::new(topic));
         topics.insert(name.to_string(), Arc::clone(&topic));
+        drop(topics);
+        self.attach_groups(name, &topic);
         Ok(Some(topic))
+    }
+
+    /// In a cluster with partition groups the records of a topic are read from them.
+    fn attach_groups(&self, name: &str, topic: &Mutex<PartitionedTopic>) {
+        if let Some(cluster) = self.cluster.get() {
+            cluster.attach(name, &mut topic.lock().unwrap());
+        }
     }
 
     /// The topic with at least that many partitions, as a snapshot says.
@@ -160,6 +172,20 @@ pub(crate) fn apply(state: &State, f: &[&str]) -> io::Result<String> {
             let grown = topic.lock().unwrap().grow(partitions);
             match grown {
                 Ok(n) => Ok(format!("OK {n}")),
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(format!("ERR {e}")),
+                Err(e) => Err(e),
+            }
+        }
+        // A partition group: the partition was chosen by the leader.
+        ["PQ", partition, producer, sequence, ts, topic, key, payload] => {
+            let envelope = crate::cluster::decode_envelope(ts, topic, key, payload).ok_or_else(bad)?;
+            let partition = partition.parse().map_err(|_| bad())?;
+            let sequence: u64 = sequence.parse().map_err(|_| bad())?;
+            let Some(topic) = state.partitioned(&envelope.topic)? else { return Ok("ERR no such topic".to_string()) };
+            let published = topic.lock().unwrap().publish_to(partition, &envelope, (producer != "-").then_some((producer, sequence)));
+            match published {
+                Ok(Published::Stored { partition, offset }) => Ok(format!("OK {partition} {offset}")),
+                Ok(Published::Duplicate { partition, offset }) => Ok(format!("DUP {partition} {offset}")),
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(format!("ERR {e}")),
                 Err(e) => Err(e),
             }

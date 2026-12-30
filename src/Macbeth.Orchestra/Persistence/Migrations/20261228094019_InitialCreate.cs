@@ -11,18 +11,15 @@ namespace Macbeth.Orchestra.Persistence.Migrations
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.CreateTable(
-                name: "macbeth_secrets",
-                columns: table => new
-                {
-                    Name = table.Column<string>(type: "character varying(128)", maxLength: 128, nullable: false),
-                    Value = table.Column<string>(type: "text", nullable: false),
-                    UpdatedAt = table.Column<DateTimeOffset>(type: "timestamp with time zone", nullable: false)
-                },
-                constraints: table =>
-                {
-                    table.PrimaryKey("PK_macbeth_secrets", x => x.Name);
-                });
+            // Plain SQL so that it does not matter who made the table first: the Rust server creates the same one.
+            migrationBuilder.Sql(
+                """
+                CREATE TABLE IF NOT EXISTS macbeth_secrets (
+                    "Name" character varying(128) NOT NULL,
+                    "Value" text NOT NULL,
+                    "UpdatedAt" timestamp with time zone NOT NULL,
+                    CONSTRAINT "PK_macbeth_secrets" PRIMARY KEY ("Name"));
+                """);
         }
 
         /// <inheritdoc />

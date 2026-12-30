@@ -113,6 +113,23 @@ public sealed partial class PartitionedTopic : IDisposable
     /// <summary>Group membership is the leader's alone.</summary>
     private void RequireLeader() => Owner?.Cluster?.RequireLeader();
 
+    /// <summary>Set when the records are not here but in the partition groups of the cluster.</summary>
+    private Replication.ClusterNode? Groups => Owner?.Cluster is { PartitionGroups: > 0 } cluster ? cluster : null;
+
+    private IReadOnlyList<LogRecord> Records(int partition, long fromOffset, int maxCount)
+    {
+        var log = Partition(partition);
+        return Groups is { } groups ? groups.Shard(Name, partition)?.Read(partition, fromOffset, maxCount) ?? [] : log.Read(fromOffset, maxCount);
+    }
+
+    private (long Start, long End) Bounds(int partition)
+    {
+        var log = Partition(partition);
+        if (Groups is not { } groups) return (log.StartOffset, log.NextOffset);
+        if (groups.Shard(Name, partition) is not { } shard) return (0, 0);
+        lock (shard._gate) return (shard._partitions[partition].StartOffset, shard._partitions[partition].NextOffset);
+    }
+
     public int PartitionCount => _partitions.Length;
 
     /// <summary>Lower-case letters, digits, '-', '_', '.', 1 to 64, starting and ending with a letter or digit.
@@ -137,7 +154,7 @@ public sealed partial class PartitionedTopic : IDisposable
     {
         lock (_gate)
         {
-            return Partition(partition).NextOffset;
+            return Bounds(partition).End;
         }
     }
 
@@ -153,8 +170,24 @@ public sealed partial class PartitionedTopic : IDisposable
                 ArgumentOutOfRangeException.ThrowIfNegative(sequence);
             }
 
-            return Owner.ReplicatePublish(Name, envelope, producerId, sequence);
+            return Groups is { } groups
+                ? groups.PublishPartitioned(Name, _partitions.Length, envelope, producerId, sequence)
+                : Owner.ReplicatePublish(Name, envelope, producerId, sequence);
         }
+
+        return Store(null, envelope, producerId, sequence);
+    }
+
+    /// <summary>Appends to a partition chosen by whoever proposed the command, on this node only.</summary>
+    internal PublishedMessage PublishTo(int partition, MessageEnvelope envelope, string? producerId, long sequence)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(partition);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(partition, _partitions.Length);
+        return Store(partition, envelope, producerId, sequence);
+    }
+
+    private PublishedMessage Store(int? chosen, MessageEnvelope envelope, string? producerId, long sequence)
+    {
 
         lock (_gate)
         {
@@ -175,7 +208,7 @@ public sealed partial class PartitionedTopic : IDisposable
                 }
             }
 
-            var partition = PartitionFor(envelope);
+            var partition = chosen ?? PartitionFor(envelope);
             var offset = _partitions[partition].NextOffset;
             if (producerId is not null)
             {
@@ -206,7 +239,7 @@ public sealed partial class PartitionedTopic : IDisposable
     {
         lock (_gate)
         {
-            return Partition(partition).Read(fromOffset, maxCount);
+            return Records(partition, fromOffset, maxCount);
         }
     }
 
@@ -295,7 +328,7 @@ public sealed partial class PartitionedTopic : IDisposable
                 }
 
                 var partition = assigned[i];
-                result.AddRange(_partitions[partition].Read(state.Offsets[partition], share).Select(r => new PartitionMessage(partition, r)));
+                result.AddRange(Records(partition, state.Offsets[partition], share).Select(r => new PartitionMessage(partition, r)));
             }
 
             return result;
@@ -338,7 +371,7 @@ public sealed partial class PartitionedTopic : IDisposable
 
     internal void CheckCommit(string group, string member, long generation, int partition, long nextOffset)
     {
-        var end = Partition(partition).NextOffset;
+        var end = Bounds(partition).End;
         var state = Alive(group, member);
         if (state.Generation != generation)
         {
@@ -375,7 +408,11 @@ public sealed partial class PartitionedTopic : IDisposable
         lock (_gate)
         {
             _groups.TryGetValue(group, out var state);
-            return _partitions.Select((log, p) => Math.Max(0, log.NextOffset - Math.Max(state?.Offsets[p] ?? 0, log.StartOffset))).Sum();
+            return Enumerable.Range(0, _partitions.Length).Sum(p =>
+            {
+                var (start, end) = Bounds(p);
+                return Math.Max(0, end - Math.Max(state?.Offsets[p] ?? 0, start));
+            });
         }
     }
 
@@ -557,7 +594,7 @@ public sealed partial class PartitionedTopic : IDisposable
         lock (_gate)
         {
             if (!_groups.TryGetValue(group, out var state) || state.Generation != generation || !state.Members.ContainsKey(member)) return true;
-            return Assignment(state, member).Partitions.Any(p => _partitions[p].NextOffset > state.Offsets[p]);
+            return Assignment(state, member).Partitions.Any(p => Bounds(p).End > state.Offsets[p]);
         }
     }
 

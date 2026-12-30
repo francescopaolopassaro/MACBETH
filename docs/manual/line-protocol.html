@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Line protocol - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Line protocol: the same on both servers</h1>
+<p>One command per line over TCP, replies starting with <code>OK</code> or <code>ERR</code>, lists ending with <code>END</code>. Payloads travel as base64. The Rust server <code>macbeth-server</code> and the .NET server speak it, so <code>MacbethRustClient</code> (.NET) and the Rust client work with both.</p>
+<h2>Turn it on</h2>
+<p>Rust: it is on, on port 1884 (<code>--port</code>). .NET: off until you set a port.</p>
+<pre>Macbeth__Line__Port=1884
+Macbeth__Line__IpAddress=127.0.0.1          # the default
+Macbeth__Line__Token=at-least-16-characters # needed to listen on the network
+# TLS: Macbeth__Line__Tls__CertificatePath (PFX), CertificatePassword; AuthorityPath requires client certificates</pre>
+<p>The server refuses to listen on the network without a token or client certificates, unless <code>Macbeth:Line:AllowAnonymous</code> is set. The token gives full access: there are no per-topic permissions on this port.</p>
+<p>In code: <code>await using var server = new LineServer(broker, new LineServerOptions { Port = 1884 }); server.Start();</code> (package <code>Macbeth.Protocol.Line</code>).</p>
+<h2>Commands</h2>
+<table>
+<tr><th>Need</th><th>Commands</th></tr>
+<tr><td>Main log</td><td><code>PUB topic b64</code>, <code>READ from max</code>, <code>READ AT ms max</code>, <code>BULK topic count</code></td></tr>
+<tr><td>Work queues</td><td><code>QCREATE queue deliveries leaseMs [dead-letter-topic] [ttl=ms] [max=n]</code>, <code>QPUB queue topic b64 [priority]</code>, <code>QDEQ queue max [waitMs]</code>, <code>QACK</code>, <code>QNACK queue token [delayMs]</code>, <code>QSTATS</code>, <code>QREPLAY</code></td></tr>
+<tr><td>Exchanges</td><td><code>XDECLARE name type</code>, <code>XBIND exchange queue pattern</code>, <code>XUNBIND</code>, <code>XPUB exchange key b64</code></td></tr>
+<tr><td>Partitions</td><td><code>PCREATE</code>, <code>PPUB</code>, <code>PJOIN</code>, <code>PBEAT</code>, <code>PLEAVE</code>, <code>PPOLL</code>, <code>PCOMMIT</code>, <code>PLAG</code>, <code>PGROW</code>, <code>PCOMPACT</code></td></tr>
+<tr><td>Transactions</td><td><code>TBEGIN</code>, <code>TPUB</code>, <code>TPPUB</code>, <code>TOFFSET</code>, <code>TCOMMIT [producer sequence]</code>, <code>TABORT</code></td></tr>
+<tr><td>Consumer groups of the main log</td><td><code>GREAD group max</code>, <code>GCOMMIT group next</code>, <code>GLAG</code>, <code>GROUPS</code></td></tr>
+<tr><td>Services</td><td><code>DEDUP key ttlMs</code>, <code>PRESENCE SET|GET|LIST|CLEAR</code>, <code>RATE perSecond burst</code>, <code>PING</code></td></tr>
+<tr><td>Cluster</td><td><code>CLUSTER</code>, <code>CLUSTER MEMBERS|ADD|REMOVE|PARTITIONS</code></td></tr>
+</table>
+<h2>Where the two servers differ</h2>
+<ul>
+<li>Offsets of queued messages: .NET queues are cursors over the main log, so <code>QPUB</code> returns a main-log offset and what an exchange routes also appears in <code>READ</code>; what <code>QPUB</code> puts in a queue does not, on either server. Rust queues are stores of their own.</li>
+<li><code>RETAIN BYTES &lt;n&gt;</code>, <code>RETAIN AGE &lt;ms&gt;</code> and <code>COMPACT</code> work on both, not on a cluster node. <code>QDEQ &lt;queue&gt; &lt;max&gt; [wait ms] [lease ms]</code> takes an optional lease length on both.</li>
+<li><code>XPUB</code> with a priority other than 0 is refused by the .NET server.</li>
+<li>Error texts are the same for the common cases, not for every case.</li>
+<li><code>DEDUP</code>, <code>PRESENCE</code> and <code>RATE</code> are in memory, per node.</li>
+</ul>
+<h2>Tested</h2>
+<p>A test sends the same lines (about 95 replies: log, groups, queues, exchanges, partitions, transactions, services, bulk) to both servers and requires the same answers, apart from lease tokens, times and offsets. The .NET client is also run against the .NET server with a token, and against a three-node .NET cluster. TLS on the .NET line port has no test yet.</p>
+</main></body>
+</html>

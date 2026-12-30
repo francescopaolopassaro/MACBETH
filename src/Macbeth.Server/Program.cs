@@ -1,4 +1,5 @@
 using Macbeth.Orchestra;
+using Macbeth.Orchestra.Auth;
 using Macbeth.Orchestra.Secrets;
 using Macbeth.Orchestra.Setup;
 using Macbeth.Core.Security;
@@ -8,6 +9,7 @@ using Macbeth.Delivery.Replication;
 using System.Security.Cryptography.X509Certificates;
 using Macbeth.Protocol.Mqtt;
 using Macbeth.Server;
+using Macbeth.State.Postgres;
 using Macbeth.State.Redis;
 using Macbeth.Storage.Log;
 using StackExchange.Redis;
@@ -50,33 +52,28 @@ if (setup is null)
     Console.WriteLine("No setup file found: running with in-memory storage (development). Run 'Macbeth.Server --setup' for production.");
 }
 
-ISecretStore secrets;
 if (provider == SecretStoreFactory.Postgres)
 {
-    var postgres = new PostgresSecretStore(connectionString);
-    await postgres.MigrateAsync();
-    secrets = SecretStoreFactory.Create(provider, connectionString, SetupStore.LoadMasterKey(dataDirectory, create: false));
-}
-else if (provider == SecretStoreFactory.Redis && string.IsNullOrWhiteSpace(config.GetConnectionString("redis")))
-{
-    secrets = SecretStoreFactory.Create(provider, connectionString, SetupStore.LoadMasterKey(dataDirectory, create: false));
-}
-else
-{
-    secrets = new InMemorySecretStore();
+    await new PostgresSecretStore(connectionString).MigrateAsync();
 }
 
+var secrets = SecretStoreFactory.ForSetup(provider, connectionString, () => SetupStore.LoadMasterKey(dataDirectory, create: false));
 builder.Services.AddSingleton(secrets);
+// Accounts live in the secret store; the first one is admin/admin, which must be changed before anything else.
+builder.Services.AddSingleton(new LocalUserService(secrets));
+builder.Services.AddSingleton(new SessionStore());
 builder.Services.AddSingleton<Macbeth.Orchestra.Platform.ICommandRunner>(new Macbeth.Orchestra.Platform.ProcessCommandRunner());
 var clustered = !string.IsNullOrWhiteSpace(config["Macbeth:Cluster:NodeId"]);
+var acl = new TopicAcl();
 builder.Services.AddSingleton(_ => new MacbethBroker(dataDirectory, new BrokerOptions
 {
     RetentionMaxBytes = retentionBytes,
     RetentionMaxAge = retentionDays > 0 ? TimeSpan.FromDays(retentionDays) : null,
     LogOptions = logOptions,
     Replicated = clustered,
+    Acl = acl,
 }));
-builder.Services.AddSingleton(new TopicAcl());
+builder.Services.AddSingleton(acl);
 
 // Orchestra API keys. Priority: configured admin key, then the key saved by the wizard, then a generated key printed once.
 var apiKeys = new ApiKeyStore();
@@ -131,13 +128,52 @@ builder.Services.AddSingleton(sp => new MqttServer(sp.GetRequiredService<Macbeth
     SessionExpiry = config.GetValue("Macbeth:Mqtt:SessionExpiryHours", 0d) is > 0 and var hours ? TimeSpan.FromHours(hours) : null,
 }));
 builder.Services.AddHostedService<MqttHostedService>();
+
+// AMQP 0-9-1 for RabbitMQ clients (Macbeth:Amqp:Port, usually 5672; off by default). In a cluster, Macbeth:Amqp:Peers:<node>=host:port says where the others serve.
+if (config.GetValue("Macbeth:Amqp:Port", 0) is > 0 and var amqpPort)
+{
+    var amqpPfx = config["Macbeth:Amqp:Tls:CertificatePath"];
+    var amqpOptions = new Macbeth.Protocol.Amqp.AmqpServerOptions
+    {
+        Port = amqpPort,
+        IpAddress = config["Macbeth:Amqp:IpAddress"] ?? "127.0.0.1",
+        Users = config.GetSection("Macbeth:Amqp:Users").GetChildren().ToDictionary(s => s.Key, s => s.Value ?? string.Empty, StringComparer.Ordinal),
+        Certificate = string.IsNullOrWhiteSpace(amqpPfx) ? null : X509CertificateLoader.LoadPkcs12FromFile(amqpPfx, config["Macbeth:Amqp:Tls:CertificatePassword"]),
+        AllowAnonymous = config.GetValue("Macbeth:Amqp:AllowAnonymous", false),
+        Peers = config.GetSection("Macbeth:Amqp:Peers").GetChildren().ToDictionary(s => s.Key, s => s.Value ?? string.Empty, StringComparer.Ordinal),
+    };
+    builder.Services.AddSingleton(sp => new Macbeth.Protocol.Amqp.AmqpServer(sp.GetRequiredService<MacbethBroker>(), amqpOptions));
+    builder.Services.AddHostedService<AmqpHostedService>();
+}
+
+// The line protocol of the Rust server (Macbeth:Line:Port; off by default).
+if (config.GetValue("Macbeth:Line:Port", 0) is > 0 and var linePort)
+{
+    var linePfx = config["Macbeth:Line:Tls:CertificatePath"];
+    var lineAuthority = config["Macbeth:Line:Tls:AuthorityPath"];
+    var lineOptions = new Macbeth.Protocol.Line.LineServerOptions
+    {
+        Port = linePort,
+        IpAddress = config["Macbeth:Line:IpAddress"] ?? "127.0.0.1",
+        Token = config["Macbeth:Line:Token"] is { Length: > 0 } lineToken ? lineToken : null,
+        Certificate = string.IsNullOrWhiteSpace(linePfx) ? null : X509CertificateLoader.LoadPkcs12FromFile(linePfx, config["Macbeth:Line:Tls:CertificatePassword"]),
+        ClientAuthority = string.IsNullOrWhiteSpace(lineAuthority) ? null : X509CertificateLoader.LoadCertificateFromFile(lineAuthority),
+        AllowAnonymous = config.GetValue("Macbeth:Line:AllowAnonymous", false),
+    };
+    builder.Services.AddSingleton(sp => new Macbeth.Protocol.Line.LineServer(sp.GetRequiredService<MacbethBroker>(), lineOptions));
+    builder.Services.AddHostedService<LineHostedService>();
+}
+
 builder.Services.AddHostedService<MaintenanceService>();
 
-// State services: Redis when a Redis connection is configured or chosen by the wizard, otherwise in-process memory.
+// State services: in Redis or PostgreSQL when a connection is configured or chosen by the wizard, otherwise in process memory.
+// A configured connection wins over the database of the wizard; with both configured, Redis is used.
 var redis = config.GetConnectionString("redis");
-if (string.IsNullOrWhiteSpace(redis) && provider == SecretStoreFactory.Redis)
+var postgres = config.GetConnectionString("postgres");
+if (string.IsNullOrWhiteSpace(redis) && string.IsNullOrWhiteSpace(postgres))
 {
-    redis = connectionString;
+    redis = provider == SecretStoreFactory.Redis ? connectionString : null;
+    postgres = provider == SecretStoreFactory.Postgres ? connectionString : null;
 }
 
 if (!string.IsNullOrWhiteSpace(redis))
@@ -148,6 +184,16 @@ if (!string.IsNullOrWhiteSpace(redis))
     builder.Services.AddSingleton<IDeduplicationStore>(sp => sp.GetRequiredService<RedisStateStore>());
     builder.Services.AddSingleton<IRateLimiter>(sp => sp.GetRequiredService<RedisStateStore>());
     builder.Services.AddSingleton<IDeviceShadowStore>(sp => sp.GetRequiredService<RedisStateStore>());
+}
+else if (!string.IsNullOrWhiteSpace(postgres))
+{
+    var state = new PostgresStateStore(postgres);
+    await state.EnsureSchemaAsync();
+    builder.Services.AddSingleton(state);
+    builder.Services.AddSingleton<IPresenceStore>(state);
+    builder.Services.AddSingleton<IDeduplicationStore>(state);
+    builder.Services.AddSingleton<IRateLimiter>(state);
+    builder.Services.AddSingleton<IDeviceShadowStore>(state);
 }
 else
 {
@@ -163,6 +209,9 @@ var app = builder.Build();
 app.MapGet("/", () => Results.Ok(new { name = "MACBETH", description = "MQTT And Cloud Broker for Event Transport Handling" }));
 app.MapMacbethOrchestra();
 app.MapMacbethState();
+app.MapMacbethAuth();
+app.MapMacbethUi();
+await app.Services.GetRequiredService<LocalUserService>().EnsureDefaultAdminAsync();
 
 // Make sure the broker is closed cleanly when the host stops.
 var broker = app.Services.GetRequiredService<MacbethBroker>();
@@ -191,11 +240,18 @@ if (!string.IsNullOrWhiteSpace(nodeId))
         Tls = tls,
         SnapshotEntries = long.TryParse(config["Macbeth:Cluster:SnapshotEntries"], out var every) && every > 0 ? every : 10_000,
         Join = bool.TryParse(config["Macbeth:Cluster:Join"], out var join) && join,
+        PartitionGroups = int.TryParse(config["Macbeth:Cluster:PartitionGroups"], out var groups) ? groups : 0,
     });
     app.Lifetime.ApplicationStopping.Register(node.Dispose);
     app.MapGet("/cluster", (HttpRequest request) => apiKeys.TryValidate(request.Headers["X-Api-Key"].FirstOrDefault(), out _)
         ? Results.Ok(new { node = nodeId, role = node.Role.ToString(), term = node.Term, leader = node.Leader, members = node.Members })
         : Results.Unauthorized());
+
+    // Which node takes the publishes of each partition.
+    app.MapGet("/cluster/partitions/{topic}", (HttpRequest request, string topic) =>
+        !apiKeys.TryValidate(request.Headers["X-Api-Key"].FirstOrDefault(), out _) ? Results.Unauthorized()
+        : broker.GetPartitionedTopic(topic) is not { } found ? Results.NotFound()
+        : Results.Ok(Enumerable.Range(0, found.PartitionCount).Select(p => new { partition = p, leader = node.PartitionLeader(topic, p) })));
 
     // Changing the members takes an admin key.
     IResult Change(HttpRequest request, Action change)

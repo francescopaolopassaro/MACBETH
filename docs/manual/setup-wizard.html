@@ -3,12 +3,12 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Setup wizard - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
 <body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
 <h1>Setup wizard</h1>
-<p>Run the wizard with <code>--setup</code>. It asks for the database, tests the connection, applies the database migrations, creates the first admin API key and saves the setup file.</p>
+<p>Both servers have it: run either with <code>--setup</code>. It asks for the database, tests the connection, creates the first admin API key and saves the setup file, which the other server reads too. The tables are created when first needed. See <a href="databases.html">Databases</a>.</p>
 <h2>Database choices</h2>
 <table>
 <tr><th>Choice</th><th>Use</th></tr>
 <tr><td><code>1) memory</code></td><td>Development only. Data is lost on restart.</td></tr>
-<tr><td><code>2) postgres</code></td><td>Recommended for production. The schema is managed with EF Core migrations.</td></tr>
+<tr><td><code>2) postgres</code></td><td>State and secrets in PostgreSQL. Recommended for production.</td></tr>
 <tr><td><code>3) redis</code></td><td>Secrets and state in Redis.</td></tr>
 </table>
 <h2>Files it writes</h2>
@@ -18,7 +18,7 @@
 <tr><td><code>master.key</code></td><td>The master key, created only when no key is set in the environment.</td></tr>
 </table>
 <h2>Master key</h2>
-<p>The master key comes from the environment variable <code>MACBETH_MASTER_KEY</code> (base64 of 32 bytes), or from <code>master.key</code> in the data directory. For production, set the variable from a secret manager and keep the file out of backups and images.</p>
+<p>The master key comes from the environment variable <code>MACBETH_MASTER_KEY</code> (base64 of 32 bytes), or from <code>master.key</code> in the data directory (on the Rust server: beside the setup file, which is <code>&lt;data&gt;.setup.json</code> unless <code>--setup-file</code> says otherwise). For production, set the variable from a secret manager and keep the file out of backups and images.</p>
 <p class="note">The admin key printed by the wizard is shown only once. Store it at once.</p>
 </main></body>
 </html>

@@ -21,6 +21,6 @@ PING                        -&gt; PONG</pre>
 <h2>Run it</h2>
 <pre>cargo run -p macbeth-server -- --data ./data --bind 127.0.0.1 --port 1884</pre>
 <h2>Limits</h2>
-<p class="note">Parity with .NET: tenant scoping is in place. Not yet in Rust: the SDK client, bulk publish (<code>PublishManyAsync</code>), the state services and the MQTT server. The Rust server has no MQTT, authentication or TLS yet. It is a first slice. Linux has not yet been tested on this machine.</p>
+<p class="note">The server has MQTT, AMQP, the HTTP API, authentication, TLS and clustering; what still differs from .NET is listed in <a href="http.html">HTTP API</a>. Linux has not yet been tested on this machine.</p>
 </main></body>
 </html>

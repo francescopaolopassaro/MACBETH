@@ -33,6 +33,11 @@ public sealed class Transaction
     public Transaction Publish(MessageEnvelope envelope)
     {
         ArgumentNullException.ThrowIfNull(envelope);
+        if (envelope.Topic.StartsWith(ExchangeRegistry.QueuePrefix, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Topics starting with '$q/' belong to the queues.", nameof(envelope));
+        }
+
         Count(envelope.Payload.Length);
         Messages.Add(envelope);
         return this;

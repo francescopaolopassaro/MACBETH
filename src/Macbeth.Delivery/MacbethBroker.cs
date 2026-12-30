@@ -9,6 +9,9 @@ namespace Macbeth.Delivery;
 /// <summary>Broker configuration.</summary>
 public sealed record BrokerOptions
 {
+    /// <summary>Topic permissions whose changes made through the broker are kept and replicated.</summary>
+    public Macbeth.Core.Security.TopicAcl? Acl { get; init; }
+
     public PartitionLogOptions LogOptions { get; init; } = new();
 
     /// <summary>
@@ -61,6 +64,7 @@ public sealed partial class MacbethBroker : IDisposable
             _options = _options with { LogOptions = _options.LogOptions with { FlushOnAppend = false } };
         }
 
+        OpenAcl();
         _log = new PartitionLog(Path.Combine(_dataDirectory, "log"), _options.LogOptions);
         Exchanges = new ExchangeRegistry(Path.Combine(_dataDirectory, "exchanges.json"));
         _retained = new RetainedStore(Path.Combine(_dataDirectory, "retained.log"));
@@ -76,6 +80,16 @@ public sealed partial class MacbethBroker : IDisposable
     public Replication.ClusterNode? Cluster { get; internal set; }
 
     internal bool Replicated => _options.Replicated;
+
+    private readonly List<MacbethBroker> _shards = [];
+
+    /// <summary>The broker that holds the partitions of one partition group; closed with this one.</summary>
+    internal MacbethBroker OpenShard(int group)
+    {
+        var shard = new MacbethBroker(Path.Combine(_dataDirectory, "groups", "g" + group.ToString(CultureInfo.InvariantCulture)), _options);
+        lock (_gate) _shards.Add(shard);
+        return shard;
+    }
 
     /// <summary>A committed message of the replicated log.</summary>
     internal long ApplyReplicated(MessageEnvelope envelope)
@@ -142,9 +156,91 @@ public sealed partial class MacbethBroker : IDisposable
         }
     }
 
-    /// <summary>Publishes to an exchange and returns how many queues receive the message. With none, nothing is stored.</summary>
-    public int PublishToExchange(string exchange, string routingKey, ReadOnlyMemory<byte> payload, string? key = null)
+    /// <summary>The queues that a message with this routing key would reach now.</summary>
+    public IReadOnlyList<string> RouteExchange(string exchange, string routingKey)
     {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            return Exchanges.Route(exchange, routingKey);
+        }
+    }
+
+    /// <summary>Removes a queue, its messages, its dead letters and its bindings. False when there is no such queue.</summary>
+    public bool DeleteQueue(string name)
+    {
+        if (Replicator is not null) return Replicate<bool>("queue.delete", name);
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            if (!_queues.Remove(name, out var queue)) return false;
+            queue.Dispose();
+            if (_deadLetterLogs.Remove(name, out var deadLetters)) deadLetters.Dispose();
+            Exchanges.RemoveDestination(name);
+            SaveDefinitions();
+            var directory = Path.Combine(_dataDirectory, "queues", name);
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+            return true;
+        }
+    }
+
+    /// <summary>Removes an exchange and every binding from or to it.</summary>
+    public bool DeleteExchange(string name)
+    {
+        if (Replicator is not null) return Replicate<bool>("exchange.delete", name);
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            return Exchanges.Remove(name);
+        }
+    }
+
+    /// <summary>
+    /// The dead letters of a queue that were not replayed or dropped yet, oldest first. Whoever forwards them sends
+    /// them on and then calls <see cref="DropDeadLetters"/>: a failure in between sends them again.
+    /// </summary>
+    public IReadOnlyList<(long Offset, MessageEnvelope Envelope, int Priority)> PeekDeadLetters(string queue, int maxCount = 100)
+    {
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            if (!_deadLetterLogs.TryGetValue(queue, out var dlq)) throw new KeyNotFoundException($"Queue '{queue}' does not exist.");
+            var target = _queues[queue];
+            return dlq.Read(ReplayedUnlocked(queue), maxCount).Select(r => (r.Offset, r.Envelope, target.DeadPriority(r.Offset))).ToList();
+        }
+    }
+
+    /// <summary>The dead letters up to this offset are not returned or replayed again.</summary>
+    public void DropDeadLetters(string queue, long throughOffset)
+    {
+        if (Replicator is not null)
+        {
+            Replicate<bool>("queue.deadletters.drop", queue, Number(throughOffset));
+            return;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            if (!_deadLetterLogs.ContainsKey(queue)) throw new KeyNotFoundException($"Queue '{queue}' does not exist.");
+            if (throughOffset + 1 > ReplayedUnlocked(queue))
+            {
+                File.WriteAllText(Path.Combine(_dataDirectory, "queues", queue, "dlq.replay"), (throughOffset + 1).ToString(CultureInfo.InvariantCulture));
+            }
+        }
+    }
+
+    private long ReplayedUnlocked(string queue)
+    {
+        var path = Path.Combine(_dataDirectory, "queues", queue, "dlq.replay");
+        return File.Exists(path) ? long.Parse(File.ReadAllText(path).Trim(), NumberStyles.None, CultureInfo.InvariantCulture) : 0;
+    }
+
+    /// <summary>Publishes to an exchange and returns how many queues receive the message. With none, nothing is stored.</summary>
+    public int PublishToExchange(string exchange, string routingKey, ReadOnlyMemory<byte> payload, string? key = null, int priority = 0)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(priority);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(priority, 9);
         if (routingKey is null || !TopicMatcher.IsValidTopicName(routingKey))
         {
             throw new ArgumentException("A routing key is a topic name without wildcards.", nameof(routingKey));
@@ -152,7 +248,7 @@ public sealed partial class MacbethBroker : IDisposable
 
         if (Replicator is not null)
         {
-            return Replicate<int>("exchange.publish", exchange, routingKey, Convert.ToBase64String(payload.Span), key);
+            return Replicate<int>("exchange.publish", exchange, routingKey, Convert.ToBase64String(payload.Span), key, Number(priority));
         }
 
         lock (_gate)
@@ -161,7 +257,8 @@ public sealed partial class MacbethBroker : IDisposable
             var queues = Exchanges.Route(exchange, routingKey);
             if (queues.Count > 0)
             {
-                _log.Append(new MessageEnvelope($"{ExchangeRegistry.TopicPrefix}{exchange}/{routingKey}", payload, Replicating.Now, key));
+                var marked = priority == 0 ? exchange : $"{exchange};{priority}";
+                _log.Append(new MessageEnvelope($"{ExchangeRegistry.TopicPrefix}{marked}/{routingKey}", payload, Replicating.Now, key));
             }
 
             return queues.Count;
@@ -181,9 +278,9 @@ public sealed partial class MacbethBroker : IDisposable
     public long Publish(MessageEnvelope envelope, bool retain = false)
     {
         ArgumentNullException.ThrowIfNull(envelope);
-        if (envelope.Topic.StartsWith(ExchangeRegistry.TopicPrefix, StringComparison.Ordinal))
+        if (ExchangeRegistry.IsReserved(envelope.Topic))
         {
-            throw new ArgumentException("Topics starting with '$x/' belong to the exchanges: use PublishToExchange.", nameof(envelope));
+            throw new ArgumentException("Topics starting with '$x/' or '$q/' belong to the exchanges and the queues: use PublishToExchange.", nameof(envelope));
         }
 
         // Cluster mode: the leader replicates it (a follower throws NotLeaderException); it is appended and
@@ -218,6 +315,50 @@ public sealed partial class MacbethBroker : IDisposable
         _log.WaitDurable(offset);
         MessagePublished?.Invoke(envelope);
         return offset;
+    }
+
+    /// <summary>Publishes several messages with one flush to disk; returns the offsets of the first and the last.</summary>
+    public (long First, long Last) PublishBatch(IReadOnlyList<MessageEnvelope> envelopes)
+    {
+        ArgumentNullException.ThrowIfNull(envelopes);
+        ArgumentOutOfRangeException.ThrowIfZero(envelopes.Count);
+        if (envelopes.Any(e => ExchangeRegistry.IsReserved(e.Topic)))
+        {
+            throw new ArgumentException("Topics starting with '$x/' belong to the exchanges.", nameof(envelopes));
+        }
+
+        if (Cluster is not null)
+        {
+            var replicated = envelopes.Select(e => Publish(e)).ToList();
+            return (replicated[0], replicated[^1]);
+        }
+
+        long first = -1, last = -1;
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            foreach (var envelope in envelopes)
+            {
+                last = _log.AppendBuffered(envelope);
+                if (first < 0) first = last;
+            }
+        }
+
+        _log.WaitDurable(last);
+        foreach (var envelope in envelopes) MessagePublished?.Invoke(envelope);
+        return (first, last);
+    }
+
+    /// <summary>Dead letters of a queue not put back yet.</summary>
+    public long DeadLetterCount(string queue)
+    {
+        lock (_gate)
+        {
+            if (!_deadLetterLogs.TryGetValue(queue, out var dlq)) throw new KeyNotFoundException($"Queue '{queue}' does not exist.");
+            var cursor = Path.Combine(_dataDirectory, "queues", queue, "dlq.replay");
+            var replayed = File.Exists(cursor) ? long.Parse(File.ReadAllText(cursor).Trim(), NumberStyles.None, CultureInfo.InvariantCulture) : 0;
+            return dlq.NextOffset - Math.Max(replayed, dlq.EarliestOffset);
+        }
     }
 
     /// <summary>Retained messages whose topic matches <paramref name="filter"/>.</summary>
@@ -403,7 +544,7 @@ public sealed partial class MacbethBroker : IDisposable
     }
 
     /// <summary>
-    /// Re-publishes dead letters of a queue into the main log, so that the queue delivers them again as new messages.
+    /// Puts dead letters of a queue back into it: they are appended to the main log as new messages of that queue.
     /// Progress is stored next to the dead-letter log, so each dead letter is replayed once.
     /// </summary>
     public int ReplayDeadLetters(string queue, int maxCount = 1000)
@@ -427,9 +568,11 @@ public sealed partial class MacbethBroker : IDisposable
                 : 0;
 
             var records = dlq.Read(from, maxCount);
+            var target = _queues[queue];
             foreach (var record in records)
             {
-                _log.Append(record.Envelope);
+                // Directly: the rules of the queue need not take the topic of a message that was put in it.
+                target.EnqueueWithPriority(record.Envelope, target.DeadPriority(record.Offset));
             }
 
             if (records.Count > 0)
@@ -460,6 +603,7 @@ public sealed partial class MacbethBroker : IDisposable
             }
 
             _disposed = true;
+            _shards.ForEach(s => s.Dispose());
             foreach (var queue in _queues.Values)
             {
                 queue.Dispose();

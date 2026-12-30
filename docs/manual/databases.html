@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Databases - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Databases: PostgreSQL or Redis, as you choose</h1>
+<p>Messages are kept by MACBETH's own logs. A database is only for what surrounds them: accounts, secrets and the state of tenants (presence, deduplication, rate limits, device shadows). Both servers offer the same choice.</p>
+<table>
+<tr><th>Choice</th><th>Accounts and secrets</th><th>State of tenants</th></tr>
+<tr><td>memory (development)</td><td>lost on restart</td><td>per node, lost on restart</td></tr>
+<tr><td>PostgreSQL</td><td>table <code>macbeth_secrets</code></td><td>tables <code>macbeth_state</code>, <code>macbeth_shadows</code></td></tr>
+<tr><td>Redis</td><td>keys <code>macbeth:secrets:*</code></td><td>keys <code>macbeth:{tenant}:*</code></td></tr>
+</table>
+<p>The .NET and Rust servers use the same tables, keys and encryption: with the same master key they can share one database.</p>
+<h2>With the setup wizard (either server)</h2>
+<pre>Macbeth.Server --setup
+macbeth-server --data ./data --setup [--setup-file path/macbeth.setup.json]</pre>
+<p>The file written by one server is read by the other (<a href="setup-wizard.html">setup wizard</a>). The connection string may be written as .NET does (<code>Host=db;Port=5432;Username=u;Password=p;Database=macbeth</code>); the Rust server also reads the libpq and <code>postgresql://</code> forms, which .NET does not.</p>
+<h2>Without the wizard</h2>
+<p>.NET: <code>ConnectionStrings:postgres</code> or <code>ConnectionStrings:redis</code> choose where the state of tenants goes (with both, Redis). Accounts and secrets follow the wizard.</p>
+<p>Rust: the connection string of PostgreSQL is read from a file, so that the password is not on the command line.</p>
+<pre>macbeth-server ... --master-key-file master.key \
+    --secrets-postgres-file pg.txt --state-postgres-file pg.txt
+macbeth-server ... --master-key-file master.key \
+    --secrets-redis host:6379 --state-redis host:6379</pre>
+<h2>TLS to PostgreSQL</h2>
+<p>.NET: the settings of the connection string (<code>SSL Mode=VerifyFull;Root Certificate=ca.pem</code>). Rust: <code>--postgres-ca ca.pem</code>, or <code>Root Certificate=</code> in the string; the certificate and the host name are always verified. <strong>Without an authority the Rust server connects in clear.</strong> This server has no TLS to Redis.</p>
+<h2>Permissions and behaviour</h2>
+<ul>
+<li>The user needs to create tables the first time. Either server may be the first.</li>
+<li>Expiry is decided by the clock of the database.</li>
+<li>After the database closes its connections both servers open new ones. In .NET an operation that failed on a dead connection is tried once more; in the rare case where the change had already been made, a rate limit counts that call twice.</li>
+<li>The Rust server uses one connection for the state of tenants, one operation at a time. Its speed has not been measured.</li>
+</ul>
+<h2>Tested</h2>
+<p>Against PostgreSQL 17 on one machine: both wizards, sharing between the servers, a rate limit under concurrent calls on both, expiry, reconnection, and TLS from the Rust server. These tests run when <code>MACBETH_TEST_POSTGRES</code> holds a connection string of a user that may create databases; without it they return without checking anything. Redis has been tried only with a stand-in written for the tests.</p>
+</main></body>
+</html>

@@ -20,6 +20,9 @@
     <ProjectReference Include="..\Macbeth.Orchestra\Macbeth.Orchestra.csproj" />
     <ProjectReference Include="..\Macbeth.Iot\Macbeth.Iot.csproj" />
     <ProjectReference Include="..\Macbeth.Services\Macbeth.Services.csproj" />
+    <ProjectReference Include="..\Macbeth.Protocol.Line\Macbeth.Protocol.Line.csproj" />
+    <ProjectReference Include="..\Macbeth.Protocol.Amqp\Macbeth.Protocol.Amqp.csproj" />
+    <ProjectReference Include="..\Macbeth.State.Postgres\Macbeth.State.Postgres.csproj" />
   </ItemGroup>
 
 </Project>

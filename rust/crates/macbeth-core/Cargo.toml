@@ -5,6 +5,7 @@ description = "Core types, topic matcher and storage frame codec for MACBETH (MQ
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 readme = "README.md"
 keywords = ["mqtt", "messaging", "iot", "broker"]

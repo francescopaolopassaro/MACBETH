@@ -88,7 +88,16 @@ struct Last {
     offset: i64,
 }
 
+/// Where the records of a topic are when they are not in its own logs (the partition groups of a cluster). The
+/// consumer side (`read`, `poll`, `check_commit`, `lag`) then reads there; writing and snapshots stay local.
+pub trait Remote: Send + Sync {
+    /// The first and the next offset of the partition.
+    fn bounds(&self, partition: u32) -> (i64, i64);
+    fn read(&self, partition: u32, from: i64, max: usize) -> io::Result<Vec<Record>>;
+}
+
 pub struct PartitionedTopic {
+    remote: Option<std::sync::Arc<dyn Remote>>,
     dir: PathBuf,
     partitions: Vec<Log>,
     groups: HashMap<String, Group>,
@@ -185,7 +194,7 @@ impl PartitionedTopic {
         write_atomic(&journal_path, &compacted)?;
         let journal = OpenOptions::new().append(true).open(&journal_path)?;
         let journal_lines = producers.len();
-        Ok(Self { dir, partitions, groups, producers, journal, journal_lines, round_robin: 0, fsync: true, segments: (None, None) })
+        Ok(Self { remote: None, dir, partitions, groups, producers, journal, journal_lines, round_robin: 0, fsync: true, segments: (None, None) })
     }
 
     pub fn partition_count(&self) -> u32 {
@@ -194,6 +203,20 @@ impl PartitionedTopic {
 
     pub fn next_offset(&self, partition: u32) -> Option<i64> {
         self.partitions.get(partition as usize).map(Log::next_offset)
+    }
+
+    pub fn has_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    pub fn set_remote(&mut self, remote: std::sync::Arc<dyn Remote>) {
+        self.remote = Some(remote);
+    }
+
+    /// The first and the next offset that readers see.
+    pub fn bounds(&self, partition: u32) -> Option<(i64, i64)> {
+        let log = self.partitions.get(partition as usize)?;
+        Some(self.remote.as_ref().map_or_else(|| (log.start_offset(), log.next_offset()), |r| r.bounds(partition)))
     }
 
     pub fn partition_of(&self, key: &str) -> u32 {
@@ -227,6 +250,18 @@ impl PartitionedTopic {
 
     /// Appends a message. `producer` is the (id, sequence) of an idempotent producer.
     pub fn publish(&mut self, envelope: &Envelope, producer: Option<(&str, u64)>) -> io::Result<Published> {
+        self.store(None, envelope, producer)
+    }
+
+    /// Like `publish`, to a partition chosen by the caller.
+    pub fn publish_to(&mut self, partition: u32, envelope: &Envelope, producer: Option<(&str, u64)>) -> io::Result<Published> {
+        if partition >= self.partition_count() {
+            return Err(invalid("no such partition"));
+        }
+        self.store(Some(partition), envelope, producer)
+    }
+
+    fn store(&mut self, chosen: Option<u32>, envelope: &Envelope, producer: Option<(&str, u64)>) -> io::Result<Published> {
         if let Some((id, sequence)) = producer {
             if !is_valid_name(id) {
                 return Err(invalid("bad producer id"));
@@ -238,7 +273,7 @@ impl PartitionedTopic {
                 _ => {}
             }
         }
-        let partition = self.partition_for(envelope);
+        let partition = chosen.unwrap_or_else(|| self.partition_for(envelope));
         let offset = self.partitions[partition as usize].next_offset();
         if let Some((id, sequence)) = producer {
             self.note(&format!("S {id} {sequence} {partition} {offset}\n"))?;
@@ -354,7 +389,11 @@ impl PartitionedTopic {
     }
 
     pub fn read(&self, partition: u32, from: i64, max: usize) -> io::Result<Vec<Record>> {
-        self.partitions.get(partition as usize).ok_or_else(|| invalid("no such partition"))?.read(from, max)
+        let log = self.partitions.get(partition as usize).ok_or_else(|| invalid("no such partition"))?;
+        match &self.remote {
+            Some(remote) => remote.read(partition, from, max),
+            None => log.read(from, max),
+        }
     }
 
     /// Removes members whose session expired; the generation changes when any is removed.
@@ -434,7 +473,11 @@ impl PartitionedTopic {
             return true;
         }
         let assigned = Self::assignment(g, count, member).partitions;
-        assigned.iter().any(|&p| self.partitions[p as usize].next_offset() > g.offsets[p as usize])
+        let (remote, partitions) = (&self.remote, &self.partitions);
+        assigned.iter().any(|&p| {
+            let next = remote.as_ref().map_or_else(|| partitions[p as usize].next_offset(), |r| r.bounds(p).1);
+            next > g.offsets[p as usize]
+        })
     }
 
     /// Adds a member (or refreshes it) and returns its assignment.
@@ -492,7 +535,11 @@ impl PartitionedTopic {
         for (i, &p) in assigned.iter().enumerate() {
             let share = (max - out.len()).div_ceil(assigned.len() - i);
             if share > 0 {
-                for record in self.partitions[p as usize].read(g.offsets[p as usize], share)? {
+                let records = match &self.remote {
+                    Some(remote) => remote.read(p, g.offsets[p as usize], share)?,
+                    None => self.partitions[p as usize].read(g.offsets[p as usize], share)?,
+                };
+                for record in records {
                     out.push((p, record));
                 }
             }
@@ -509,7 +556,7 @@ impl PartitionedTopic {
     /// The checks of `commit`, without storing.
     pub fn check_commit(&mut self, group: &str, member: &str, generation: u64, partition: u32, next: i64, now_ms: u64) -> Result<(), GroupError> {
         let count = self.partition_count();
-        let end = self.next_offset(partition).ok_or(GroupError::Invalid("no such partition"))?;
+        let (_, end) = self.bounds(partition).ok_or(GroupError::Invalid("no such partition"))?;
         let g = Self::alive(&mut self.groups, group, member, now_ms)?;
         if g.generation != generation {
             return Err(GroupError::Rebalance);
@@ -552,7 +599,12 @@ impl PartitionedTopic {
     /// Records not yet committed by the group, over all partitions.
     pub fn lag(&self, group: &str) -> i64 {
         let offsets = self.groups.get(group).map(|g| g.offsets.as_slice());
-        self.partitions.iter().enumerate().map(|(p, log)| (log.next_offset() - offsets.map_or(0, |o| o[p]).max(log.start_offset())).max(0)).sum()
+        (0..self.partition_count())
+            .map(|p| {
+                let (start, next) = self.bounds(p).unwrap_or_default();
+                (next - offsets.map_or(0, |o| o[p as usize]).max(start)).max(0)
+            })
+            .sum()
     }
 
     /// Applies size retention to every partition.

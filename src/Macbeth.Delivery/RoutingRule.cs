@@ -18,6 +18,9 @@ public enum ExchangeType
 
     /// <summary>The routing key is a list of headers (<c>k=v,k2=v2</c>); the pattern asks for <c>all,…</c> or <c>any,…</c> of them.</summary>
     Headers,
+
+    /// <summary>The AMQP topic exchange: words separated by dots, <c>*</c> for one word, <c>#</c> for any number.</summary>
+    Words,
 }
 
 /// <summary>A binding of a stream or queue to an exchange pattern.</summary>
@@ -29,8 +32,30 @@ public sealed record RoutingRule(ExchangeType Type, string Pattern)
         ExchangeType.Topic => TopicMatcher.Matches(Pattern, topic),
         ExchangeType.Fanout => true,
         ExchangeType.Headers => HeadersMatch(Pattern, topic),
+        ExchangeType.Words => WordsMatch(Pattern.Split('.'), topic.Split('.')),
         _ => false,
     };
+
+    /// <summary>Linear in the two lengths: no pattern can make it slow.</summary>
+    private static bool WordsMatch(string[] pattern, string[] words)
+    {
+        // reached[i]: the pattern so far matches the first i words.
+        var reached = new bool[words.Length + 1];
+        reached[0] = true;
+        foreach (var part in pattern)
+        {
+            if (part == "#")
+            {
+                for (var i = 1; i <= words.Length; i++) reached[i] |= reached[i - 1];
+                continue;
+            }
+
+            for (var i = words.Length; i >= 1; i--) reached[i] = reached[i - 1] && (part == "*" || part == words[i - 1]);
+            reached[0] = false;
+        }
+
+        return reached[words.Length];
+    }
 
     internal static bool IsHeadersPattern(string pattern) =>
         pattern.Split(',') is [("all" or "any"), .. var pairs] && pairs.Length > 0 && pairs.All(p => p.IndexOf('=') > 0);

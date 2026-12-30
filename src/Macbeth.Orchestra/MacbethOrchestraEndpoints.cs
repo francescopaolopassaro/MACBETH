@@ -125,7 +125,9 @@ public static class MacbethOrchestraEndpoints
         api.MapGet("/queues/{name}/stats", ([FromServices] MacbethBroker broker, string name) => Safe(() =>
         {
             var queue = broker.GetQueue(name) ?? throw new KeyNotFoundException($"Queue '{name}' does not exist.");
-            return Results.Ok(queue.Stats());
+            queue.CatchUp(); // count also what no consumer has asked for yet
+            var s = queue.Stats();
+            return Results.Ok(new { s.Watermark, s.Cursor, s.Ready, s.InFlight, s.Delayed, s.DoneAboveWatermark, dead = broker.DeadLetterCount(name) });
         }));
 
         api.MapPost("/queues/{name}/dequeue", ([FromServices] MacbethBroker broker, string name, int? max, int? leaseSeconds, int? waitSeconds, CancellationToken ct) => SafeAsync(async () =>
@@ -166,14 +168,17 @@ public static class MacbethOrchestraEndpoints
         // ---- ACL ----
         api.MapGet("/acl", ([FromServices] TopicAcl acl) => Results.Ok(acl.List()));
 
-        api.MapPost("/acl", ([FromServices] TopicAcl acl, AclRequest request) => Safe(() =>
+        // Changes go through the broker when the list is the one it keeps and replicates.
+        api.MapPost("/acl", ([FromServices] MacbethBroker broker, [FromServices] TopicAcl acl, AclRequest request) => Safe(() =>
         {
-            acl.Add(new AclRule(request.User, request.Action, request.TopicFilter, request.Allow));
+            var rule = new AclRule(request.User, request.Action, request.TopicFilter, request.Allow);
+            if (ReferenceEquals(broker.Acl, acl)) broker.AddAclRule(rule);
+            else acl.Add(rule);
             return Results.Created($"{prefix}/acl", new { request.User, request.Action, request.TopicFilter });
         }));
 
-        api.MapDelete("/acl", ([FromServices] TopicAcl acl, string user, AclAction action, string topicFilter) =>
-            Results.Ok(new { removed = acl.Remove(user, action, topicFilter) }));
+        api.MapDelete("/acl", ([FromServices] MacbethBroker broker, [FromServices] TopicAcl acl, string user, AclAction action, string topicFilter) => Safe(() =>
+            Results.Ok(new { removed = ReferenceEquals(broker.Acl, acl) ? broker.RemoveAclRules(user, action, topicFilter) : acl.Remove(user, action, topicFilter) })));
 
         // ---- maintenance ----
         api.MapPost("/admin/maintenance", ([FromServices] MacbethBroker broker) => Safe(() =>
@@ -246,7 +251,7 @@ public static class MacbethOrchestraEndpoints
         topic = record.Envelope.Topic,
         key = record.Envelope.Key,
         timestampMs = record.Envelope.TimestampMs,
-        payload = Encoding.UTF8.GetString(record.Envelope.Payload.Span),
+        payload = Encoding.UTF8.GetString(QueuedPayload.Body(record.Envelope.Payload).Span),
     };
 
     private static object MapEnvelope(MessageEnvelope envelope) => new
@@ -254,7 +259,7 @@ public static class MacbethOrchestraEndpoints
         topic = envelope.Topic,
         key = envelope.Key,
         timestampMs = envelope.TimestampMs,
-        payload = Encoding.UTF8.GetString(envelope.Payload.Span),
+        payload = Encoding.UTF8.GetString(QueuedPayload.Body(envelope.Payload).Span),
     };
 
     private static string BuildMetrics([FromServices] MacbethBroker broker, MqttServer? mqtt)
@@ -273,6 +278,7 @@ public static class MacbethOrchestraEndpoints
                 continue;
             }
 
+            queue.CatchUp();
             var stats = queue.Stats();
             sb.Append("macbeth_queue_ready{queue=\"").Append(name).Append("\"} ").Append(stats.Ready).Append('\n');
             sb.Append("macbeth_queue_inflight{queue=\"").Append(name).Append("\"} ").Append(stats.InFlight).Append('\n');

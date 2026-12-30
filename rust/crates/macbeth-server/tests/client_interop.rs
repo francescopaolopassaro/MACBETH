@@ -489,3 +489,222 @@ fn a_cluster_of_three_replicates_and_fails_over() {
     drop(nodes);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn partition_groups_share_the_leadership_and_lose_nothing() {
+    use std::io::{BufRead, BufReader};
+    const PORTS: [u16; 4] = [18871, 18872, 18873, 18874];
+    const RAFT: [u16; 4] = [19221, 19222, 19223, 19224];
+
+    fn ask(port: u16, line: &str) -> Option<Vec<String>> {
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+        stream.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        writeln!(&stream, "{line}").ok()?;
+        let mut replies = Vec::new();
+        loop {
+            let mut reply = String::new();
+            if reader.read_line(&mut reply).ok()? == 0 {
+                return None;
+            }
+            replies.push(reply.trim_end().to_string());
+            // Only PPOLL answers with more than one line.
+            if !line.starts_with("PPOLL") || replies.last().is_some_and(|r| r == "END" || r.starts_with("ERR")) {
+                return Some(replies);
+            }
+        }
+    }
+    fn one(port: u16, line: &str) -> String {
+        ask(port, line).map_or_else(String::new, |r| r.join("\n"))
+    }
+    fn wait<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(value) = check() {
+                return value;
+            }
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    struct Nodes {
+        root: std::path::PathBuf,
+        children: [Option<Child>; 4],
+    }
+    impl Nodes {
+        fn start(&mut self, i: usize) {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_macbeth-server"));
+            command.args(["--data", &self.root.join(format!("n{i}")).to_string_lossy(), "--port", &PORTS[i].to_string(), "--mqtt-port", "0"]);
+            command.args(["--cluster-id", &format!("n{i}"), "--cluster-listen", &format!("127.0.0.1:{}", RAFT[i])]);
+            for other in (0..3).filter(|o| *o != i) {
+                command.args(["--cluster-peer", &format!("n{other}=localhost:{}", RAFT[other])]);
+            }
+            if i == 3 {
+                command.arg("--cluster-join");
+            }
+            command.args(["--cluster-snapshot-entries", "16", "--cluster-partition-groups", "3"]);
+            command.env("MACBETH_CLUSTER_TOKEN", "cluster-token-0123456789").stdout(std::process::Stdio::null());
+            self.children[i] = Some(command.spawn().expect("start macbeth-server"));
+        }
+        fn stop(&mut self, i: usize) {
+            if let Some(mut child) = self.children[i].take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        fn alive(&self) -> Vec<usize> {
+            (0..4).filter(|i| self.children[*i].is_some()).collect()
+        }
+    }
+    impl Drop for Nodes {
+        fn drop(&mut self) {
+            (0..4).for_each(|i| self.stop(i));
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("macbeth-groups-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut nodes = Nodes { root, children: [None, None, None, None] };
+    (0..3).for_each(|i| nodes.start(i));
+
+    let leader = |nodes: &Nodes| {
+        wait("a leader", || nodes.alive().into_iter().find(|i| one(PORTS[*i], "CLUSTER").split(' ').nth(2) == Some("leader")))
+    };
+    let first = leader(&nodes);
+    wait("the topic", || (one(PORTS[first], "PCREATE orders 6") == "OK 6").then_some(()));
+
+    // A publish goes to the node that leads the partition; any of them may be asked.
+    let publish = |nodes: &Nodes, from: u32, count: u32| {
+        for m in from..from + count {
+            let key = macbeth_b64(format!("key{}", m % 12).as_bytes());
+            wait("a publish", || nodes.alive().into_iter().any(|i| one(PORTS[i], &format!("PPUB orders {key} aGk= producer {}", m + 1)).starts_with("OK ")).then_some(()));
+        }
+    };
+    // A group that never read lags by every record its node holds.
+    let everywhere = |nodes: &Nodes, total: u32| {
+        wait(&format!("{total} records on every node"), || {
+            nodes.alive().into_iter().all(|i| one(PORTS[i], "PLAG orders nobody") == format!("OK {total}")).then_some(())
+        });
+    };
+    let spread = |_: &Nodes, i: usize| one(PORTS[i], "CLUSTER PARTITIONS orders").strip_prefix("OK ").map(|l| l.split(',').map(str::to_string).collect::<Vec<_>>());
+    wait("leaders spread", || {
+        let leaders = spread(&nodes, 0)?;
+        let mut distinct: Vec<&String> = leaders.iter().filter(|l| *l != "-").collect();
+        distinct.sort();
+        distinct.dedup();
+        (distinct.len() == 3).then_some(())
+    });
+    publish(&nodes, 0, 60);
+    everywhere(&nodes, 60);
+    // A retry is not stored twice.
+    let key = macbeth_b64(b"key11");
+    wait("the duplicate", || nodes.alive().into_iter().any(|i| one(PORTS[i], &format!("PPUB orders {key} aGk= producer 60")).starts_with("DUP ")).then_some(()));
+
+    // Consumer groups stay with the leader of the cluster; a transaction cannot span partition leaders.
+    let meta = leader(&nodes);
+    let joined = wait("join", || one(PORTS[meta], "PJOIN orders g m1").strip_prefix("OK ").map(str::to_string));
+    let generation = joined.split(' ').next().unwrap().to_string();
+    wait("poll", || (ask(PORTS[meta], &format!("PPOLL orders g m1 {generation} 1000"))?.len() == 61).then_some(()));
+
+    // A node away: its groups elect others, and it catches up.
+    nodes.stop(1);
+    publish(&nodes, 100, 60);
+    everywhere(&nodes, 120);
+    nodes.start(1);
+    everywhere(&nodes, 120);
+
+    // A node added to the cluster gets every group, with the records.
+    nodes.start(3);
+    wait("the new member", || nodes.alive().into_iter().any(|i| one(PORTS[i], &format!("CLUSTER ADD n3 localhost:{}", RAFT[3])) == "OK").then_some(()));
+    everywhere(&nodes, 120);
+    publish(&nodes, 200, 30);
+    everywhere(&nodes, 150);
+
+    // All stopped and started again.
+    (0..4).for_each(|i| nodes.stop(i));
+    (0..4).for_each(|i| nodes.start(i));
+    everywhere(&nodes, 150);
+
+    // A removed node leaves every group; the others go on.
+    wait("removal", || nodes.alive().into_iter().any(|i| one(PORTS[i], "CLUSTER REMOVE n2") == "OK").then_some(()));
+    wait("the groups without it", || spread(&nodes, 0).filter(|l| l.iter().all(|l| l != "n2" && l != "-")).map(|_: Vec<String>| ()));
+    nodes.stop(2);
+    publish(&nodes, 300, 30);
+    everywhere(&nodes, 180);
+}
+
+fn macbeth_b64(data: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        (0..4).for_each(|i| out.push(if i <= chunk.len() { TABLE[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' }));
+    }
+    out
+}
+
+#[test]
+fn partition_groups_apply_the_retention() {
+    use std::io::{BufRead, BufReader};
+    let root = std::env::temp_dir().join(format!("macbeth-groups-retention-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_macbeth-server"))
+        .args(["--data", &root.join("data").to_string_lossy(), "--port", "18875", "--mqtt-port", "0"])
+        .args(["--cluster-id", "solo", "--cluster-listen", "127.0.0.1:19225", "--cluster-partition-groups", "2"])
+        .args(["--retention-megabytes", "1", "--segment-megabytes", "1", "--retention-check-seconds", "1"])
+        .env("MACBETH_CLUSTER_TOKEN", "cluster-token-0123456789")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("start macbeth-server");
+    let server = Server { child, addr: "127.0.0.1:18875".to_string(), root };
+    drop(connect_when_ready(&server.addr));
+    let ask = |line: &str| {
+        let stream = std::net::TcpStream::connect(&server.addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        writeln!(&stream, "{line}").unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).unwrap();
+        reply.trim_end().to_string()
+    };
+    let until = Instant::now() + Duration::from_secs(30);
+    let retry = |check: &dyn Fn() -> bool| {
+        while !check() {
+            assert!(Instant::now() < until, "timed out");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    retry(&|| ask("PCREATE big 1") == "OK 1");
+    let payload = macbeth_b64(&[7u8; 48 * 1024]);
+    for _ in 0..60 {
+        retry(&|| ask(&format!("PPUB big - {payload}")).starts_with("OK 0 "));
+    }
+    // Whole segments beyond the limit go: a group that never read lags by less than what was published.
+    retry(&|| ask("PLAG big g").strip_prefix("OK ").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n > 0 && n < 45));
+
+    // The number of groups decides where the records are: it cannot change.
+    let data = server.root.join("data");
+    let mut other = Command::new(env!("CARGO_BIN_EXE_macbeth-server"))
+        .args(["--data", &data.to_string_lossy(), "--port", "18876", "--mqtt-port", "0"])
+        .args(["--cluster-id", "solo", "--cluster-listen", "127.0.0.1:19226", "--cluster-partition-groups", "3"])
+        .env("MACBETH_CLUSTER_TOKEN", "cluster-token-0123456789")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start macbeth-server");
+    let until = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = other.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= until {
+            let _ = other.kill();
+            panic!("a server with another number of groups started");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success());
+}

@@ -13,6 +13,28 @@ internal sealed class MqttHostedService(MqttServer server) : IHostedService
     public Task StopAsync(CancellationToken cancellationToken) => server.StopAsync();
 }
 
+internal sealed class AmqpHostedService(Macbeth.Protocol.Amqp.AmqpServer server) : IHostedService
+{
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        server.Start();
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => server.DisposeAsync().AsTask();
+}
+
+internal sealed class LineHostedService(Macbeth.Protocol.Line.LineServer server) : IHostedService
+{
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        server.Start();
+        return Task.CompletedTask;
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => server.DisposeAsync().AsTask();
+}
+
 /// <summary>Background maintenance: reclaims expired leases every second and applies compaction and retention periodically.</summary>
 internal sealed class MaintenanceService(MacbethBroker broker, IConfiguration config) : BackgroundService
 {

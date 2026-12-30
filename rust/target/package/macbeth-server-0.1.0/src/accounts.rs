@@ -1,0 +1,419 @@
+//! Accounts and secrets, as in the .NET server and in its format, so the two can share one Redis or one PostgreSQL:
+//! every value is encrypted with AES-256-GCM (base64 of nonce, tag, cipher), in Redis under `macbeth:secrets:<name>`,
+//! in PostgreSQL in the table `macbeth_secrets`; a user is the secret `orchestra.user.<name>`. Without a database
+//! they are in memory and are lost when the server stops.
+
+use crate::json::{quote, Json};
+use crate::{b64_decode, b64_encode, now_ms};
+use macbeth_core::password::{pbkdf2_sha256, sha256, verify};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use ring::rand::{SecureRandom, SystemRandom};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
+use std::time::Duration;
+
+const PREFIX: &str = "macbeth:secrets:";
+const ITERATIONS: u32 = 210_000;
+pub const DEFAULT_USER: &str = "admin";
+pub const DEFAULT_PASSWORD: &str = "admin";
+const MINIMUM_PASSWORD: usize = 12;
+const SESSION_MS: u64 = 8 * 3_600_000;
+const MAX_SESSIONS: usize = 10_000;
+const FAILURES_PER_USER: u32 = 5;
+const FAILURES_PER_ADDRESS: u32 = 100;
+const FAILURE_MS: u64 = 15 * 60_000;
+
+fn attempt_key(address: &str, name: Option<&str>) -> (String, Option<String>) {
+    (address.to_string(), name.map(str::to_uppercase))
+}
+
+fn failed(why: &str) -> io::Error {
+    io::Error::other(why.to_string())
+}
+
+fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    SystemRandom::new().fill(&mut bytes).map_err(|_| failed("no random numbers"))?;
+    Ok(bytes)
+}
+
+pub fn is_valid_secret_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 && name.chars().all(|c| c.is_alphanumeric() || "._-".contains(c))
+}
+
+pub enum Store {
+    Memory(Mutex<BTreeMap<String, String>>),
+    Redis { address: String, password: Option<String> },
+    Postgres(std::sync::Arc<crate::pg::Postgres>),
+}
+
+/// A reply of Redis.
+pub(crate) enum Value {
+    Text(Option<Vec<u8>>),
+    Number(i64),
+    List(Vec<Value>),
+}
+
+fn read_value(reader: &mut impl BufRead, depth: u8) -> io::Result<Value> {
+    let mut line = String::new();
+    reader.take(4096).read_line(&mut line)?;
+    let line = line.strip_suffix("\r\n").ok_or_else(|| failed("Redis closed the connection"))?;
+    let (kind, rest) = line.split_at(line.len().min(1));
+    let number = || rest.parse::<i64>().map_err(|_| failed("bad reply from Redis"));
+    match kind {
+        "+" => Ok(Value::Text(Some(rest.as_bytes().to_vec()))),
+        "-" => Err(failed(&format!("Redis: {rest}"))),
+        ":" => Ok(Value::Number(number()?)),
+        "$" => {
+            let length = number()?;
+            if length < 0 {
+                return Ok(Value::Text(None));
+            }
+            if length > 16 * 1024 * 1024 {
+                return Err(failed("reply from Redis too large"));
+            }
+            let mut data = vec![0; length as usize + 2];
+            reader.read_exact(&mut data)?;
+            data.truncate(length as usize);
+            Ok(Value::Text(Some(data)))
+        }
+        "*" if depth < 4 => {
+            let count = number()?.clamp(0, 1_000_000);
+            Ok(Value::List((0..count).map(|_| read_value(reader, depth + 1)).collect::<io::Result<_>>()?))
+        }
+        _ => Err(failed("bad reply from Redis")),
+    }
+}
+
+/// One connection for one operation: accounts and secrets are used seldom.
+pub(crate) struct Redis {
+    reader: BufReader<TcpStream>,
+}
+
+impl Redis {
+    pub(crate) fn connect(address: &str, password: Option<&str>) -> io::Result<Self> {
+        let at = address.to_socket_addrs()?.next().ok_or_else(|| failed("unknown Redis host"))?;
+        let stream = TcpStream::connect_timeout(&at, Duration::from_secs(5))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut redis = Redis { reader: BufReader::new(stream) };
+        if let Some(password) = password {
+            redis.call(&["AUTH", password])?;
+        }
+        Ok(redis)
+    }
+
+    pub(crate) fn call(&mut self, words: &[&str]) -> io::Result<Value> {
+        let mut request = format!("*{}\r\n", words.len()).into_bytes();
+        for word in words {
+            request.extend(format!("${}\r\n", word.len()).into_bytes());
+            request.extend(word.as_bytes());
+            request.extend(b"\r\n");
+        }
+        self.reader.get_mut().write_all(&request)?;
+        read_value(&mut self.reader, 0)
+    }
+}
+
+impl Store {
+    fn redis(&self) -> io::Result<Option<Redis>> {
+        match self {
+            Store::Memory(_) | Store::Postgres(_) => Ok(None),
+            Store::Redis { address, password } => Redis::connect(address, password.as_deref()).map(Some),
+        }
+    }
+
+    fn get(&self, name: &str) -> io::Result<Option<String>> {
+        match (self, self.redis()?) {
+            (Store::Memory(map), _) => Ok(map.lock().unwrap().get(name).cloned()),
+            (Store::Postgres(db), _) => db.with(|c| Ok(c.query_opt("SELECT \"Value\" FROM macbeth_secrets WHERE \"Name\" = $1", &[&name])?.map(|row| row.get(0)))),
+            (_, Some(mut redis)) => match redis.call(&["GET", &format!("{PREFIX}{name}")])? {
+                Value::Text(value) => Ok(value.map(|v| String::from_utf8_lossy(&v).into_owned())),
+                _ => Err(failed("bad reply from Redis")),
+            },
+            _ => Err(failed("no store")),
+        }
+    }
+
+    fn set(&self, name: &str, value: &str) -> io::Result<()> {
+        match (self, self.redis()?) {
+            (Store::Memory(map), _) => {
+                map.lock().unwrap().insert(name.to_string(), value.to_string());
+            }
+            (Store::Postgres(db), _) => {
+                db.with(|c| {
+                    c.execute(
+                        "INSERT INTO macbeth_secrets (\"Name\", \"Value\", \"UpdatedAt\") VALUES ($1, $2, now()) \
+                         ON CONFLICT (\"Name\") DO UPDATE SET \"Value\" = excluded.\"Value\", \"UpdatedAt\" = now()",
+                        &[&name, &value],
+                    )
+                })?;
+            }
+            (_, Some(mut redis)) => {
+                redis.call(&["SET", &format!("{PREFIX}{name}"), value])?;
+            }
+            _ => return Err(failed("no store")),
+        }
+        Ok(())
+    }
+
+    fn delete(&self, name: &str) -> io::Result<bool> {
+        match (self, self.redis()?) {
+            (Store::Memory(map), _) => Ok(map.lock().unwrap().remove(name).is_some()),
+            (Store::Postgres(db), _) => Ok(db.with(|c| c.execute("DELETE FROM macbeth_secrets WHERE \"Name\" = $1", &[&name]))? > 0),
+            (_, Some(mut redis)) => Ok(matches!(redis.call(&["DEL", &format!("{PREFIX}{name}")])?, Value::Number(n) if n > 0)),
+            _ => Err(failed("no store")),
+        }
+    }
+
+    fn names(&self) -> io::Result<Vec<String>> {
+        let mut names = match (self, self.redis()?) {
+            (Store::Memory(map), _) => map.lock().unwrap().keys().cloned().collect(),
+            (Store::Postgres(db), _) => db.with(|c| Ok(c.query("SELECT \"Name\" FROM macbeth_secrets", &[])?.iter().map(|row| row.get(0)).collect()))?,
+            (_, Some(mut redis)) => {
+                let (mut cursor, mut names) = ("0".to_string(), Vec::new());
+                loop {
+                    let Value::List(mut reply) = redis.call(&["SCAN", &cursor, "MATCH", &format!("{PREFIX}*"), "COUNT", "500"])? else { return Err(failed("bad reply from Redis")) };
+                    let (Some(Value::List(keys)), Some(Value::Text(Some(next)))) = (reply.pop(), reply.pop()) else { return Err(failed("bad reply from Redis")) };
+                    names.extend(keys.into_iter().filter_map(|k| match k {
+                        Value::Text(Some(key)) => String::from_utf8(key).ok()?.strip_prefix(PREFIX).map(str::to_string),
+                        _ => None,
+                    }));
+                    cursor = String::from_utf8_lossy(&next).into_owned();
+                    if cursor == "0" {
+                        break names;
+                    }
+                }
+            }
+            _ => return Err(failed("no store")),
+        };
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+}
+
+/// The AES-256-GCM key of 32 bytes.
+pub(crate) fn cipher(bytes: &[u8]) -> io::Result<LessSafeKey> {
+    UnboundKey::new(&AES_256_GCM, bytes).map(LessSafeKey::new).map_err(|_| failed("the master key is 32 bytes in base64"))
+}
+
+/// Encrypts as `AesGcmProtector` of .NET: base64 of nonce, tag and cipher.
+pub(crate) fn seal(key: &LessSafeKey, plain: &str) -> io::Result<String> {
+    let nonce = random::<12>()?;
+    let mut data = plain.as_bytes().to_vec();
+    let tag = key.seal_in_place_separate_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut data).map_err(|_| failed("cannot encrypt"))?;
+    Ok(b64_encode(&[&nonce[..], tag.as_ref(), &data].concat()))
+}
+
+pub(crate) fn open_sealed(key: &LessSafeKey, token: &str) -> io::Result<String> {
+    let bad = || failed("a stored secret cannot be read: is the master key the right one?");
+    let bytes = b64_decode(token).filter(|b| b.len() >= 28).ok_or_else(bad)?;
+    let nonce: [u8; 12] = bytes[..12].try_into().map_err(|_| bad())?;
+    // The cipher followed by its tag, as `open_in_place` wants them.
+    let mut data = [&bytes[28..], &bytes[12..28]].concat();
+    let plain = key.open_in_place(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut data).map_err(|_| bad())?;
+    String::from_utf8(plain.to_vec()).map_err(|_| bad())
+}
+
+pub(crate) fn new_random<const N: usize>() -> io::Result<[u8; N]> {
+    random::<N>()
+}
+
+pub struct User {
+    hash: String,
+    pub must_change: bool,
+    /// `Admin` or `Reader`.
+    pub role: String,
+}
+
+impl User {
+    fn to_json(&self) -> String {
+        format!("{{\"PasswordHash\":{},\"MustChangePassword\":{},\"Role\":{}}}", quote(&self.hash), self.must_change, quote(&self.role))
+    }
+
+    fn parse(text: &str) -> Option<User> {
+        let json = Json::parse(text)?;
+        Some(User {
+            hash: json.get("PasswordHash")?.text()?.to_string(),
+            must_change: matches!(json.get("MustChangePassword"), Some(Json::Bool(true))),
+            role: json.get("Role")?.text()?.to_string(),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct Session {
+    pub user: String,
+    pub admin: bool,
+    expires: u64,
+}
+
+pub struct Accounts {
+    store: Store,
+    key: LessSafeKey,
+    /// Keyed by the hash of the token: the token itself is not kept.
+    sessions: Mutex<HashMap<[u8; 32], Session>>,
+    /// Wrong passwords by address, and by address and user: how many and until when they count.
+    failures: Mutex<HashMap<(String, Option<String>), (u32, u64)>>,
+    /// Passwords are hashed one at a time: it is slow on purpose.
+    hashing: Mutex<()>,
+}
+
+fn hash_password(password: &str) -> io::Result<String> {
+    let salt = random::<16>()?;
+    let key = pbkdf2_sha256(password.as_bytes(), &salt, ITERATIONS, 32);
+    Ok(format!("pbkdf2-sha256${ITERATIONS}${}${}", b64_encode(&salt), b64_encode(&key)))
+}
+
+impl Accounts {
+    /// `master_key` is that of the data: without one, a key of this run (only for a store in memory).
+    pub fn open(store: Store, master_key: Option<&str>) -> io::Result<Self> {
+        let bytes = match master_key {
+            Some(text) => b64_decode(text.trim()).filter(|k| k.len() == 32).ok_or_else(|| failed("the master key is 32 bytes in base64"))?,
+            None if matches!(store, Store::Memory(_)) => random::<32>()?.to_vec(),
+            None => return Err(failed("secrets in a database need the master key: --master-key-file or MACBETH_MASTER_KEY")),
+        };
+        let key = cipher(&bytes)?;
+        let accounts = Accounts { store, key, sessions: Mutex::default(), failures: Mutex::default(), hashing: Mutex::default() };
+        if accounts.user(DEFAULT_USER)?.is_none() {
+            let user = User { hash: hash_password(DEFAULT_PASSWORD)?, must_change: true, role: "Admin".to_string() };
+            accounts.save(DEFAULT_USER, &user)?;
+        }
+        Ok(accounts)
+    }
+
+    fn protect(&self, plain: &str) -> io::Result<String> {
+        seal(&self.key, plain)
+    }
+
+    fn unprotect(&self, token: &str) -> io::Result<String> {
+        open_sealed(&self.key, token)
+    }
+
+    pub fn secret(&self, name: &str) -> io::Result<Option<String>> {
+        self.store.get(name)?.map(|token| self.unprotect(&token)).transpose()
+    }
+
+    pub fn set_secret(&self, name: &str, value: &str) -> io::Result<()> {
+        self.store.set(name, &self.protect(value)?)
+    }
+
+    pub fn delete_secret(&self, name: &str) -> io::Result<bool> {
+        self.store.delete(name)
+    }
+
+    pub fn secret_names(&self) -> io::Result<Vec<String>> {
+        self.store.names()
+    }
+
+    fn user(&self, name: &str) -> io::Result<Option<User>> {
+        let name = format!("orchestra.user.{name}");
+        if !is_valid_secret_name(&name) {
+            return Ok(None);
+        }
+        Ok(self.secret(&name)?.as_deref().and_then(User::parse))
+    }
+
+    fn save(&self, name: &str, user: &User) -> io::Result<()> {
+        self.set_secret(&format!("orchestra.user.{name}"), &user.to_json())
+    }
+
+    /// Slows down guessing: after 5 wrong passwords for a user from one address, or 100 from one address, attempts
+    /// are refused for 15 minutes. It counts per address, so that somebody else cannot lock the account out.
+    /// The attempt is counted as wrong here and forgiven by `succeeded`, so a burst cannot pass the limit.
+    pub fn may_try(&self, address: &str, name: &str) -> bool {
+        let now = now_ms();
+        let mut failures = self.failures.lock().unwrap();
+        let keys = [(attempt_key(address, Some(name)), FAILURES_PER_USER), (attempt_key(address, None), FAILURES_PER_ADDRESS)];
+        if keys.iter().any(|(key, limit)| failures.get(key).is_some_and(|(count, until)| *until > now && count >= limit)) {
+            return false;
+        }
+        if failures.len() >= MAX_SESSIONS {
+            failures.retain(|_, (_, until)| *until > now);
+        }
+        for (key, _) in keys {
+            if failures.len() < MAX_SESSIONS || failures.contains_key(&key) {
+                let entry = failures.entry(key).or_insert((0, 0));
+                *entry = (if entry.1 > now { entry.0 + 1 } else { 1 }, now + FAILURE_MS);
+            }
+        }
+        true
+    }
+
+    /// The right password forgives the mistakes of this user, and takes back this attempt from the address.
+    pub fn succeeded(&self, address: &str, name: &str) {
+        let mut failures = self.failures.lock().unwrap();
+        failures.remove(&attempt_key(address, Some(name)));
+        if let Some((count, _)) = failures.get_mut(&attempt_key(address, None)) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    /// The account, when the password is its own.
+    pub fn check(&self, name: &str, password: &str) -> io::Result<Option<User>> {
+        let user = self.user(name)?;
+        let _one = self.hashing.lock().unwrap();
+        Ok(user.filter(|u| verify(password, &u.hash)))
+    }
+
+    /// A new session token for the account.
+    pub fn start(&self, name: &str, user: &User) -> io::Result<String> {
+        let token: String = random::<32>()?.iter().map(|b| format!("{b:02x}")).collect();
+        let now = now_ms();
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|_, s| s.expires > now);
+        if sessions.len() >= MAX_SESSIONS {
+            return Err(failed("too many sessions"));
+        }
+        sessions.insert(sha256(token.as_bytes()), Session { user: name.to_string(), admin: user.role == "Admin", expires: now + SESSION_MS });
+        Ok(token)
+    }
+
+    pub fn session(&self, token: &str) -> Option<Session> {
+        self.sessions.lock().unwrap().get(&sha256(token.as_bytes())).filter(|s| s.expires > now_ms()).cloned()
+    }
+
+    pub fn end(&self, token: &str) {
+        self.sessions.lock().unwrap().remove(&sha256(token.as_bytes()));
+    }
+
+    pub fn must_change(&self, name: &str) -> io::Result<bool> {
+        Ok(self.user(name)?.is_none_or(|u| u.must_change))
+    }
+
+    /// None when done, or why the new password was refused.
+    pub fn change_password(&self, name: &str, current: &str, new: &str) -> io::Result<Option<String>> {
+        let Some(mut user) = self.check(name, current)? else { return Ok(Some("The current password is wrong.".to_string())) };
+        if new.chars().count() < MINIMUM_PASSWORD {
+            return Ok(Some(format!("The new password must be at least {MINIMUM_PASSWORD} characters.")));
+        }
+        if new == DEFAULT_PASSWORD || new.eq_ignore_ascii_case(name) {
+            return Ok(Some("Choose a password that is not the default or the user name.".to_string()));
+        }
+        let _one = self.hashing.lock().unwrap();
+        user.hash = hash_password(new)?;
+        user.must_change = false;
+        self.save(name, &user)?;
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_come_back_only_with_the_same_key() {
+        let key = b64_encode(&[7u8; 32]);
+        let accounts = Accounts::open(Store::Memory(Mutex::default()), Some(&key)).unwrap();
+        accounts.set_secret("a", "value").unwrap();
+        assert_eq!(accounts.secret("a").unwrap().as_deref(), Some("value"));
+        let stored = accounts.store.get("a").unwrap().unwrap();
+        assert!(!stored.contains("value"));
+        let other = Accounts::open(Store::Memory(Mutex::default()), Some(&b64_encode(&[8u8; 32]))).unwrap();
+        assert!(other.unprotect(&stored).is_err());
+    }
+}

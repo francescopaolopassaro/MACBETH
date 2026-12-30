@@ -60,7 +60,7 @@ Good fit today (single node or cluster):
 
 Choose something else (for now) when you need compaction in a replicated cluster, scaling by adding nodes, AMQP, or a managed cloud service. See `docs/ROADMAP.md`.
 
-Which server: the .NET broker (`src/Macbeth.Server`) has the HTTP admin API, secrets and tenants; the Rust `macbeth-server` is the small standalone one with the TCP line protocol. Both have MQTT QoS 2, persistent sessions, transactions and cluster mode.
+Which server: both have the HTTP admin API. The .NET broker (`src/Macbeth.Server`) adds embedding in an application; the Rust `macbeth-server` is the small standalone one. Both have MQTT QoS 2, persistent sessions, transactions and cluster mode.
 
 ## Choose the right tool
 
@@ -96,6 +96,10 @@ await mb.PublishAsync("shop/orders/created", new { id = 42 });
 - With clean session off, messages wait while a client is away and unacknowledged ones are sent again (1000 per client, oldest dropped).
 
 ## Call the HTTP API
+
+The `/api/v1` endpoints are the same on both servers: messaging, streams, retained messages, ACL, services, tenant state (`/api/v1/state/...`), login, secrets, platform. On Rust: `--http-port 8080 --api-key-file admin.key` (sent as `X-Api-Key`); the database for accounts, secrets and tenant state is the customer's choice, PostgreSQL or Redis, on both servers: `--setup` (either server; the file is read by both), or `--secrets-postgres-file f --state-postgres-file f` / `--secrets-redis host:port --state-redis host:port` with `--master-key-file key` (32 bytes base64); .NET also takes `ConnectionStrings:postgres|redis` for tenant state. Without a database all of it is in memory and lost on restart. With the same master key the two servers can share one database (PostgreSQL tested for real, Redis with a stand-in). ACL changes over HTTP are kept and replicated (send them to the leader). Do not rely on: a login lockout shared between nodes (it is per address and per node), TLS to Redis from Rust (none). See `docs/manual/databases.html`. Details: `docs/manual/http.html`.
+
+To log in (both servers):
 
 1. Log in: `POST /api/v1/auth/login` with `{"username":"...","password":"..."}`. The response has `token` and `mustChangePassword`.
 2. Send the token as `Authorization: Bearer <token>`, or an API key as `X-Api-Key: <key>`.
@@ -148,7 +152,7 @@ Per queue, set at creation: TTL (`QueueOptions.MessageTtl`, HTTP `messageTtlSeco
 
 ## Rust server (`macbeth-server`)
 
-Run `cargo run -p macbeth-server -- --data ./data` from `rust/`. It serves a line protocol (port 1884) and MQTT 3.1.1 (port 1883). Details: `docs/manual/rust-server.html`.
+Run `cargo run -p macbeth-server -- --data ./data` from `rust/`. It serves a line protocol (port 1884) and MQTT 3.1.1 (port 1883). The .NET server serves the same line protocol when `Macbeth__Line__Port` is set (`Macbeth__Line__Token` to listen on the network; `docs/manual/line-protocol.html`), so choose the server for its other features, not for the client. Details: `docs/manual/rust-server.html`.
 
 Security: `--token-file` or `MACBETH_TOKEN` (line protocol, `AUTH`), `--tls-cert`/`--tls-key`/`--client-ca`; the server refuses network binding without authentication. .NET: `new RustConnectionOptions(token, UseTls: true)`; Rust: feature `tls`, `Client::connect_tls`.
 
@@ -167,6 +171,14 @@ Line protocol and .NET `MacbethRustClient`:
 
 Queues are durable (journal per queue). `DEDUP` and `PRESENCE` are in memory and reset on restart.
 
+## RabbitMQ clients (AMQP 0-9-1)
+
+Both servers: `--amqp-port 5672 --amqp-users users.txt` (Rust), `Macbeth__Amqp__Port` and `Macbeth__Amqp__Users__<name>` (.NET). Use it to move an application that speaks to RabbitMQ without rewriting it: default, direct, fanout, topic, headers exchanges, acks, prefetch, confirms, mandatory, priorities, TTL, max length, dead-letter exchange, exclusive and auto-delete queues. On a three-node cluster (all .NET or all Rust) start it on every node with `--amqp-peer n1=host:port` (`Macbeth__Amqp__Peers__n1`): clients connect to any node and confirmed messages survive the loss of one; messages are then at most 1 MiB and one leader serves all queues, so do not expect throughput to grow with nodes. Do not use AMQP when you need: several virtual hosts or permissions per user, `tx.*`, per-message expiration, `x-single-active-consumer`, or RabbitMQ's management API. Tested with `RabbitMQ.Client` for .NET only. Details: `docs/manual/amqp.html`.
+
+## From a terminal
+
+`macbeth` (`cargo build --release -p macbeth-cli` in `rust/`) works with both servers over the line protocol: `macbeth ping|publish|read|tail|queue ...|exchange ...|topic ...|group ...|cluster ...|raw ...`; `--server`, `--token-file` or `MACBETH_TOKEN`, `--tls-ca`. Use it in scripts and for operations; it does not manage users or secrets. Details: `docs/manual/cli.html`.
+
 ## Build and test
 
 ```bash
@@ -177,8 +189,10 @@ cd rust && cargo build -p macbeth-server && cargo test --workspace
 
 ## Known limits (say so when you rely on them)
 
-- The Rust line protocol token gives full access: there are no per-topic permissions on port 1884 (MQTT has ACLs).
-- A cluster has one leader and one log: failover, not write scaling. No compaction.
+- The line protocol differs in one way: queue offsets are main-log offsets on .NET and the queue's own on Rust.
+- The line protocol token gives full access: there are no per-topic permissions on port 1884 (MQTT has ACLs).
+- A cluster has one leader and one log by default: failover, not write scaling. No compaction.
+- Write scaling for partitioned topics only: start every node with partition groups (`--cluster-partition-groups N`, `Macbeth__Cluster__PartitionGroups=N`; same N everywhere, fixed at creation). Each partition then has its own leader (`CLUSTER PARTITIONS <topic>`, `GET /cluster/partitions/{topic}`); publish there, or without key to any node. Transactions then cannot include partitioned messages; consumer polls still go to the cluster leader. The speed-up has not been measured: do not quote one.
 - Only the publish figures above have been measured (no consume, no load over time).
 - Docker images and Kubernetes deployment have not been run on a live daemon or cluster.
 - Arduino and Raspberry clients are early; check their status in `docs/manual/` before you rely on them.

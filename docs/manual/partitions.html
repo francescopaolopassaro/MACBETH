@@ -54,7 +54,7 @@ foreach (var m in topic.Poll("billing", "worker-1", mine.Generation, 100))
 <p>Clients: <code>MacbethRustClient.JoinGroupAsync</code>, <code>PollGroupAsync</code>, <code>CommitPartitionAsync</code>; in Rust <code>macbeth_client::Client::group_join</code>, <code>group_poll</code>, <code>group_commit_partition</code>.</p>
 <h2>Limits</h2>
 <ul>
-<li>Partitions give parallel consumers, not more disks. Failover comes from the <a href="cluster.html">cluster</a>, which has one leader for all partitions.</li>
+<li>Partitions give parallel consumers, not more disks. Failover comes from the <a href="cluster.html">cluster</a>. It has one leader for all partitions unless it is started with <a href="cluster.html">partition groups</a>.</li>
 <li>Partitions cannot be removed.</li>
 <li>MQTT publishes do not go into partitioned topics.</li>
 <li>Group membership is in memory: after a restart members join again; committed offsets are kept.</li>

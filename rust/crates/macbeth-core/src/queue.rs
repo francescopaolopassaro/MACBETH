@@ -22,6 +22,23 @@ pub struct Lease {
     pub expires_at_ms: u64,
 }
 
+/// The start of a payload that carries more than the body (a message published over AMQP with properties):
+/// the magic, two short strings, a long string, then the body.
+pub const WRAPPED: &[u8] = b"\0MBQ1";
+
+/// The body of a queued message, or the payload as it is when there is nothing in front of it.
+pub fn body_of(payload: &[u8]) -> &[u8] {
+    let unwrap = || -> Option<&[u8]> {
+        let mut rest = payload.strip_prefix(WRAPPED)?;
+        for _ in 0..2 {
+            rest = rest.get(1 + usize::from(*rest.first()?)..)?;
+        }
+        let properties = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        rest.get(4usize.checked_add(properties)?..)
+    };
+    unwrap().unwrap_or(payload)
+}
+
 /// A state change that a durable owner must journal: a message became dead, or a dead message went back to ready.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueEvent {
@@ -62,11 +79,14 @@ pub enum Saved {
     Dead(Message),
     Attempts { offset: u64, attempts: u32 },
     EnqueuedAt { offset: u64, at_ms: u64 },
+    ClientData(String),
 }
 
 #[derive(Debug, Default)]
 pub struct WorkQueue {
     options: Option<QueueOptions>,
+    /// Kept with the queue for whoever serves it (the AMQP server); the queue does not read it.
+    client_data: Option<String>,
     next_offset: u64,
     ready: VecDeque<Message>,
     delayed: Vec<(u64, Message, u32)>, // (visible_at_ms, message, attempts)
@@ -256,9 +276,15 @@ impl WorkQueue {
 
     /// Leases up to `max` ready messages. Returns them with their attempt number.
     pub fn dequeue(&mut self, now_ms: u64, max: usize) -> Vec<Lease> {
+        let lease_ms = self.opts().lease_ms;
+        self.dequeue_for(now_ms, max, lease_ms)
+    }
+
+    /// Like `dequeue`, with leases of their own length. With `max` 0 it only does what is due: expired leases,
+    /// delayed messages, TTL and maximum length.
+    pub fn dequeue_for(&mut self, now_ms: u64, max: usize, lease_ms: u64) -> Vec<Lease> {
         self.promote(now_ms);
         let max_deliveries = self.opts().max_deliveries;
-        let lease_ms = self.opts().lease_ms;
         let mut out = Vec::new();
         while out.len() < max {
             let Some(message) = self.take_next() else { break };
@@ -271,7 +297,7 @@ impl WorkQueue {
             self.events.push(QueueEvent::Attempt(message.offset, attempt));
             self.token_seq += 1;
             let token = format!("{:x}-{}", message.offset, self.token_seq);
-            let lease = Lease { token: token.clone(), message, attempt, expires_at_ms: now_ms + lease_ms };
+            let lease = Lease { token: token.clone(), message, attempt, expires_at_ms: now_ms.saturating_add(lease_ms) };
             self.leased.insert(token, lease.clone());
             out.push(lease);
         }
@@ -305,6 +331,30 @@ impl WorkQueue {
             self.delayed.push((visible_at, lease.message, attempts));
         }
         true
+    }
+
+    /// Refuses a leased message for good: it moves to the dead-letter list at once.
+    pub fn reject(&mut self, token: &str) -> bool {
+        let Some(lease) = self.leased.remove(token) else { return false };
+        self.push_dead(lease.message);
+        true
+    }
+
+    /// Removes the messages that wait, ready or delayed, and returns their offsets. Leased ones stay.
+    pub fn purge(&mut self) -> Vec<u64> {
+        let delayed = self.delayed.drain(..).map(|(_, message, _)| message);
+        let gone: Vec<u64> = self.ready.drain(..).chain(delayed).map(|m| m.offset).collect();
+        for offset in &gone {
+            self.attempts.remove(offset);
+            self.enqueued_at.remove(offset);
+        }
+        gone
+    }
+
+    /// Takes out up to `max` dead letters, oldest first, for whoever forwards them.
+    pub fn take_dead(&mut self, max: usize) -> Vec<Message> {
+        let take = max.min(self.dead.len());
+        self.dead.drain(..take).collect()
     }
 
     /// Dead-lettered messages, oldest first.
@@ -344,8 +394,43 @@ impl WorkQueue {
     }
 
     /// The whole state, in an order that does not depend on hashing.
+    pub fn client_data(&self) -> Option<&str> {
+        self.client_data.as_deref()
+    }
+
+    pub fn set_client_data(&mut self, data: Option<String>) {
+        self.client_data = data;
+    }
+
+    /// True when time or the length limit would change the queue, also if nobody asks for messages.
+    pub fn expiry_due(&self, now_ms: u64) -> bool {
+        self.delayed.iter().any(|(at, ..)| *at <= now_ms)
+            || self.leased.values().any(|l| l.expires_at_ms <= now_ms)
+            || self.max_length.is_some_and(|max| self.ready.len() > max)
+            || self.ttl_ms.is_some_and(|ttl| self.ready.iter().any(|m| self.enqueued_at.get(&m.offset).is_some_and(|&at| now_ms.saturating_sub(at) > ttl)))
+    }
+
+    /// Gives back what is held on a lease longer than 30 days: leases kept by connections, when the node that had
+    /// the connections is gone. Returns how many.
+    pub fn release_held(&mut self, now_ms: u64) -> usize {
+        let limit = now_ms.saturating_add(30 * 24 * 3600 * 1000);
+        let mut held: Vec<(u64, String)> = self.leased.values().filter(|l| l.expires_at_ms > limit).map(|l| (l.message.offset, l.token.clone())).collect();
+        // Latest first, as each goes to the front.
+        held.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, token) in &held {
+            self.nack(now_ms, token, 0);
+        }
+        held.len()
+    }
+
+    /// Removes dead letters that were sent elsewhere.
+    pub fn drop_dead(&mut self, offsets: &[u64]) {
+        self.dead.retain(|m| !offsets.contains(&m.offset));
+    }
+
     pub fn export(&self) -> Vec<Saved> {
         let mut out = vec![Saved::Counters { next_offset: self.next_offset, token_seq: self.token_seq, ttl_ms: self.ttl_ms, max_length: self.max_length }];
+        out.extend(self.client_data.clone().map(Saved::ClientData));
         out.extend(self.ready.iter().cloned().map(Saved::Ready));
         out.extend(self.delayed.iter().map(|(at, m, n)| Saved::Delayed { visible_at_ms: *at, message: m.clone(), attempts: *n }));
         let mut leased: Vec<&Lease> = self.leased.values().collect();
@@ -368,6 +453,7 @@ impl WorkQueue {
                 (self.next_offset, self.token_seq, self.ttl_ms, self.max_length) = (next_offset, token_seq, ttl_ms, max_length);
             }
             Saved::Ready(message) => self.ready.push_back(message),
+            Saved::ClientData(data) => self.client_data = Some(data),
             Saved::Delayed { visible_at_ms, message, attempts } => self.delayed.push((visible_at_ms, message, attempts)),
             Saved::Leased(lease) => {
                 self.leased.insert(lease.token.clone(), lease);
@@ -380,6 +466,11 @@ impl WorkQueue {
                 self.enqueued_at.insert(offset, at_ms);
             }
         }
+    }
+
+    /// Leases that ran out and were not given back yet.
+    pub fn expired_leases(&self, now_ms: u64) -> usize {
+        self.leased.values().filter(|l| l.expires_at_ms <= now_ms).count()
     }
 
     pub fn stats(&self) -> Stats {

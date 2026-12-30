@@ -1,9 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["crates/macbeth-core", "crates/macbeth-log", "crates/macbeth-server", "crates/macbeth-client"]
+members = ["crates/macbeth-core", "crates/macbeth-log", "crates/macbeth-server", "crates/macbeth-client", "crates/macbeth-cli"]
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/fpassaro/MACBETH"
-rust-version = "1.75"
+repository = "https://github.com/francescopaolopassaro/MACBETH"
+homepage = "https://macbeth.digitalsolutions.it/"
+rust-version = "1.88"
+
+# Password hashing (210,000 rounds of SHA-256) takes seconds without optimisation, and the tests log in often.
+[profile.dev.package.macbeth-core]
+opt-level = 3

@@ -56,6 +56,20 @@ Macbeth__Cluster__Token=...
 <li>MQTT clients must publish to the leader: a follower closes the connection (MQTT 3.1.1 cannot redirect). Subscribers of any node receive committed messages.</li>
 <li>If no majority answers within 5 seconds the request fails with a timeout. It may still be committed later: use producer sequences (partitions, transactions) or tolerate duplicates.</li>
 </ul>
+<h2>A leader per partition</h2>
+<p>By default one leader takes every write. With <b>partition groups</b> the partitions of the partitioned topics are spread over several Raft groups, each with its own leader, and the leaders are spread over the nodes, so publishes to different partitions are taken by different machines. Everything else stays in the main log.</p>
+<pre>macbeth-server ... --cluster-partition-groups 3            # Rust
+Macbeth__Cluster__PartitionGroups=3                         # .NET (ClusterOptions.PartitionGroups)</pre>
+<ul>
+<li>Set the same number (0 to 64) on every node, when the cluster is created: it decides where the records are and <b>cannot be changed</b> afterwards. Nodes with another number are refused.</li>
+<li>Partition <i>p</i> of a topic belongs to group <i>(FNV-1a(topic) + p) mod groups</i>. With more partitions than groups, some partitions share a leader. About as many groups as nodes, or a small multiple, is a good start: every group has its own heartbeats and disk flushes.</li>
+<li>Publish to the leader of the partition. Another node answers "not leader" with its name. <code>CLUSTER PARTITIONS topic</code> (Rust) or <code>GET /cluster/partitions/{topic}</code> (.NET) lists the leader of each partition; <code>ClusterNode.PartitionLeader</code> in code.</li>
+<li>A publish without key and producer id goes to a partition led by the node you ask. With a producer id and sequence a retry goes to the same partition again and is not stored twice.</li>
+<li>Join, heartbeat, poll and commit still go to the leader of the cluster, which serves the records from its own copy.</li>
+<li><b>A transaction cannot publish to partitioned topics</b>: their partitions have different leaders. Transactions with main-log messages and group offsets work.</li>
+<li>Members are added and removed as usual; every group follows. Removing a node needs at least 3 members.</li>
+<li>Each group keeps its data beside the main one (<code>groups/g0</code> under the .NET data directory; <code>data.group0*</code> for Rust). .NET and Rust nodes can be mixed.</li>
+</ul>
 <h2>Not replicated</h2>
 <ul>
 <li>MQTT retained messages and sessions, deduplication keys, presence: they stay on the node that has them. A last will sent to a follower is lost.</li>
@@ -68,13 +82,15 @@ Macbeth__Cluster__Token=...
 <li>A removed node is not told: stop it. A node restarted empty under its old name forgets how it voted; add a new name instead when the cluster is in use.</li>
 <li>Without retention settings disk use grows with what was published. Recent messages are also held in the replicated log until the next snapshot.</li>
 <li>Upgrade all nodes together: a node without snapshot support cannot read a shortened log or the new messages.</li>
-<li>One replicated log and one leader for everything: adding nodes adds safety, not speed. A command is at most 3 MB.</li>
+<li>Without partition groups there is one leader for everything: adding nodes adds safety, not speed. With them, only publishes to partitioned topics are spread; queues, exchanges, the main log and consumer polls stay with one leader. A command is at most 3 MB.</li>
+<li>How much faster partition groups make a cluster has not been measured.</li>
 <li>After a crash a subscriber may get a few messages again.</li>
 <li>Peers prove they belong with the CA-signed certificate and the token; a holder of both can claim any node name.</li>
 </ul>
 <h2>Tested</h2>
 <ul>
 <li>A simulated network with lost, late and reordered messages, partitions and restarts (150 runs, both implementations, with and without compaction): never two leaders in a term, never two different committed entries at one position.</li>
+<li>Partition groups: three nodes and three groups (.NET processes in one test host, three real Rust servers, and one .NET node with two Rust servers), with leaders on different nodes, a node stopped and restarted, and, in the first two, a node added, a node removed and the whole cluster restarted without losing or duplicating a record. Retention in the groups on both.</li>
 <li>Membership, on both implementations: 150 simulated runs adding and removing voters under losses, partitions, crashes and snapshots; real servers adding nodes, removing stopped ones and the leader, and restarting; a mixed cluster admitting a Rust node and removing another.</li>
 <li>Snapshots, on both implementations: a transfer cut half way leaves the node as before; a leader with outdated knowledge of a follower still sends it everything; a node deleted and restarted gets the whole state, with or without a shortened log; retention trims all nodes alike (three .NET nodes by age, three Rust servers by size). Also one mixed cluster with a snapshot every 8 entries. A crash of the process in the middle of receiving a snapshot has not been tested directly.</li>
 <li>Three real Rust servers with mutual TLS; three .NET nodes with mutual TLS; one .NET node with two Rust servers. In the first two, queues, exchanges, partitioned topics, offsets, transactions and lease tokens are checked after the leader stops and after it returns; in the mixed one, partitioned topics and transactions.</li>

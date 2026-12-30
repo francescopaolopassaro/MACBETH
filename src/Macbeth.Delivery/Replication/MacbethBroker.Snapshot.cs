@@ -118,6 +118,8 @@ public sealed partial class MacbethBroker
             Exchanges.Export(lines);
         }
 
+        ExportAcl(lines);
+
         return lines;
     }
 
@@ -151,6 +153,8 @@ public sealed partial class MacbethBroker
                     break; // applied at the end
                 case "MB":
                     break; // the voters: the cluster node reads it
+                case "AC":
+                    break; // applied together, after the loop
                 case "T":
                     CreateOrGrow(f[1], Int(f[2])).RestoreRoundRobin(uint.Parse(f[3], CultureInfo.InvariantCulture));
                     break;
@@ -170,6 +174,8 @@ public sealed partial class MacbethBroker
                     break;
             }
         }
+
+        LoadAcl(lines);
 
         // Last, when the logs exist and hold what the lines say.
         foreach (var line in lines)
@@ -204,7 +210,7 @@ public sealed partial class MacbethBroker
             case "NW":
                 File.WriteAllText(Path.Combine(_dataDirectory, "queues", f[1], "dlq.replay"), f[2]);
                 break;
-            case "NC" or "NR" or "NP" or "NJ" or "NU" or "NF" or "NY" or "NA" or "ND":
+            case "NC" or "NR" or "NP" or "NJ" or "NU" or "NF" or "NY" or "NA" or "ND" or "NK":
                 Queue().Import(f);
                 break;
             case "NM":

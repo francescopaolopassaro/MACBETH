@@ -16,7 +16,7 @@ public static class SetupWizard
     {
         await output.WriteLineAsync("MACBETH setup");
         await output.WriteLineAsync("  1) memory    development only, data is lost on restart");
-        await output.WriteLineAsync("  2) postgres  recommended for production (EF Core migrations)");
+        await output.WriteLineAsync("  2) postgres  state and secrets in PostgreSQL, recommended for production");
         await output.WriteLineAsync("  3) redis     state and secrets in Redis");
 
         var choice = await AskAsync(input, output, "Choose the database [1-3]", "2");

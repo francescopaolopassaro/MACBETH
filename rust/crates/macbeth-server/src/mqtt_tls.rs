@@ -51,6 +51,23 @@ pub fn load_config_with_client_ca(cert_pem: &[u8], key_pem: &[u8], client_ca_pem
     Ok(Arc::new(config))
 }
 
+/// A client that trusts only the authorities of `ca_pem`, for the connection to a database.
+#[allow(deprecated)]
+pub fn client_config(ca_pem: &[u8]) -> io::Result<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    for ca in CertificateDer::pem_slice_iter(ca_pem) {
+        roots.add(ca.map_err(other)?).map_err(other)?;
+    }
+    if roots.is_empty() {
+        return Err(other("the authority file contains no certificate"));
+    }
+    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(other)?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
+
 /// One TLS connection: the rustls state and the socket used to write its output.
 pub struct Link {
     conn: Mutex<ServerConnection>,
@@ -75,8 +92,12 @@ impl Link {
     /// Encrypts and sends application bytes.
     pub fn write_plain(&self, bytes: &[u8]) -> io::Result<()> {
         let mut conn = self.conn.lock().unwrap();
-        conn.writer().write_all(bytes)?;
-        self.flush(&mut conn)
+        // A piece at a time: rustls holds only a limited amount of unsent data.
+        for piece in bytes.chunks(16 * 1024) {
+            conn.writer().write_all(piece)?;
+            self.flush(&mut conn)?;
+        }
+        Ok(())
     }
 }
 
@@ -84,11 +105,13 @@ impl Link {
 pub struct LinkReader {
     link: Arc<Link>,
     read_socket: TcpStream,
+    /// Bytes from the socket that rustls has not taken yet: it accepts a limited amount at a time.
+    pending: Vec<u8>,
 }
 
 impl LinkReader {
     pub fn new(link: Arc<Link>, read_socket: TcpStream) -> Self {
-        Self { link, read_socket }
+        Self { link, read_socket, pending: Vec::new() }
     }
 
     /// Limits how long a read waits for bytes from the client (the handshake included).
@@ -108,13 +131,18 @@ impl Read for LinkReader {
                     Err(e) => return Err(e),
                 }
             }
-            let mut buf = [0u8; 16 * 1024];
-            let n = self.read_socket.read(&mut buf)?;
-            if n == 0 {
-                return Ok(0);
+            if self.pending.is_empty() {
+                let mut buf = [0u8; 16 * 1024];
+                let n = self.read_socket.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(0);
+                }
+                self.pending.extend_from_slice(&buf[..n]);
             }
             let mut conn = self.link.conn.lock().unwrap();
-            conn.read_tls(&mut &buf[..n])?;
+            let mut rest = &self.pending[..];
+            let taken = conn.read_tls(&mut rest)?;
+            self.pending.drain(..taken);
             conn.process_new_packets().map_err(other)?;
             self.link.flush(&mut conn)?;
         }
@@ -165,6 +193,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let state = Arc::new(State::new(Log::open(dir.join("data"), DEFAULT_SEGMENT_BYTES).unwrap(), Groups::open(dir.join("g")).unwrap()));
         (dir, state)
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_reply_larger_than_the_tls_buffer_arrives_whole() {
+        let server_config = load_config_with_client_ca(SERVER_CERT, SERVER_KEY, None).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        let reply = sent.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let link = Arc::new(Link::new(server_config, stream.try_clone().unwrap()).unwrap());
+            let mut reader = LinkReader::new(Arc::clone(&link), stream);
+            let mut ask = [0u8; 1];
+            reader.read_exact(&mut ask).unwrap();
+            link.write_plain(&reply).unwrap();
+        });
+        let client_config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots())
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conn = ClientConnection::new(Arc::new(client_config), ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut tls = StreamOwned::new(conn, tcp);
+        tls.write_all(b"?").unwrap();
+        let mut got = vec![0; sent.len()];
+        tls.read_exact(&mut got).unwrap();
+        assert!(got == sent);
+        server.join().unwrap();
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn a_request_larger_than_the_tls_buffers_arrives_whole() {
+        let server_config = load_config_with_client_ca(SERVER_CERT, SERVER_KEY, None).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        let expected = sent.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let link = Arc::new(Link::new(server_config, stream.try_clone().unwrap()).unwrap());
+            let mut reader = LinkReader::new(Arc::clone(&link), stream);
+            let mut got = vec![0; expected.len()];
+            reader.read_exact(&mut got).unwrap();
+            assert!(got == expected);
+            link.write_plain(b"!").unwrap();
+        });
+        let client_config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots())
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conn = ClientConnection::new(Arc::new(client_config), ServerName::try_from("localhost").unwrap()).unwrap();
+        let mut tls = StreamOwned::new(conn, tcp);
+        tls.write_all(&sent).unwrap();
+        tls.flush().unwrap();
+        let mut done = [0u8; 1];
+        tls.read_exact(&mut done).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

@@ -1,0 +1,23 @@
+[package]
+name = "macbeth-server"
+version = "0.1.0"
+description = "Small MACBETH server for Linux and Windows: TCP text protocol over the Rust append-only log"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+
+[dependencies]
+macbeth-core = { version = "0.1.0", path = "../macbeth-core" }
+macbeth-log = { version = "0.1.0", path = "../macbeth-log" }
+# TLS for the MQTT listener only. macbeth-core and macbeth-log stay standard-library only.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# AES-256-GCM and random numbers for the secrets; already under rustls.
+ring = "0.17"
+postgres = "0.19"
+tokio-postgres-rustls = { version = "0.14.0", default-features = false }
+
+[dev-dependencies]
+macbeth-client = { path = "../macbeth-client", features = ["tls"] }

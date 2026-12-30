@@ -9,30 +9,38 @@ Exchanges, group commit, partitioned topics with consumer groups and idempotent 
 ## Gap to Kafka
 
 1. Compaction in a cluster.
-2. A leader per partition: today one leader takes all writes, so adding nodes does not add speed.
+2. Partition groups give partitions their own leaders, but: consumer polls still go to the cluster leader, transactions cannot span groups (needs two-phase commit), clients do not route by themselves, and the gain has not been measured.
 3. Cooperative (incremental) rebalancing: it is sticky but every member still has to take the new generation. MQTT bridge into partitions.
 4. Batching and compression on the wire and on disk.
 
 ## Gap to RabbitMQ
 
-1. AMQP 0-9-1, if existing clients must connect unchanged.
-2. Push delivery with a prefetch limit on the line protocol and HTTP (today consumers ask, with long polling; MQTT pushes).
-3. Message properties (headers travel in the routing key); reject-publish as an overflow choice; changing a queue's options after creation.
+1. AMQP 0-9-1 in a cluster has one leader for all queues (RabbitMQ spreads queue leaders), messages of at most 1 MiB, and no measurements. No virtual hosts or permissions, no `tx.*`, per-message expiration, single active consumer or policies. Tried with the .NET client only.
+2. Push delivery with a prefetch limit on the line protocol and HTTP (today consumers ask, with long polling; AMQP and MQTT push).
+3. Changing a queue's options after creation.
 4. Management UI for the Rust server; latency and rate metrics on both.
 
 ## Parity between .NET and Rust
 
 | Feature | .NET | Rust |
 |---|---|---|
-| HTTP admin API, secrets, tenants | yes | no |
-| Line protocol (bulk, groups, queues over TCP) | no (HTTP and MQTT) | yes |
+| HTTP API: queues, exchanges, partitioned topics, transactions, metrics | yes | yes |
+| Users and login, secrets, tenant state, services, streams, ACL, retained listing, maintenance, platform pages, cluster page over HTTP | yes | yes |
+| Queue routing rules fed by MQTT and `PUB` | yes | yes |
+| Line protocol `RETAIN`, `COMPACT`, `XPUB` priority | yes | yes |
+| Accounts, secrets and tenant state in Redis, shared between the two (tried with a stand-in, not a real Redis) | yes | yes |
+| PostgreSQL as the other choice of database, setup wizard (`--setup`) with a shared file | yes | yes |
+| ACL changes kept and replicated; lockout after wrong passwords | yes | yes |
+| Cluster that mixes the two, for queues, exchanges, streams and retained messages | no | no |
 
 ## Also open
 
-- CLI `macbeth`; control plane and reconciler.
+- Control plane and reconciler. The `macbeth` command does not manage users, secrets or tenants.
+- Login lockout shared between nodes (today per address and per node, both servers).
+- Accounts, secrets and tenant state against a real Redis, and a PostgreSQL in failover; platform pages against a real cluster and Docker.
 - A cluster test across real machines, long runs, disk-full and an external consistency checker.
 - Measurements against RabbitMQ and Kafka on the same machine (needs Docker), consume side and long runs, before any claim of being faster.
 - Group commit on a single node for partitioned topics, queue journals, MQTT sessions and transactions.
 - Mixed .NET/Rust clusters cannot replicate queues (their queue models differ).
 - Deferred by decision: Terraform, Docker, Kubernetes on a real cluster, Arduino, Raspberry.
-- NuGet and crates.io publishing: needs explicit authorization and a version.
+- NuGet and crates.io: 0.1.0 published on 2026-12-30. A new version needs explicit authorization and a version number.

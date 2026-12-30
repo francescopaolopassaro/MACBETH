@@ -33,7 +33,7 @@ foreach (var lease in await queue.DequeueAsync("orders", max: 10))
 <h2>Long polling</h2>
 <p>Instead of asking again and again, a consumer can wait up to 30 seconds for a message: <code>queue.DequeueAsync(max, wait)</code>, <code>?waitSeconds=</code> over HTTP, <code>QDEQ queue max waitMs</code>, <code>MacbethRustClient.QueueDequeueAsync(queue, max, wait)</code>, <code>queue_dequeue_wait</code> in Rust.</p>
 <h2>Dead letters</h2>
-<p>Inspect them with <code>GET /api/v1/queues/{name}/dlq</code>. After fixing the cause, <code>client.ReplayDeadLettersAsync("orders")</code> puts them back in the queue. Each dead letter is replayed once.</p>
+<p>Inspect them with <code>GET /api/v1/queues/{name}/dlq</code>. After fixing the cause, <code>client.ReplayDeadLettersAsync("orders")</code> puts them back in the queue, with the priority they had. Each dead letter is replayed once.</p>
 <h2>HTTP endpoints</h2>
 <table>
 <tr><th>Method and path</th><th>Purpose</th></tr>
@@ -74,10 +74,14 @@ await drainer.RunAsync(batch: 50, idle: TimeSpan.FromSeconds(1), ct: stopToken);
 <li>Delivery is at least once: a worker must be safe to run the same message twice.</li>
 <li>The queue client is in the .NET SDK and, for <code>macbeth-server</code>, in the Rust crate <code>macbeth-client</code>.</li>
 </ul>
+<h2>Order after a return</h2>
+<p>A message given back without delay, or whose lease expired, is the next one of its priority, on both servers. One that waited for a delay goes to the back.</p>
+<h2>A message put straight into a queue</h2>
+<p><code>Enqueue</code>, <code>QPUB</code> and an AMQP publish belong to that queue only: other queues, streams and <code>READ</code> do not see it. In the .NET log it is stored under <code>$q/{queue}/{topic}</code>; topics starting with <code>$q/</code> cannot be published to. Messages enqueued by an earlier build stay visible to the others, as before.</p>
 <h2>Priority</h2>
 <p>Each message can have a priority from 0 (lowest) to 9 (highest). Higher priorities are delivered first; messages with equal priority keep their arrival order.</p>
 <pre>queue.EnqueueWithPriority(new MessageEnvelope("jobs/a", payload, now), priority: 9);   // .NET
 client.queue_enqueue_with_priority("jobs", "jobs/a", payload, 9);                    // Rust</pre>
-<p>Durability: in .NET the priority is written to <code>queue.journal</code> (a <code>P</code> line, only for non-zero priorities) before the message is made ready, so it survives a restart. A crash between the log append and that journal line leaves the message at priority 0. The Rust server keeps a journal per queue (messages, priority and acknowledgements) and restores it on start; see the Rust server manual. Dead letters and delayed retries are journaled too.</p>
+<p>Durability: in .NET a message put in a queue directly is written to <code>queue.journal</code> (a <code>P</code> line with its priority) before it is made ready, so it survives a restart even if no routing rule of the queue takes its topic. A crash between the log append and that journal line leaves the message as an ordinary log record: priority 0 if the rules take it, not in the queue otherwise. The Rust server keeps a journal per queue (messages, priority and acknowledgements) and restores it on start; see the Rust server manual. Dead letters and delayed retries are journaled too.</p>
 </main></body>
 </html>

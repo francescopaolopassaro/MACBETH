@@ -70,7 +70,7 @@ public sealed partial class MacbethBroker
             if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
         }
 
-        foreach (var name in new[] { "definitions.json", "exchanges.json", "transaction.journal", "transaction.producers" })
+        foreach (var name in new[] { "definitions.json", "exchanges.json", "transaction.journal", "transaction.producers", "acl.json" })
         {
             File.Delete(Path.Combine(_dataDirectory, name));
         }
@@ -114,6 +114,11 @@ public sealed partial class MacbethBroker
     {
         var cluster = Cluster!;
         cluster.RequireLeader();
+        if (cluster.PartitionGroups > 0 && transaction.Partitioned.Count > 0)
+        {
+            throw new NotSupportedException("With partition groups a transaction cannot publish to partitioned topics: their partitions have different leaders.");
+        }
+
         var entry = new StringBuilder().Append(CultureInfo.InvariantCulture, $"TX {producerId ?? "-"} {sequence}");
         void Message(string kind, string topic, MessageEnvelope e) =>
             entry.Append(CultureInfo.InvariantCulture, $" {kind}:{e.TimestampMs}:{Base64(topic)}:{Key(e.Key)}:{Convert.ToBase64String(e.Payload.Span)}");
@@ -154,6 +159,15 @@ public sealed partial class MacbethBroker
                 (GetPartitionedTopic(f[1]) ?? throw new KeyNotFoundException($"Partitioned topic '{f[1]}' does not exist."))
                     .AddPartitions(int.Parse(f[2], CultureInfo.InvariantCulture));
                 return true;
+            case "PQ":
+            {
+                // A partition group: the partition was chosen by the leader.
+                var envelope = new MessageEnvelope(Text(f[5]), Convert.FromBase64String(f[7]),
+                    long.Parse(f[4], CultureInfo.InvariantCulture), f[6] == "-" ? null : Text(f[6][1..]));
+                var topic = GetPartitionedTopic(envelope.Topic) ?? throw new KeyNotFoundException($"Partitioned topic '{envelope.Topic}' does not exist.");
+                return topic.PublishTo(int.Parse(f[1], CultureInfo.InvariantCulture), envelope, f[2] == "-" ? null : f[2], long.Parse(f[3], CultureInfo.InvariantCulture));
+            }
+
             case "PP":
             {
                 var envelope = new MessageEnvelope(Text(f[4]), Convert.FromBase64String(f[6]),
@@ -203,8 +217,31 @@ public sealed partial class MacbethBroker
                 return Queue().Ack(a[1]!);
             case "queue.nack":
                 return Queue().Nack(a[1]!, TimeSpan.FromTicks(Long(2)));
+            case "queue.reject":
+                return Queue().Reject(a[1]!);
+            case "queue.purge":
+                return Queue().Purge();
+            case "queue.catchup":
+                Queue().CatchUp();
+                return true;
+            case "queue.expire":
+                Queue().ExpireDue();
+                return true;
+            case "queue.release":
+                return Queue().ReleaseHeld();
+            case "queue.delete":
+                return DeleteQueue(a[0]!);
+            case "queue.deadletters.drop":
+                DropDeadLetters(a[0]!, Long(1));
+                return true;
+            case "exchange.delete":
+                return DeleteExchange(a[0]!);
             case "queue.replay":
                 return ReplayDeadLetters(a[0]!, Int(1));
+            case "acl.add":
+                return ChangeAcl(new AclChange(true, a[0]!, Enum.Parse<Macbeth.Core.Security.AclAction>(a[1]!), a[2]!, a[3] == "1")) || true;
+            case "acl.remove":
+                return ChangeAcl(new AclChange(false, a[0]!, Enum.Parse<Macbeth.Core.Security.AclAction>(a[1]!), a[2]!, false));
             case "stream.create":
                 return CreateStream(a[0]!, JsonSerializer.Deserialize<List<RoutingRule>>(a[1]!));
             case "stream.commit":
@@ -219,7 +256,7 @@ public sealed partial class MacbethBroker
             case "exchange.unbind":
                 return Unbind(a[0]!, a[1]!, a[2]!);
             case "exchange.publish":
-                return PublishToExchange(a[0]!, a[1]!, Convert.FromBase64String(a[2]!), a[3]);
+                return PublishToExchange(a[0]!, a[1]!, Convert.FromBase64String(a[2]!), a[3], a.Length > 4 ? Int(4) : 0);
             default:
                 throw new InvalidDataException("Unknown cluster operation.");
         }

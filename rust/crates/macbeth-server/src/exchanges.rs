@@ -12,7 +12,6 @@
 
 use crate::{b64_decode, enqueue, State};
 use macbeth_core::topic::{is_valid_filter, is_valid_topic_name, matches};
-use macbeth_log::partitioned::is_valid_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -94,8 +93,80 @@ impl Exchanges {
         self.save()
     }
 
+    pub(crate) fn kind(&self, name: &str) -> Option<&str> {
+        self.kinds.get(name).map(String::as_str)
+    }
+
+    pub(crate) fn declare(&mut self, name: &str, kind: &str) -> io::Result<()> {
+        if !self.kinds.contains_key(name) {
+            self.kinds.insert(name.into(), kind.into());
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// The caller has checked that the exchange and the destination exist.
+    pub(crate) fn bind(&mut self, exchange: &str, destination: &str, pattern: &str) -> io::Result<Result<(), &'static str>> {
+        let valid = match self.kind(exchange) {
+            None => return Ok(Err("no such exchange")),
+            Some("direct") => pattern.is_empty() || is_valid_topic_name(pattern),
+            Some("topic") => is_valid_filter(pattern),
+            Some("headers") => is_headers_pattern(pattern),
+            Some("words") => !pattern.chars().any(|c| c.is_whitespace() || c.is_control()),
+            Some(_) => true,
+        };
+        if !valid {
+            return Ok(Err("bad pattern"));
+        }
+        if self.bindings.len() >= MAX_BINDINGS {
+            return Ok(Err("too many bindings"));
+        }
+        if self.bindings.insert((exchange.into(), destination.into(), pattern.into())) {
+            self.save()?;
+        }
+        Ok(Ok(()))
+    }
+
+    pub(crate) fn unbind(&mut self, exchange: &str, destination: &str, pattern: &str) -> io::Result<bool> {
+        let removed = self.bindings.remove(&(exchange.to_string(), destination.to_string(), pattern.to_string()));
+        if removed {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
+    /// Destination and pattern of each binding of an exchange.
+    pub(crate) fn bindings_of<'a>(&'a self, exchange: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.bindings.iter().filter(move |(x, _, _)| x == exchange).map(|(_, d, p)| (d.as_str(), p.as_str()))
+    }
+
+    pub(crate) fn has_bindings(&self, exchange: &str) -> bool {
+        self.bindings.iter().any(|(x, _, _)| x == exchange)
+    }
+
+    /// Forgets the bindings to a queue (or `x:exchange`).
+    pub(crate) fn remove_destination(&mut self, destination: &str) -> io::Result<()> {
+        let before = self.bindings.len();
+        self.bindings.retain(|(_, d, _)| d != destination);
+        if self.bindings.len() != before {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Removes an exchange and every binding from or to it.
+    pub(crate) fn remove(&mut self, name: &str) -> io::Result<bool> {
+        if self.kinds.remove(name).is_none() {
+            return Ok(false);
+        }
+        let as_destination = format!("x:{name}");
+        self.bindings.retain(|(x, d, _)| x != name && *d != as_destination);
+        self.save()?;
+        Ok(true)
+    }
+
     /// Queues that take a message with this routing key, or None when the exchange does not exist.
-    fn route(&self, exchange: &str, routing_key: &str) -> Option<BTreeSet<String>> {
+    pub(crate) fn route(&self, exchange: &str, routing_key: &str) -> Option<BTreeSet<String>> {
         self.kinds.get(exchange)?;
         let mut queues = BTreeSet::new();
         let mut seen = BTreeSet::from([exchange]);
@@ -106,6 +177,7 @@ impl Exchanges {
                 "direct" => pattern == routing_key,
                 "topic" => matches(pattern, routing_key),
                 "headers" => headers_match(pattern, routing_key),
+                "words" => words_match(pattern, routing_key),
                 _ => true,
             };
             for (_, destination, _) in self.bindings.iter().filter(|(x, _, p)| x == current && takes(p)) {
@@ -143,6 +215,33 @@ fn headers_match(pattern: &str, headers: &str) -> bool {
     }
 }
 
+/// The AMQP topic exchange: words separated by dots, `*` for one word, `#` for any number.
+/// Linear in the two lengths: no pattern can make it slow.
+fn words_match(pattern: &str, key: &str) -> bool {
+    let words: Vec<&str> = key.split('.').collect();
+    // reached[i]: the pattern so far matches the first i words.
+    let mut reached = vec![false; words.len() + 1];
+    reached[0] = true;
+    for part in pattern.split('.') {
+        if part == "#" {
+            for i in 1..=words.len() {
+                reached[i] |= reached[i - 1];
+            }
+            continue;
+        }
+        for i in (1..=words.len()).rev() {
+            reached[i] = reached[i - 1] && (part == "*" || part == words[i - 1]);
+        }
+        reached[0] = false;
+    }
+    reached[words.len()]
+}
+
+/// Exchange names: 1 to 127 letters, digits, '-', '_' or '.'.
+pub(crate) fn is_exchange_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 127 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
 pub fn is_command(command: &str) -> bool {
     ["XDECLARE", "XBIND", "XUNBIND", "XPUB"].iter().any(|c| command.eq_ignore_ascii_case(c))
 }
@@ -153,7 +252,7 @@ pub fn handle(line: &str, state: &State, out: &mut impl Write) -> io::Result<()>
     match (command.as_str(), &words[1..]) {
         ("XDECLARE", &[name, kind]) => {
             let kind = kind.to_ascii_lowercase();
-            if !is_valid_name(name) || !["direct", "topic", "fanout", "headers"].contains(&kind.as_str()) {
+            if !is_exchange_name(name) || !["direct", "topic", "fanout", "headers", "words"].contains(&kind.as_str()) {
                 return writeln!(out, "ERR bad exchange name or type");
             }
             let mut exchanges = state.exchanges.lock().unwrap();
@@ -175,30 +274,14 @@ pub fn handle(line: &str, state: &State, out: &mut impl Write) -> io::Result<()>
             if queue.strip_prefix("x:").is_some_and(|other| !exchanges.kinds.contains_key(other)) {
                 return writeln!(out, "ERR no such exchange");
             }
-            let valid = match exchanges.kinds.get(exchange).map(String::as_str) {
-                None => return writeln!(out, "ERR no such exchange"),
-                Some("direct") => is_valid_topic_name(pattern),
-                Some("topic") => is_valid_filter(pattern),
-                Some("headers") => is_headers_pattern(pattern),
-                Some(_) => true,
-            };
-            if !valid {
-                return writeln!(out, "ERR bad pattern");
+            match exchanges.bind(exchange, queue, pattern)? {
+                Ok(()) => writeln!(out, "OK"),
+                Err(why) => writeln!(out, "ERR {why}"),
             }
-            if exchanges.bindings.len() >= MAX_BINDINGS {
-                return writeln!(out, "ERR too many bindings");
-            }
-            if exchanges.bindings.insert((exchange.into(), queue.into(), pattern.into())) {
-                exchanges.save()?;
-            }
-            writeln!(out, "OK")
         }
         ("XUNBIND", &[exchange, queue, pattern]) => {
             let mut exchanges = state.exchanges.lock().unwrap();
-            let removed = exchanges.bindings.remove(&(exchange.to_string(), queue.to_string(), pattern.to_string()));
-            if removed {
-                exchanges.save()?;
-            }
+            let removed = exchanges.unbind(exchange, queue, pattern)?;
             writeln!(out, "OK {}", u8::from(removed))
         }
         ("XPUB", &[exchange, routing_key, payload, ref rest @ ..]) if rest.len() <= 1 => {

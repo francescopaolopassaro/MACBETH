@@ -1,0 +1,19 @@
+[package]
+name = "macbeth-cli"
+version = "0.1.0"
+description = "The `macbeth` command: work with a MACBETH server (.NET or Rust) from a terminal"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["messaging", "broker", "queue", "cli"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "macbeth"
+path = "src/main.rs"
+
+[dependencies]
+macbeth-client = { version = "0.1.0", path = "../macbeth-client", features = ["tls"] }

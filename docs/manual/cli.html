@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>The macbeth command - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>The <code>macbeth</code> command</h1>
+<p>A single executable to work with a server from a terminal. It speaks the <a href="line-protocol.html">line protocol</a>, so it works with <code>macbeth-server</code> and with a .NET server that has <code>Macbeth:Line:Port</code> set.</p>
+<h2>Build or install</h2>
+<pre>cd rust
+cargo build --release -p macbeth-cli        # target/release/macbeth
+cargo install --path crates/macbeth-cli     # or into ~/.cargo/bin</pre>
+<h2>Connect</h2>
+<table>
+<tr><th>Option</th><th>Meaning</th></tr>
+<tr><td><code>--server host:port</code></td><td>default <code>127.0.0.1:1884</code>, or <code>MACBETH_SERVER</code></td></tr>
+<tr><td><code>--token-file file</code></td><td>the token of the server; or <code>MACBETH_TOKEN</code>. There is no option to type it on the command line, where others could see it</td></tr>
+<tr><td><code>--tls-ca file</code></td><td>connect with TLS; <code>--tls-cert</code> and <code>--tls-key</code> for a client certificate, <code>--server-name</code> for the name in the certificate</td></tr>
+</table>
+<h2>Commands</h2>
+<pre>macbeth ping
+macbeth publish sensors/room1 "21.5"
+macbeth read 0 100
+macbeth tail
+macbeth queue create orders --deliveries 5 --lease 30000 --dead-letter-topic orders.failed --ttl 60000 --max 10000
+macbeth queue publish orders orders/new @order.json --priority 5
+macbeth queue get orders 10 --wait 5000 [--ack]
+macbeth queue ack|nack orders &lt;token&gt;
+macbeth queue stats|replay orders
+macbeth exchange declare events topic
+macbeth exchange bind events orders orders/#
+macbeth exchange publish events orders/new "..."
+macbeth topic create readings 8
+macbeth topic publish readings "..." --key sensor-1
+macbeth topic grow|lag|compact ...
+macbeth group list|lag|commit ...
+macbeth cluster [status|members|add node host:port|remove node|partitions topic]
+macbeth raw PRESENCE LIST</pre>
+<p>A text of <code>-</code> is read from standard input and <code>@file</code> from a file. A payload that is not text is shown as <code>base64:...</code>. The exit code is 1 when the server refuses or cannot be reached.</p>
+<p><code>queue get</code> without <code>--ack</code> only leases: the message comes back when the lease ends, unless it is acknowledged with its token.</p>
+<h2>Not in the command</h2>
+<p>Users, secrets, tenants and the platform pages are managed through the .NET server's HTTP API. On Windows, prefer <code>127.0.0.1</code> to <code>localhost</code>: each command otherwise waits about two seconds for the IPv6 address first.</p>
+</main></body>
+</html>

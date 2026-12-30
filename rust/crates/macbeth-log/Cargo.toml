@@ -5,8 +5,9 @@ description = "Append-only segmented log for MACBETH, byte-compatible with the .
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
 readme = "README.md"
 
 [dependencies]
-macbeth-core = { path = "../macbeth-core" }
+macbeth-core = { version = "0.1.0", path = "../macbeth-core" }

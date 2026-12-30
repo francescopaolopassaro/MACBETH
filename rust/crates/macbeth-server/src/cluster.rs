@@ -25,6 +25,7 @@ use crate::{b64_decode, b64_encode, partitions, snapshot, txn, State};
 use macbeth_core::frame::Envelope;
 use macbeth_core::password::equal_ct;
 use macbeth_core::raft::{self, FileStorage, Message, Outbox, Raft, Role, Storage, Timing};
+use macbeth_log::partitioned::key_hash;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -88,6 +89,61 @@ pub struct Config {
     pub snapshot_every: u64,
     /// This node is being added to a running cluster: it has no vote until the leader admits it.
     pub join: bool,
+    /// One server state and Raft directory for each partition group (see `group_state`); empty keeps every partition
+    /// in the one replicated log. The same number on every node, fixed with the first start.
+    pub groups: Vec<(Arc<State>, PathBuf)>,
+}
+
+pub const MAX_PARTITION_GROUPS: usize = 64;
+
+/// The state that holds the partitions of one group, under `<data>.group<n>`.
+pub fn group_state(data: &str, group: usize, retention: crate::retention::Retention) -> io::Result<(Arc<State>, PathBuf)> {
+    let data = format!("{data}.group{group}");
+    reset_derived(&data)?;
+    let mut log = macbeth_log::Log::open(&data, retention.segment_bytes.unwrap_or(macbeth_log::DEFAULT_SEGMENT_BYTES))?;
+    log.set_segment_max_age(retention.segment_age_ms);
+    let mut state = State::new(log, macbeth_log::groups::Groups::open(format!("{data}.groups"))?);
+    state.fsync = false;
+    state.retention = retention;
+    state.partitioned_dir = format!("{data}.partitioned").into();
+    state.open_transactions(format!("{data}.transaction").into())?;
+    state.exchanges = Mutex::new(crate::exchanges::Exchanges::open(format!("{data}.exchanges").into())?);
+    Ok((Arc::new(state), format!("{data}.raft").into()))
+}
+
+/// What the logs of a node share: one identity, one set of peers.
+struct Node {
+    id: String,
+    peers: Vec<(String, String)>,
+    token: String,
+    tls: Option<Arc<Tls>>,
+    snapshot_every: u64,
+    join: bool,
+    groups: usize,
+}
+
+/// The records of a topic in the partition groups.
+struct GroupRecords {
+    cluster: Weak<Cluster>,
+    topic: String,
+}
+
+impl GroupRecords {
+    fn shard(&self, partition: u32) -> Option<Arc<Mutex<macbeth_log::partitioned::PartitionedTopic>>> {
+        let shard = self.cluster.upgrade()?.shard_state(&self.topic, partition)?.partitioned(&self.topic).ok().flatten()?;
+        let known = partition < shard.lock().unwrap().partition_count();
+        known.then_some(shard)
+    }
+}
+
+impl macbeth_log::partitioned::Remote for GroupRecords {
+    fn bounds(&self, partition: u32) -> (i64, i64) {
+        self.shard(partition).and_then(|s| s.lock().unwrap().bounds(partition)).unwrap_or_default()
+    }
+
+    fn read(&self, partition: u32, from: i64, max: usize) -> io::Result<Vec<macbeth_core::frame::Record>> {
+        self.shard(partition).map_or_else(|| Ok(Vec::new()), |s| s.lock().unwrap().read(partition, from, max))
+    }
 }
 
 /// How this node reaches another.
@@ -167,6 +223,12 @@ pub struct Cluster {
     state: Weak<State>,
     started: Instant,
     dialer: Dialer,
+    /// Set in a partition group: the cluster it belongs to, and its number.
+    parent: std::sync::OnceLock<Weak<Cluster>>,
+    group: usize,
+    /// The partition groups, and the states that hold their records.
+    groups: Vec<(Arc<Cluster>, Arc<State>)>,
+    round_robin: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) fn key_field(key: Option<&str>) -> String {
@@ -217,7 +279,7 @@ pub fn reset_derived(data: &str) -> io::Result<()> {
             _ => {}
         }
     }
-    for file in ["exchanges", "transaction", "transaction.producers"] {
+    for file in ["exchanges", "transaction", "transaction.producers", "acl"] {
         match std::fs::remove_file(format!("{data}.{file}")) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -257,11 +319,68 @@ impl Cluster {
         if !dir.join("raft.log").exists() && used {
             return refuse("cluster mode needs an empty data directory");
         }
+        record_groups(dir, config.groups.len())?;
 
+        let node = Node {
+            id: config.id,
+            peers: config.peers,
+            token: config.token,
+            tls: config.tls.map(Arc::new),
+            snapshot_every: config.snapshot_every,
+            join: config.join,
+            groups: config.groups.len(),
+        };
+        let groups = config
+            .groups
+            .into_iter()
+            .enumerate()
+            .map(|(i, (state, dir))| Cluster::open(&state, &node, &dir, i, Vec::new()).map(|c| (c, state)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let cluster = Cluster::open(state, &node, dir, 0, groups)?;
+        for (group, _) in &cluster.groups {
+            let _ = group.parent.set(Arc::downgrade(&cluster));
+        }
+
+        for one in cluster.groups.iter().map(|(c, _)| c).chain([&cluster]) {
+            let ticking = Arc::downgrade(one);
+            thread::spawn(move || {
+                while let Some(cluster) = ticking.upgrade() {
+                    cluster.step(|raft, now| raft.tick(now));
+                    drop(cluster);
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+        }
+        for (group, _) in &cluster.groups {
+            let supervised = Arc::downgrade(group);
+            thread::spawn(move || {
+                while let Some(group) = supervised.upgrade() {
+                    group.supervise();
+                    drop(group);
+                    thread::sleep(Duration::from_millis(500));
+                }
+            });
+        }
+        let accepting = Arc::downgrade(&cluster);
+        let (token, tls) = (node.token, node.tls);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (cluster, token, tls) = (accepting.clone(), token.clone(), tls.clone());
+                thread::spawn(move || {
+                    let _ = receive_loop(stream, &token, tls.as_deref(), &cluster);
+                });
+            }
+        });
+        Ok(cluster)
+    }
+
+    /// Opens one replicated log of the node: the main one (with its `groups`), or that of partition group `group`.
+    fn open(state: &Arc<State>, node: &Node, dir: &Path, group: usize, groups: Vec<(Arc<Cluster>, Arc<State>)>) -> io::Result<Arc<Cluster>> {
+        let refuse = |text: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, text.to_string()));
         let started = Instant::now();
-        let peers: Vec<String> = config.peers.iter().map(|(id, _)| id.clone()).collect();
+        let peers: Vec<String> = node.peers.iter().map(|(id, _)| id.clone()).collect();
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
-            ^ raft_seed(&config.id);
+            ^ raft_seed(&node.id).wrapping_add(group as u64);
         let mut storage = FileStorage::open(dir)?;
         let saved = snapshot::read(dir)?;
         let meta = saved.as_ref().map_or_else(snapshot::Meta::default, |(meta, _)| *meta);
@@ -279,8 +398,8 @@ impl Cluster {
         }
         let marker = dir.join("raft.applied");
         let delivered = std::fs::read_to_string(&marker).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0).max(meta.index);
-        let mut raft = Raft::new(&config.id, &peers, storage, Timing::default(), seed, 0);
-        if config.join {
+        let mut raft = Raft::new(&node.id, &peers, storage, Timing::default(), seed, 0);
+        if node.join {
             raft.join();
         }
         if let Some((_, lines)) = &saved {
@@ -288,9 +407,13 @@ impl Cluster {
         }
         raft.restore_applied(meta.index);
         raft.restore_commit(delivered);
-        let tls = config.tls.map(Arc::new);
-        let dialer = Dialer { hello: format!("HELLO {} {} rust\n", config.id, config.token), tls: tls.clone() };
-        let senders = config.peers.iter().map(|(id, address)| (id.clone(), dialer.link(address))).collect();
+        let channel = match (node.groups, groups.is_empty()) {
+            (0, _) => String::new(),
+            (count, false) => format!(" -/{count}"),
+            (count, true) => format!(" {group}/{count}"),
+        };
+        let dialer = Dialer { hello: format!("HELLO {} {} rust{channel}\n", node.id, node.token), tls: node.tls.clone() };
+        let senders = node.peers.iter().map(|(id, address)| (id.clone(), dialer.link(address))).collect();
         let cluster = Arc::new(Cluster {
             inner: Mutex::new(Inner {
                 raft,
@@ -302,7 +425,7 @@ impl Cluster {
                 saved: delivered,
                 saved_at: Instant::now(),
                 dir: dir.to_path_buf(),
-                snapshot_every: config.snapshot_every,
+                snapshot_every: node.snapshot_every,
                 snapshot: meta,
                 partitions_at,
                 sending: None,
@@ -314,6 +437,10 @@ impl Cluster {
             state: Arc::downgrade(state),
             started,
             dialer,
+            parent: std::sync::OnceLock::new(),
+            group,
+            groups,
+            round_robin: std::sync::atomic::AtomicUsize::new(0),
         });
         if state.cluster.set(Arc::clone(&cluster)).is_err() {
             return refuse("this server is already in a cluster");
@@ -323,26 +450,126 @@ impl Cluster {
             cluster.learn_addresses(&mut inner);
             cluster.apply(&mut inner)?;
         }
-
-        let ticking = Arc::downgrade(&cluster);
-        thread::spawn(move || {
-            while let Some(cluster) = ticking.upgrade() {
-                cluster.step(|raft, now| raft.tick(now));
-                drop(cluster);
-                thread::sleep(Duration::from_millis(20));
-            }
-        });
-        let accepting = Arc::downgrade(&cluster);
-        let token = config.token;
-        thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (cluster, token, tls) = (accepting.clone(), token.clone(), tls.clone());
-                thread::spawn(move || {
-                    let _ = receive_loop(stream, &token, tls.as_deref(), &cluster);
-                });
-            }
-        });
         Ok(cluster)
+    }
+
+    pub fn partition_groups(&self) -> usize {
+        self.groups.len()
+    }
+
+    /// The group that replicates a partition: the same on every node, .NET or Rust.
+    fn group_of(&self, topic: &str, partition: u32) -> usize {
+        ((u64::from(key_hash(topic)) + u64::from(partition)) % self.groups.len() as u64) as usize
+    }
+
+    fn shard_state(&self, topic: &str, partition: u32) -> Option<&Arc<State>> {
+        (!self.groups.is_empty()).then(|| &self.groups[self.group_of(topic, partition)].1)
+    }
+
+    /// Makes a topic of this node read its records from the groups.
+    pub(crate) fn attach(self: &Arc<Cluster>, name: &str, topic: &mut macbeth_log::partitioned::PartitionedTopic) {
+        if !self.groups.is_empty() && !topic.has_remote() {
+            topic.set_remote(Arc::new(GroupRecords { cluster: Arc::downgrade(self), topic: name.to_string() }));
+        }
+    }
+
+    /// The node that takes the publishes of a partition, when known.
+    pub fn partition_leader(&self, topic: &str, partition: u32) -> Option<String> {
+        let cluster = if self.groups.is_empty() { self } else { &*self.groups[self.group_of(topic, partition)].0 };
+        cluster.inner.lock().unwrap().raft.leader().map(str::to_owned)
+    }
+
+    /// Retention of the partitions held by the groups; each group's leader decides for it.
+    pub(crate) fn retain_groups(&self) -> io::Result<usize> {
+        self.groups.iter().map(|(_, state)| state.apply_retention()).sum()
+    }
+
+    /// Publishes to the group of the message's partition. A key decides the partition; without one, a partition this
+    /// node leads takes it, or, for a producer with sequence numbers, one that a retry finds again.
+    pub fn publish_partitioned(&self, envelope: &Envelope, partitions: u32, producer: Option<(&str, u64)>) -> Result<String, PublishError> {
+        let topic = envelope.topic.as_str();
+        let partition = match (&envelope.key, producer) {
+            (Some(key), _) => key_hash(key) % partitions,
+            (None, Some((id, sequence))) => key_hash(&format!("{id}/{sequence}")) % partitions,
+            (None, None) => {
+                let led: Vec<u32> = (0..partitions).filter(|p| self.groups[self.group_of(topic, *p)].0.is_leader()).collect();
+                if led.is_empty() {
+                    return Err(PublishError::NotLeader(self.partition_leader(topic, 0)));
+                }
+                led[self.round_robin.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % led.len()]
+            }
+        };
+        let (group, state) = &self.groups[self.group_of(topic, partition)];
+        if !group.is_leader() {
+            return Err(group.not_leader());
+        }
+        // A group learns of a topic, or of its new partitions, from its own log: no order between logs matters.
+        match state.partitioned(topic).map_err(PublishError::Io)? {
+            None => drop(group.execute(format!("PC {topic} {partitions}"))?),
+            Some(shard) => {
+                let count = shard.lock().unwrap().partition_count();
+                if count < partitions {
+                    group.execute(format!("PG {topic} {partitions}"))?;
+                }
+            }
+        }
+        let (id, sequence) = producer.unwrap_or(("-", 0));
+        group.execute(format!(
+            "PQ {partition} {id} {sequence} {} {} {} {}",
+            envelope.timestamp_ms,
+            b64_encode(topic.as_bytes()),
+            key_field(envelope.key.as_deref()),
+            b64_encode(&envelope.payload)
+        ))
+    }
+
+    fn address_of(&self, id: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap();
+        let added = inner.raft.config().and_then(|c| c.split(' ').skip(2).filter_map(|p| p.split_once('=')).find(|(i, _)| *i == id).map(|(_, a)| a.to_string()));
+        added.or_else(|| inner.peers.get(id).map(|link| link.address.clone()))
+    }
+
+    /// The leader of a group gives it the members of the cluster, and hands over to the node meant to lead it. A change
+    /// that does not go through now is tried again later.
+    fn supervise(&self) {
+        let Some(parent) = self.parent.get().and_then(Weak::upgrade) else { return };
+        if !self.is_leader() {
+            return;
+        }
+        let (wanted, members) = (parent.members(), self.members());
+        if let Some(missing) = wanted.iter().find(|m| !members.contains(m)) {
+            if let Some(address) = parent.address_of(missing) {
+                let _ = self.add_node(missing, &address);
+            }
+        } else if let Some(extra) = members.iter().find(|m| !wanted.contains(m)) {
+            let _ = self.remove_node(extra);
+        } else {
+            // Spread over the nodes, so that each does part of the work.
+            let preferred = &members[self.group % members.len()];
+            let mut inner = self.inner.lock().unwrap();
+            if preferred != inner.raft.id() {
+                let out = inner.raft.transfer_leadership(preferred);
+                self.send(&mut inner, out);
+            }
+        }
+    }
+
+    /// The log a connection is for: `g/n` names a partition group, `-/n` or nothing the main one.
+    fn target(self: &Arc<Cluster>, words: &[&str]) -> Option<Arc<Cluster>> {
+        if self.groups.is_empty() {
+            return words.is_empty().then(|| Arc::clone(self));
+        }
+        let [word] = words else { return None };
+        match word.split_once('/') {
+            Some((group, count)) if count.parse() == Ok(self.groups.len()) => match group {
+                "-" => Some(Arc::clone(self)),
+                g => g.parse::<usize>().ok().and_then(|g| self.groups.get(g)).map(|(c, _)| Arc::clone(c)),
+            },
+            _ => {
+                eprintln!("cluster: refused a node with a different number of partition groups");
+                None
+            }
+        }
     }
 
     fn now_ms(&self) -> u64 {
@@ -477,6 +704,10 @@ impl Cluster {
         let members = self.members();
         if !members.iter().any(|m| m == id) || members.len() < 2 {
             return Err(PublishError::Io(io::Error::new(io::ErrorKind::InvalidInput, "not a member, or the only one")));
+        }
+        // The groups of a removed leader elect another without it: the others must be a majority of what there was.
+        if !self.groups.is_empty() && members.len() < 3 {
+            return Err(PublishError::Io(io::Error::new(io::ErrorKind::InvalidInput, "with partition groups at least two nodes must remain")));
         }
         self.change(id, None, COMMIT_TIMEOUT)
     }
@@ -637,6 +868,12 @@ impl Cluster {
         PublishError::NotLeader(self.inner.lock().unwrap().raft.leader().map(str::to_owned))
     }
 
+    /// This node and the leader it knows of.
+    pub(crate) fn who(&self) -> (String, Option<String>) {
+        let inner = self.inner.lock().unwrap();
+        (inner.raft.id().to_string(), inner.raft.leader().map(str::to_owned))
+    }
+
     pub fn is_leader(&self) -> bool {
         self.inner.lock().unwrap().raft.role() == Role::Leader
     }
@@ -680,14 +917,22 @@ fn apply_entry(state: &State, data: &str, deliver: bool) -> io::Result<String> {
     match f[0] {
         // A change of the voters: Raft itself acts on it.
         "CF" => Ok("OK".to_string()),
-        "PC" | "PG" | "PP" => partitions::apply(state, &f),
+        "PC" | "PG" | "PP" | "PQ" => partitions::apply(state, &f),
         "LT" => crate::retention::apply(state, &f),
         "TX" => txn::apply_replicated(state, &f, deliver),
+        "AQ" => {
+            let mut parts = data.splitn(3, ' ').skip(1);
+            let (Some(ts), Some(operation)) = (parts.next().and_then(|t| t.parse().ok()), parts.next()) else { return Err(bad_entry()) };
+            if crate::admin::is_operation(operation) {
+                return crate::admin::apply(state, operation);
+            }
+            crate::at_time(ts, || crate::amqp::apply(state, operation).and_then(|reply| state.feed_pending().map(|()| reply)))
+        }
         "RS" => {
             let mut parts = data.splitn(3, ' ').skip(1);
             let (Some(ts), Some(line)) = (parts.next().and_then(|t| t.parse().ok()), parts.next()) else { return Err(bad_entry()) };
             let mut out = Vec::new();
-            match crate::at_time(ts, || crate::handle(line, state, &mut out)) {
+            match crate::at_time(ts, || crate::handle(line, state, &mut out).and_then(|()| state.feed_pending())) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(format!("ERR {e}\n")),
                 Err(e) => return Err(e),
@@ -702,9 +947,31 @@ fn apply_entry(state: &State, data: &str, deliver: bool) -> io::Result<String> {
             if deliver {
                 state.notify(&envelope.topic, &envelope.payload, qos.parse().map_err(|_| bad_entry())?);
             }
+            crate::at_time(envelope.timestamp_ms as u64, || state.feed(&envelope))?;
             Ok(format!("OK {offset}"))
         }
     }
+}
+
+/// The number of groups decides where the records of a partition are: it is fixed with the first start.
+fn record_groups(dir: &Path, groups: usize) -> io::Result<()> {
+    let refuse = |text: String| Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+    if groups > MAX_PARTITION_GROUPS {
+        return refuse(format!("a cluster has 0 to {MAX_PARTITION_GROUPS} partition groups"));
+    }
+    let marker = dir.join("groups");
+    let had = match std::fs::read_to_string(&marker) {
+        Ok(text) => text.trim().parse().map_err(|_| bad_entry())?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if dir.join("raft.log").exists() { 0 } else { groups }
+        }
+        Err(e) => return Err(e),
+    };
+    if had != groups {
+        return refuse(format!("this data directory has {had} partition groups: that number cannot change"));
+    }
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(marker, groups.to_string())
 }
 
 /// The configuration an `MB` line of a snapshot holds.
@@ -788,13 +1055,19 @@ fn receive_loop(stream: TcpStream, token: &str, tls: Option<&Tls>, cluster: &Wea
     let mut hello = String::new();
     reader.by_ref().take(512).read_line(&mut hello)?;
     let words: Vec<&str> = hello.trim_end().split(' ').collect();
-    let ["HELLO", from, sent, implementation] = words[..] else { return Ok(()) };
+    let ["HELLO", from, sent, implementation, ref channel @ ..] = words[..] else { return Ok(()) };
     // Any node with the token (and the certificate): members change while the cluster runs.
     if !equal_ct(sent.as_bytes(), token.as_bytes()) || !is_node_name(from) {
         return Ok(());
     }
     let from = from.to_string();
-    if let Some(cluster) = cluster.upgrade() {
+    let Some(node) = cluster.upgrade() else { return Ok(()) };
+    let Some(target) = node.target(channel) else { return Ok(()) };
+    let in_group = !Arc::ptr_eq(&node, &target);
+    drop(node);
+    let (main, cluster) = (cluster, Arc::downgrade(&target));
+    drop(target);
+    if let Some(cluster) = main.upgrade() {
         let mut inner = cluster.inner.lock().unwrap();
         if implementation == "rust" {
             inner.foreign.remove(&from);
@@ -806,6 +1079,13 @@ fn receive_loop(stream: TcpStream, token: &str, tls: Option<&Tls>, cluster: &Wea
     loop {
         let message = raft::decode(|| read_line(&mut reader))?;
         let Some(cluster) = cluster.upgrade() else { return Ok(()) };
+        // A removed node is not told that it is gone: a group stops following it, and elects another leader.
+        if in_group && matches!(message, Message::Append { .. } | Message::Snapshot { .. } | Message::TimeoutNow { .. }) {
+            let Some(node) = main.upgrade() else { return Ok(()) };
+            if !node.members().contains(&from) {
+                continue;
+            }
+        }
         cluster.receive(&from, message);
     }
 }

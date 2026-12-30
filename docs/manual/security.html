@@ -25,11 +25,13 @@
 </ul>
 <h2>Not yet in place</h2>
 <ul>
-<li>Login rate limiting and account lockout.</li>
+<li>Lockout shared between nodes, or by account: it is <a href="login-and-users.html">per address and per node</a>.</li>
 <li>Session storage that survives a restart.</li>
-<li>HTTPS in front of the HTTP API.</li>
+<li>HTTPS set up by default in front of the HTTP API (the Rust server has <code>--http-tls-cert</code>; the .NET server uses the standard ASP.NET Core HTTPS settings).</li>
 <li>Key rotation for the master key.</li>
 </ul>
-<p class="note">The default <code>admin</code> / <code>admin</code> account is a known credential. Change it before exposing the server.</p>
+<p class="note">The default <code>admin</code> / <code>admin</code> account is a known credential. It is accepted only from the server's own machine; change it before exposing the server. Behind a reverse proxy on the same machine every request looks local, so change it first.</p>
+<h2>AMQP</h2>
+<p>The AMQP port is off by default, refuses to listen on the network without users, and every user has full access. See <a href="amqp.html">AMQP 0-9-1</a>.</p>
 </main></body>
 </html>

@@ -3,9 +3,10 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Login and users - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
 <body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
 <h1>Login and users</h1>
-<p>Orchestra accepts two kinds of credentials. An <strong>API key</strong> goes in the <code>X-Api-Key</code> header. A <strong>login session</strong> goes in <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+<p>Both servers accept two kinds of credentials. An <strong>API key</strong> goes in the <code>X-Api-Key</code> header. A <strong>login session</strong> goes in <code>Authorization: Bearer &lt;token&gt;</code>.</p>
 <h2>Default account</h2>
-<p>On first start the server creates the user <code>admin</code> with password <code>admin</code>. The account is flagged so that the password must be changed first.</p>
+<p>On first start the server creates the user <code>admin</code> with password <code>admin</code>. The account is flagged so that the password must be changed first. The default password is accepted only from the server's own machine.</p>
+<p>Accounts are kept with the <a href="secrets.html">secrets</a>: without a database they are in memory, and a restart brings the default account back.</p>
 <h2>Endpoints</h2>
 <table>
 <tr><th>Method and path</th><th>Purpose</th></tr>
@@ -21,6 +22,6 @@
 <li>Sessions last 8 hours and are kept in memory, so a restart logs everyone out.</li>
 <li>Roles: <code>Admin</code> can change things; <code>Reader</code> can only read (GET).</li>
 </ul>
-<p class="note">Until the default password is changed, anyone who can reach the server can log in. Keep the server on a private network until then.</p>
+<p class="note">After 5 wrong passwords for a user from one address (or 100 from one address) the server answers <code>429</code> for 15 minutes; it counts per address, so that nobody can lock you out from another machine, and each node counts on its own. Behind a proxy all clients share its address. Behind a reverse proxy on the same machine every request looks local: change the default password before putting one in front.</p>
 </main></body>
 </html>

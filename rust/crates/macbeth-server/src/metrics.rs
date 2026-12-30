@@ -28,6 +28,10 @@ pub fn render(state: &State) -> io::Result<String> {
     let end = state.log.lock().unwrap().next_offset();
     let _ = writeln!(out, "# TYPE macbeth_group_lag gauge");
     for group in groups.list()? {
+        if let Some((stream, name)) = group.strip_prefix("s~").and_then(|rest| rest.split_once('~')) {
+            let _ = writeln!(out, "macbeth_group_lag{{group=\"{name}\",stream=\"{stream}\"}} {}", (end - groups.committed(&group)?).max(0));
+            continue;
+        }
         let _ = writeln!(out, "macbeth_group_lag{{group=\"{group}\"}} {}", (end - groups.committed(&group)?).max(0));
     }
     if let Some(cluster) = state.cluster.get() {

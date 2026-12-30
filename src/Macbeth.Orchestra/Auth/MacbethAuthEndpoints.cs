@@ -1,3 +1,4 @@
+using System.Net;
 using Macbeth.Core.Security;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -19,12 +20,27 @@ public static class MacbethAuthEndpoints
 
     public static IEndpointRouteBuilder MapMacbethAuth(this IEndpointRouteBuilder app, string prefix = "/api/v1")
     {
-        app.MapPost(prefix + "/auth/login", async ([FromServices] LocalUserService users, [FromServices] SessionStore sessions, LoginRequest request, CancellationToken ct) =>
+        var throttle = new LoginThrottle();
+        app.MapPost(prefix + "/auth/login", async ([FromServices] LocalUserService users, [FromServices] SessionStore sessions, HttpContext http, LoginRequest request, CancellationToken ct) =>
         {
-            var result = await users.LoginAsync(request.Username ?? string.Empty, request.Password ?? string.Empty, ct);
+            var address = http.Connection.RemoteIpAddress?.ToString() ?? string.Empty;
+            var name = request.Username ?? string.Empty;
+            if (!throttle.TryBegin(address, name))
+            {
+                return Results.Json(new { error = "Too many wrong passwords: try again later." }, statusCode: StatusCodes.Status429TooManyRequests);
+            }
+
+            var result = await users.LoginAsync(name, request.Password ?? string.Empty, ct);
+            throttle.Done(address, name, result.Succeeded);
             if (!result.Succeeded)
             {
                 return Results.Unauthorized();
+            }
+
+            // Everybody knows the default password: it is only good on the machine of the server.
+            if (request.Password == LocalUserService.DefaultPassword && http.Connection.RemoteIpAddress is { } remote && !IPAddress.IsLoopback(remote))
+            {
+                return Results.Json(new { error = "The default password can only be used from the server itself." }, statusCode: StatusCodes.Status403Forbidden);
             }
 
             var token = sessions.Create(result.User!, result.Role);

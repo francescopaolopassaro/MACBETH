@@ -132,6 +132,7 @@ fn queue_lines(state: &State, out: &mut Vec<String>) {
                     format!("RQ {name} {} {} {next_offset} {token_seq} {ttl} {topic} {length}", options.max_deliveries, options.lease_ms)
                 }
                 Saved::Ready(m) => format!("RR {name} {}", message_fields(&m)),
+                Saved::ClientData(data) => format!("RC {name} {}", b64_encode(data.as_bytes())),
                 Saved::Delayed { visible_at_ms, message, attempts } => format!("RY {name} {visible_at_ms} {attempts} {}", message_fields(&message)),
                 Saved::Leased(l) => format!("RL {name} {} {} {} {}", l.token, l.expires_at_ms, l.attempt, message_fields(&l.message)),
                 Saved::Dead(m) => format!("RZ {name} {}", message_fields(&m)),
@@ -169,6 +170,12 @@ pub fn export(state: &State) -> io::Result<Vec<String>> {
     out.extend(state.transactions.lock().unwrap().producers().into_iter().map(|(id, s)| format!("X {id} {s}")));
     queue_lines(state, &mut out);
     out.extend(state.exchanges.lock().unwrap().export());
+    out.extend(state.streams.lock().unwrap().export());
+    out.extend(state.export_acl());
+    for (topic, kept) in state.retained_for("#") {
+        let key = kept.key.map_or_else(|| "-".to_string(), |k| b64_encode(k.as_bytes()));
+        out.push(format!("RM {} {} {key} {}", kept.at_ms, b64_encode(topic.as_bytes()), b64_encode(&kept.payload)));
+    }
     let groups = state.groups.lock().unwrap();
     for group in groups.list()? {
         out.push(format!("RG {group} {}", groups.committed(&group)?));
@@ -181,6 +188,13 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
     state.queues.lock().unwrap().clear();
     state.dead_letter_topics.lock().unwrap().clear();
     state.exchanges.lock().unwrap().clear()?;
+    state.streams.lock().unwrap().clear()?;
+    // All together at once: no moment without the rules.
+    let acl = lines.iter().filter_map(|l| l.strip_prefix("AC ")).map(|l| crate::acl_changes::decode(&l.split(' ').collect::<Vec<_>>()).ok_or_else(bad)).collect::<io::Result<Vec<_>>>()?;
+    state.load_acl(acl)?;
+    for (topic, _) in state.retained_for("#") {
+        state.store_retained(&topic, Default::default())?;
+    }
     state.groups.lock().unwrap().clear()?;
     state.transactions.lock().unwrap().restore_producers(Vec::new())?;
     for name in state.log_names()? {
@@ -242,7 +256,7 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
                 }
                 state.queues.lock().unwrap().insert(name.to_string(), queue);
             }
-            [kind @ ("RR" | "RY" | "RL" | "RZ" | "RA" | "RN"), name, ref rest @ ..] => {
+            [kind @ ("RR" | "RY" | "RL" | "RZ" | "RA" | "RN" | "RC"), name, ref rest @ ..] => {
                 let item = match (kind, rest) {
                     ("RR", m) => Saved::Ready(message(m)?),
                     ("RZ", m) => Saved::Dead(message(m)?),
@@ -250,6 +264,7 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
                     ("RL", [token, expires, attempt, m @ ..]) => {
                         Saved::Leased(Lease { token: token.to_string(), expires_at_ms: number(expires)?, attempt: number(attempt)?, message: message(m)? })
                     }
+                    ("RC", [data]) => Saved::ClientData(text(data)?),
                     ("RA", [offset, attempts]) => Saved::Attempts { offset: number(offset)?, attempts: number(attempts)? },
                     ("RN", [offset, at]) => Saved::EnqueuedAt { offset: number(offset)?, at_ms: number(at)? },
                     _ => return Err(bad()),
@@ -257,6 +272,19 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
                 state.queues.lock().unwrap().get_mut(name).ok_or_else(bad)?.import(item);
             }
             ["RX" | "RB", ..] => state.exchanges.lock().unwrap().import(&f)?,
+            ["AC", ..] => {} // applied together, above
+            ["ST", ref rest @ ..] => {
+                let (name, rules) = crate::admin::decode_stream(rest).ok_or_else(bad)?;
+                state.streams.lock().unwrap().put(name, rules)?;
+            }
+            ["RM", at, topic, key, payload] => {
+                let kept = crate::admin::Kept {
+                    payload: crate::b64_decode(payload).ok_or_else(bad)?,
+                    key: if key == "-" { None } else { Some(text(key)?) },
+                    at_ms: number(at)?,
+                };
+                state.store_retained(&text(topic)?, kept)?;
+            }
             ["RG", group, next] => state.groups.lock().unwrap().commit(group, number(next)?)?,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "the snapshot holds state of another implementation: the cluster mixes them")),
         }

@@ -22,10 +22,22 @@ public sealed record QueueOptions
     public int? MaxLength { get; init; }
 
     /// <summary>
+    /// A new queue takes only what is published from now on. Without it, it starts at the oldest record still in the
+    /// log and takes everything its rules match.
+    /// </summary>
+    public bool FromNow { get; init; }
+
+    /// <summary>
     /// Dead-letter exchange: when set, each dead-lettered message is also published to this topic in the main log,
     /// so a routing rule can send it to another queue (for example a "failed" queue). Null disables it.
     /// </summary>
     public string? DeadLetterTopic { get; init; }
+
+    /// <summary>
+    /// Kept with the queue, on disk and on every node of a cluster, for whoever serves it (the AMQP server keeps the
+    /// arguments of the declaration here). The broker does not read it.
+    /// </summary>
+    public string? ClientData { get; init; }
 }
 
 /// <summary>An exclusive checkout of one message. The token is required for <see cref="QueueLeaseEngine.Ack"/> and <see cref="QueueLeaseEngine.Nack"/>.</summary>
@@ -60,7 +72,9 @@ public sealed class QueueLeaseEngine : IDisposable
 
     private readonly ReadyQueue _ready = new();
     private readonly HashSet<long> _preQueued = new();
-    private readonly Dictionary<long, int> _priorities = new(); // from the journal ('P' lines); 0 when absent
+    // What was put in this queue directly (not taken by a rule), with its priority; kept until the message is done.
+    private readonly Dictionary<long, int> _priorities = new();
+    private readonly Dictionary<long, int> _deadPriorities = new(); // dead-letter offset -> priority, when above 0
     private readonly Dictionary<long, Lease> _inFlight = new();
     private readonly Dictionary<string, long> _tokens = new(StringComparer.Ordinal);
     private readonly Dictionary<long, long> _delayed = new();          // offset -> readyAtMs
@@ -112,9 +126,16 @@ public sealed class QueueLeaseEngine : IDisposable
 
         _cursor = _log.EarliestOffset;
         _watermark = _cursor;
+        var isNew = !File.Exists(_journalPath);
         Replay();
 
         _journal = new FileStream(_journalPath, FileMode.Append, FileAccess.Write, FileShare.Read);
+        if (isNew && Options.FromNow)
+        {
+            _cursor = _watermark = _log.NextOffset;
+            AppendJournalUnlocked($"C {_cursor}");
+            AppendJournalUnlocked($"W {_watermark}");
+        }
     }
 
     public string Name { get; }
@@ -123,7 +144,8 @@ public sealed class QueueLeaseEngine : IDisposable
     private bool Takes(string topic, long offset) =>
         topic.StartsWith(ExchangeRegistry.TopicPrefix, StringComparison.Ordinal)
             ? _exchangeAccepts?.Invoke(topic, offset) ?? false
-            : RoutingRule.AnyMatches(Rules, topic);
+            // Put straight into a queue: that queue knows it from its own journal.
+            : !topic.StartsWith(ExchangeRegistry.QueuePrefix, StringComparison.Ordinal) && RoutingRule.AnyMatches(Rules, topic);
 
     public IReadOnlyList<RoutingRule> Rules { get; }
 
@@ -165,7 +187,11 @@ public sealed class QueueLeaseEngine : IDisposable
         }
     }
 
-    private bool HasDue()
+    /// <summary>
+    /// True when asking for messages could change something: one waits, was published, came due or lost its lease.
+    /// In a cluster every dequeue is an entry of the replicated log, so ask this first.
+    /// </summary>
+    public bool HasDue()
     {
         lock (_gate)
         {
@@ -212,7 +238,7 @@ public sealed class QueueLeaseEngine : IDisposable
 
                 var offset = _ready.Dequeue();
                 var record = ReadRecordUnlocked(offset);
-                if (record is null || !Takes(record.Envelope.Topic, offset))
+                if (record is null || (!_priorities.ContainsKey(offset) && !Takes(record.Envelope.Topic, offset)))
                 {
                     MarkDoneUnlocked(offset);
                     continue;
@@ -266,15 +292,14 @@ public sealed class QueueLeaseEngine : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
-            var offset = _log.Append(envelope);
+            var offset = _log.Append(envelope with { Topic = $"{ExchangeRegistry.QueuePrefix}{Name}/{envelope.Topic}" });
             var clamped = Math.Clamp(priority, 0, 9);
-            if (clamped != 0)
-            {
-                // Journal before applying, so a restart keeps the priority. Priority 0 needs no line (it is the default).
-                AppendJournalUnlocked($"P {offset} {clamped}");
-            }
+            // Journal before applying: after a restart this line is what says that the message is in this queue
+            // (the rules may not take its topic), and at which priority.
+            AppendJournalUnlocked($"P {offset} {clamped}");
 
             _preQueued.Add(offset);
+            _priorities[offset] = clamped;
             _ready.Enqueue(offset, clamped);
             return offset;
         }
@@ -361,7 +386,7 @@ public sealed class QueueLeaseEngine : IDisposable
             }
             else
             {
-                _ready.Enqueue(offset);
+                _ready.EnqueueFront(offset);
             }
 
             AdvanceWatermarkUnlocked();
@@ -382,6 +407,147 @@ public sealed class QueueLeaseEngine : IDisposable
             ThrowIfDisposed();
             return ReclaimExpiredUnlocked(_clockMs());
         }
+    }
+
+    /// <summary>
+    /// Looks at everything published so far, so that <see cref="Stats"/> counts it. In a cluster only the leader can ask
+    /// for it (elsewhere it does nothing).
+    /// </summary>
+    public void CatchUp()
+    {
+        if (_owner?.Replicator is { } cluster)
+        {
+            // Every node must look at the same records at the same point of the replicated log.
+            bool behind;
+            lock (_gate) behind = _cursor < _log.NextOffset;
+            if (behind && cluster.Role == Replication.RaftRole.Leader) _owner.Replicate<bool>("queue.catchup", Name);
+            return;
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            ScanUnlocked(toTheEnd: true);
+        }
+    }
+
+    /// <summary>Refuses a leased message for good: it moves to the dead letters at once.</summary>
+    public bool Reject(string token)
+    {
+        if (_owner?.Replicator is not null) return _owner.Replicate<bool>("queue.reject", Name, token);
+        try
+        {
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                if (!_tokens.TryGetValue(token, out var offset)) return false;
+                _tokens.Remove(token);
+                _inFlight.Remove(offset);
+                if (ReadRecordUnlocked(offset) is { } record) DeadLetterUnlocked(record);
+                else MarkDoneUnlocked(offset);
+                return true;
+            }
+        }
+        finally
+        {
+            Announce();
+        }
+    }
+
+    /// <summary>Removes the messages that wait, ready or delayed. Leased ones stay. Returns how many went.</summary>
+    public int Purge()
+    {
+        if (_owner?.Replicator is not null) return _owner.Replicate<int>("queue.purge", Name);
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            ScanUnlocked(toTheEnd: true);
+            var waiting = _ready.Concat(_delayed.Keys).ToList();
+            foreach (var offset in waiting)
+            {
+                _ready.Remove(offset);
+                _delayed.Remove(offset);
+                MarkDoneUnlocked(offset);
+            }
+
+            return waiting.Count;
+        }
+    }
+
+    /// <summary>
+    /// Does what is otherwise done when a consumer asks: takes back expired leases, makes due messages ready and
+    /// dead-letters those past their TTL. For a queue that nobody reads.
+    /// </summary>
+    public void ExpireDue()
+    {
+        if (_owner?.Replicator is { } cluster)
+        {
+            if (cluster.Role == Replication.RaftRole.Leader && AnythingExpired()) _owner.Replicate<bool>("queue.expire", Name);
+            return;
+        }
+
+        try
+        {
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                var now = _clockMs();
+                ReclaimExpiredUnlocked(now);
+                PromoteDelayedUnlocked(now);
+                ScanUnlocked(toTheEnd: true);
+                TrimUnlocked();
+                if (Options.MessageTtl is not { } ttl) return;
+                foreach (var offset in _ready.Order().ToList())
+                {
+                    if (ReadRecordUnlocked(offset) is not { } record || now - record.Envelope.TimestampMs <= (long)ttl.TotalMilliseconds) continue;
+                    _ready.Remove(offset);
+                    DeadLetterUnlocked(record);
+                }
+            }
+        }
+        finally
+        {
+            Announce();
+        }
+    }
+
+    private bool AnythingExpired()
+    {
+        lock (_gate)
+        {
+            var now = _clockMs();
+            return _cursor < _log.NextOffset || _delayed.Values.Any(at => at <= now) || _inFlight.Values.Any(l => l.ExpiresAtMs <= now)
+                || (Options.MessageTtl is { } ttl && _ready.Any(offset => ReadRecordUnlocked(offset) is { } r && now - r.Envelope.TimestampMs > (long)ttl.TotalMilliseconds));
+        }
+    }
+
+    /// <summary>
+    /// Gives back what is held on a lease longer than 30 days: leases kept by connections, when the node that had
+    /// the connections is gone. Returns how many.
+    /// </summary>
+    public int ReleaseHeld()
+    {
+        if (_owner?.Replicator is not null) return _owner.Replicate<int>("queue.release", Name);
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var limit = _clockMs() + (long)TimeSpan.FromDays(30).TotalMilliseconds;
+            var held = _inFlight.Values.Where(l => l.ExpiresAtMs > limit).OrderByDescending(l => l.Offset).ToList();
+            foreach (var lease in held)
+            {
+                _inFlight.Remove(lease.Offset);
+                _tokens.Remove(lease.Token);
+                _ready.EnqueueFront(lease.Offset);
+            }
+
+            return held.Count;
+        }
+    }
+
+    /// <summary>The priority a dead letter had, by its offset in the dead-letter log.</summary>
+    internal int DeadPriority(long deadLetterOffset)
+    {
+        lock (_gate) return _deadPriorities.GetValueOrDefault(deadLetterOffset);
     }
 
     public QueueStats Stats()
@@ -423,13 +589,20 @@ public sealed class QueueLeaseEngine : IDisposable
             foreach (var record in batch)
             {
                 _cursor = record.Offset + 1;
-                if (_preQueued.Remove(record.Offset))
+                if (_preQueued.Remove(record.Offset) || _done.Contains(record.Offset))
                 {
-                    continue; // already queued with a priority by EnqueueWithPriority
+                    continue; // already queued by EnqueueWithPriority, or finished before the scan got here
                 }
 
                 if (Takes(record.Envelope.Topic, record.Offset))
                 {
+                    // An exchange publish with a priority: remembered like that of a message put straight in.
+                    if (ExchangeRegistry.PriorityOf(record.Envelope.Topic) is > 0 and var carried)
+                    {
+                        _priorities[record.Offset] = carried;
+                        AppendJournalUnlocked($"P {record.Offset} {carried}");
+                    }
+
                     _ready.Enqueue(record.Offset, _priorities.GetValueOrDefault(record.Offset));
                 }
                 else
@@ -463,12 +636,13 @@ public sealed class QueueLeaseEngine : IDisposable
 
     private int ReclaimExpiredUnlocked(long now)
     {
-        var expired = _inFlight.Values.Where(l => l.ExpiresAtMs <= now).OrderBy(l => l.Offset).ToList();
+        // Latest first, as each goes to the front.
+        var expired = _inFlight.Values.Where(l => l.ExpiresAtMs <= now).OrderByDescending(l => l.Offset).ToList();
         foreach (var lease in expired)
         {
             _inFlight.Remove(lease.Offset);
             _tokens.Remove(lease.Token);
-            _ready.Enqueue(lease.Offset);
+            _ready.EnqueueFront(lease.Offset);
         }
 
         return expired.Count;
@@ -486,7 +660,13 @@ public sealed class QueueLeaseEngine : IDisposable
 
     private void DeadLetterUnlocked(LogRecord record)
     {
-        _deadLetterLog?.Append(record.Envelope);
+        if (_deadLetterLog?.Append(Presented(record)) is { } dead && _priorities.GetValueOrDefault(record.Offset) is > 0 and var priority)
+        {
+            // Kept so that a replay gives the message the priority it had.
+            AppendJournalUnlocked($"K {dead} {priority}");
+            _deadPriorities[dead] = priority;
+        }
+
         if (Options.DeadLetterTopic is { Length: > 0 } dlx)
         {
             var copy = new MessageEnvelope(dlx, record.Envelope.Payload, record.Envelope.TimestampMs, record.Envelope.Key);
@@ -599,6 +779,7 @@ public sealed class QueueLeaseEngine : IDisposable
             foreach (var (offset, priority) in _ready.Priorities.OrderBy(p => p.Key)) Add($"NP {Name} {offset} {priority}");
             foreach (var (offset, priority) in _priorities.OrderBy(p => p.Key)) Add($"NJ {Name} {offset} {priority}");
             foreach (var offset in _preQueued.Order()) Add($"NU {Name} {offset}");
+            foreach (var (offset, priority) in _deadPriorities.OrderBy(p => p.Key)) Add($"NK {Name} {offset} {priority}");
             foreach (var lease in _inFlight.Values.OrderBy(l => l.Offset)) Add($"NF {Name} {lease.Offset} {lease.Token} {lease.ExpiresAtMs} {lease.Attempt}");
             foreach (var (offset, at) in _delayed.OrderBy(d => d.Key)) Add($"NY {Name} {offset} {at}");
             foreach (var (offset, attempts) in _attempts.OrderBy(a => a.Key)) Add($"NA {Name} {offset} {attempts}");
@@ -630,6 +811,9 @@ public sealed class QueueLeaseEngine : IDisposable
                 case "NU":
                     _preQueued.Add(offset);
                     break;
+                case "NK":
+                    _deadPriorities[offset] = (int)Number(f[3]);
+                    break;
                 case "NF":
                     var record = ReadRecordUnlocked(offset) ?? throw new InvalidDataException("A leased message is not in the log.");
                     _inFlight[offset] = new Lease(f[3], offset, Presented(record), Number(f[4]), (int)Number(f[5]));
@@ -650,9 +834,9 @@ public sealed class QueueLeaseEngine : IDisposable
         }
     }
 
-    /// <summary>A consumer of an exchange message sees the routing key, not the internal topic.</summary>
+    /// <summary>A consumer sees the routing key or the topic it was given, not the internal one.</summary>
     private static MessageEnvelope Presented(LogRecord record) =>
-        record.Envelope.Topic.StartsWith(ExchangeRegistry.TopicPrefix, StringComparison.Ordinal)
+        ExchangeRegistry.IsReserved(record.Envelope.Topic)
             ? record.Envelope with { Topic = record.Envelope.Topic[(record.Envelope.Topic.IndexOf('/', ExchangeRegistry.TopicPrefix.Length) + 1)..] }
             : record.Envelope;
 
@@ -685,6 +869,7 @@ public sealed class QueueLeaseEngine : IDisposable
                     _done.Add(value);
                     _attempts.Remove(value);
                     _delayed.Remove(value);
+                    _priorities.Remove(value);
                     break;
                 case "L" when parts.Length >= 3 && int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var attempt):
                     _attempts[value] = attempt;
@@ -694,6 +879,9 @@ public sealed class QueueLeaseEngine : IDisposable
                     break;
                 case "P" when parts.Length >= 3 && int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var prio):
                     _priorities[value] = Math.Clamp(prio, 0, 9);
+                    break;
+                case "K" when parts.Length >= 3 && int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var dead):
+                    _deadPriorities[value] = Math.Clamp(dead, 0, 9);
                     break;
             }
         }
@@ -733,6 +921,15 @@ public sealed class QueueLeaseEngine : IDisposable
             }
         }
 
+        // Put in this queue directly and not reached by the scan yet: the rules alone would not bring them back.
+        foreach (var (queued, priority) in _priorities.Where(p => p.Key >= _cursor && p.Key >= _log.EarliestOffset).OrderBy(p => p.Key))
+        {
+            if (_done.Contains(queued)) continue;
+            _preQueued.Add(queued);
+            if (readyAt.TryGetValue(queued, out var at)) _delayed[queued] = at;
+            else _ready.Enqueue(queued, priority);
+        }
+
         RecomputeWatermarkUnlocked();
     }
 
@@ -756,7 +953,14 @@ public sealed class QueueLeaseEngine : IDisposable
             _heap.Enqueue(offset, (-clamped, _seq++));
         }
 
+        private long _front;
+
+        /// <summary>A message given back: the next one of its priority.</summary>
+        public void EnqueueFront(long offset) => _heap.Enqueue(offset, (-_priority.GetValueOrDefault(offset), --_front));
+
         public long Dequeue() => _heap.Dequeue();
+
+        public void Remove(long offset) => _heap.Remove(offset, out _, out _);
 
         /// <summary>Takes out up to <paramref name="count"/> offsets: lowest priority first, oldest first within one.</summary>
         public List<long> RemoveOldestLowest(int count)

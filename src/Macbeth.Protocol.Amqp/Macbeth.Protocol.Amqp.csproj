@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Macbeth.Core\Macbeth.Core.csproj" />
+    <ProjectReference Include="..\Macbeth.Delivery\Macbeth.Delivery.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <PackageId>Macbeth.Protocol.Amqp</PackageId>
+    <Description>MACBETH AMQP 0-9-1 server, for RabbitMQ clients - part of MACBETH.</Description>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+</Project>

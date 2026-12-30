@@ -42,6 +42,7 @@ public sealed partial class MacbethBroker
     public int ApplyRetention()
     {
         var cluster = Cluster;
+        var inGroups = cluster?.RetainPartitions() ?? 0;
         if (cluster is null)
         {
             lock (_gate)
@@ -52,7 +53,7 @@ public sealed partial class MacbethBroker
         }
         else if (cluster.Role != RaftRole.Leader)
         {
-            return 0;
+            return inGroups;
         }
 
         var now = Replicating.Now;
@@ -67,23 +68,55 @@ public sealed partial class MacbethBroker
 
         if (trims.Count == 0)
         {
-            return 0;
+            return inGroups;
         }
 
         if (cluster is not null)
         {
             try
             {
-                return (int)cluster.Execute("LT " + string.Join(' ', trims.Select(t => string.Create(CultureInfo.InvariantCulture, $"{t.Name} {t.Start}"))))!;
+                return inGroups + (int)cluster.Execute("LT " + string.Join(' ', trims.Select(t => string.Create(CultureInfo.InvariantCulture, $"{t.Name} {t.Start}"))))!;
             }
             catch (NotLeaderException)
             {
-                return 0;
+                return inGroups;
             }
         }
 
         Trim(trims);
         return trims.Sum(t => LogNamed(t.Name).Reclaim());
+    }
+
+    /// <summary>
+    /// Removes, once and now, what is past the given size or age from the main log and from each partition, as the
+    /// <c>RETAIN</c> command does. Returns the number of segments removed. Not in a cluster.
+    /// </summary>
+    public int Retain(long? maxBytes, TimeSpan? maxAge)
+    {
+        if (Cluster is not null) throw new NotSupportedException("Not available in a cluster: retention comes from the settings.");
+        var trims = new List<(string Name, long Start)>();
+        foreach (var name in LogNames())
+        {
+            var log = LogNamed(name);
+            var start = log.RetentionStart(Replicating.Now, maxAge, maxBytes);
+            if (start > log.StartOffset) trims.Add((name, start));
+        }
+
+        Trim(trims);
+        return trims.Sum(t => LogNamed(t.Name).Reclaim());
+    }
+
+    /// <summary>Keeps only the latest record of each key in the main log. Returns its size before and after. Not in a cluster.</summary>
+    public (long Before, long After) CompactLog()
+    {
+        if (Cluster is not null) throw new NotSupportedException("Compaction is off in cluster mode.");
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            var before = _log.TotalBytes;
+            _log.Compact();
+            return (before, _log.TotalBytes);
+        }
     }
 
     /// <summary>Moves the start of the logs forward, on this node.</summary>

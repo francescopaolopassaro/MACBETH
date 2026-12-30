@@ -58,7 +58,7 @@ public sealed partial class StreamEngine
                 foreach (var record in batch)
                 {
                     cursor = record.Offset + 1;
-                    if (!RoutingRule.AnyMatches(Rules, record.Envelope.Topic))
+                    if (record.Envelope.Topic.StartsWith(ExchangeRegistry.QueuePrefix, StringComparison.Ordinal) || !RoutingRule.AnyMatches(Rules, record.Envelope.Topic))
                     {
                         continue;
                     }

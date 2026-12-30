@@ -38,6 +38,13 @@ impl Acl {
         Ok(())
     }
 
+    /// Removes the rules of a user for an action on a filter; true when there was one.
+    pub fn remove(&mut self, user: &str, action: Action, filter: &str) -> bool {
+        let before = self.rules.len();
+        self.rules.retain(|r| r.user != user || r.action != action || r.filter != filter);
+        self.rules.len() != before
+    }
+
     pub fn rules(&self) -> &[Rule] {
         &self.rules
     }

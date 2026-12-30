@@ -37,6 +37,12 @@ public sealed class AuthTests : IDisposable
         builder.Services.AddSingleton(new LocalUserService(secrets));
         builder.Services.AddSingleton(new SessionStore());
         var app = builder.Build();
+        // Lets a test say that a request comes from another machine.
+        app.Use((context, next) =>
+        {
+            if (context.Request.Headers.ContainsKey("X-Test-Remote")) context.Connection.RemoteIpAddress = IPAddress.Parse("203.0.113.7");
+            return next(context);
+        });
         app.MapMacbethAuth();
         app.MapMacbethOrchestra();
         await app.Services.GetRequiredService<LocalUserService>().EnsureDefaultAdminAsync();
@@ -45,6 +51,18 @@ public sealed class AuthTests : IDisposable
     }
 
     private static StringContent Json(string body) => new(body, Encoding.UTF8, "application/json");
+
+    [Fact]
+    public async Task The_default_password_is_not_accepted_from_another_machine()
+    {
+        using var broker = new MacbethBroker(_root);
+        await using var app = await StartAsync(broker);
+        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+        http.DefaultRequestHeaders.Add("X-Test-Remote", "1");
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await http.PostAsync("/api/v1/auth/login", Json("{\"username\":\"admin\",\"password\":\"admin\"}"))).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await http.PostAsync("/api/v1/auth/login", Json("{\"username\":\"admin\",\"password\":\"wrong\"}"))).StatusCode);
+    }
 
     [Fact]
     public async Task Default_admin_must_change_password_before_using_the_api()

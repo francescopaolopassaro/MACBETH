@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>AMQP 0-9-1 (RabbitMQ clients) - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>AMQP 0-9-1: RabbitMQ clients</h1>
+<p>Both servers speak AMQP 0-9-1, so an application that uses a RabbitMQ client can connect to MACBETH by changing host, port and credentials, within the limits below. The queues and exchanges are the same ones of the other protocols.</p>
+<h2>Turn it on</h2>
+<pre>macbeth-server --data ./data --amqp-port 5672 --amqp-users users.txt [--amqp-tls-cert server.pem --amqp-tls-key key.pem]
+
+Macbeth__Amqp__Port=5672                       # .NET
+Macbeth__Amqp__Users__app=pbkdf2-sha256$...    # same hashes as the MQTT users
+# Macbeth__Amqp__IpAddress (default 127.0.0.1), Tls__CertificatePath (PFX), Tls__CertificatePassword, AllowAnonymous</pre>
+<p><code>users.txt</code> has one <code>name:hash</code> per line. Without users any name is accepted, and only on this machine. In code: <code>new AmqpServer(broker, new AmqpServerOptions { ... }).Start()</code> (package <code>Macbeth.Protocol.Amqp</code>).</p>
+<pre>var factory = new ConnectionFactory { HostName = "localhost", Port = 5672, UserName = "app", Password = "..." };
+await using var connection = await factory.CreateConnectionAsync();
+await using var channel = await connection.CreateChannelAsync();
+await channel.QueueDeclareAsync("orders", durable: true, exclusive: false, autoDelete: false);
+await channel.BasicPublishAsync("", "orders", body);</pre>
+<h2>On a cluster</h2>
+<p>Start the AMQP port on every node and tell each one where the others serve it. A client can connect to any node: a node that is not the leader passes the connection on, so TLS and the login happen on the leader (the certificate must be good for the names clients use).</p>
+<pre>macbeth-server ... --cluster-id n0 --cluster-peer n1=host1:7000 --cluster-peer n2=host2:7000 \
+    --amqp-port 5672 --amqp-peer n1=host1:5672 --amqp-peer n2=host2:5672
+
+Macbeth__Amqp__Port=5672                 # .NET
+Macbeth__Amqp__Peers__n1=host1:5672</pre>
+<ul>
+<li>Queues, exchanges, bindings, messages, acknowledgements and dead letters are replicated: what was confirmed survives the loss of one node out of three.</li>
+<li>When the leader changes the connections are closed. A client with automatic recovery connects again; messages it had not acknowledged are delivered again.</li>
+<li>Exclusive and auto-delete queues are removed at the change of leader.</li>
+<li>A message is at most 1 MiB (8 MiB on a single node).</li>
+<li>Every queue of the cluster is served by the one leader: queues are not spread over the nodes, and no throughput has been measured. A consumer costs one entry of the replicated log for each batch it takes.</li>
+<li>All nodes must be of the same implementation (a mixed .NET and Rust cluster cannot replicate queues).</li>
+</ul>
+<h2>What works</h2>
+<table>
+<tr><th>Area</th><th>Supported</th></tr>
+<tr><td>Exchanges</td><td>default, direct, fanout, topic (<code>*</code>, <code>#</code>), headers (<code>x-match</code> all/any), exchange-to-exchange bindings, the <code>amq.*</code> ones</td></tr>
+<tr><td>Queues</td><td>declare (also passive and server-named), bind, unbind, purge, delete, exclusive, auto-delete</td></tr>
+<tr><td>Queue arguments</td><td><code>x-message-ttl</code>, <code>x-max-length</code>, <code>x-overflow</code> (drop-head, reject-publish), <code>x-dead-letter-exchange</code>, <code>x-dead-letter-routing-key</code>, <code>x-delivery-limit</code>, <code>x-max-priority</code> (priorities 0-9)</td></tr>
+<tr><td>Consuming</td><td>consume and get, ack, nack, reject, recover, prefetch per consumer, redelivered flag, cancel notification</td></tr>
+<tr><td>Publishing</td><td>publisher confirms, mandatory (returns), all message properties, bodies up to 8 MiB</td></tr>
+<tr><td>Connections</td><td>PLAIN login, TLS, heartbeats</td></tr>
+</table>
+<h2>Differences from RabbitMQ</h2>
+<ul>
+<li>Every queue of a cluster is replicated on every node; there is no choice of queue type and one leader for all.</li>
+<li>One virtual host, and every user may do everything: no permissions per queue or exchange.</li>
+<li>Not supported, and refused with an error: transactions (<code>tx.*</code>, use confirms), per-message <code>expiration</code>, prefetch by size, <code>immediate</code>, <code>x-expires</code>, <code>x-single-active-consumer</code>, <code>x-max-length-bytes</code>.</li>
+<li>Queue names are 1-64 letters, digits, <code>-</code>, <code>_</code> or <code>.</code>; binding keys cannot contain spaces.</li>
+<li>Every queue is kept on disk, also one declared not durable (exclusive and auto-delete queues are removed).</li>
+<li>A rejected message without a dead-letter exchange is kept in the queue's dead letters, not discarded. There is no <code>x-death</code> header.</li>
+<li>A publish that reaches several queues is copied into each; a crash in the middle can leave it in some of them only.</li>
+<li>The prefetch applies to each consumer also when <code>global</code> is set.</li>
+<li>Consumers are served by looking at their queues every few milliseconds. No throughput or latency figures have been measured.</li>
+<li>No management API or web console of RabbitMQ, no policies, no plugins.</li>
+</ul>
+<h2>Other protocols</h2>
+<p>A message of an AMQP publish with properties is stored with them in front of the body. <code>QDEQ</code> and the HTTP dequeue give the body. What is put in a queue does not appear in <code>READ</code> or in the streams.</p>
+<h2>Tested</h2>
+<p>With the official <code>RabbitMQ.Client</code> 7 for .NET, the same scenarios against both servers: queues, acknowledgements, prefetch, exchanges, properties, returns, priorities, dead-letter exchange, TTL retry, length limits, login, exclusive queues, restart, TLS with 700 KB messages, exchange with the line protocol, and a three-node cluster of each server whose leader is stopped with unacknowledged messages. Other client libraries (Java, Python, MassTransit and so on) have not been tried.</p>
+</main></body>
+</html>

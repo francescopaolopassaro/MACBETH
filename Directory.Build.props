@@ -2,13 +2,14 @@
 
   <!-- Shared metadata for every project. Libraries that are published to NuGet opt in with IsPackable=true. -->
   <PropertyGroup>
+    <Version>0.1.0</Version>
     <Authors>Francesco Paolo Passaro</Authors>
     <Company>Francesco Paolo Passaro</Company>
     <Copyright>Copyright (c) 2026 Francesco Paolo Passaro</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <RepositoryUrl>https://github.com/fpassaro/MACBETH</RepositoryUrl>
+    <RepositoryUrl>https://github.com/francescopaolopassaro/MACBETH</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
-    <PackageProjectUrl>https://github.com/fpassaro/MACBETH</PackageProjectUrl>
+    <PackageProjectUrl>https://macbeth.digitalsolutions.it/</PackageProjectUrl>
     <PackageTags>mqtt;messaging;iot;broker;kafka-style;rabbitmq-style;redis;aspire;macbeth</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>logo.jpeg</PackageIcon>
@@ -19,7 +20,7 @@
   </PropertyGroup>
 
   <ItemGroup Condition="'$(IsPackable)' == 'true'">
-    <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
+    <None Include="$(MSBuildProjectDirectory)\README.md" Pack="true" PackagePath="\" Visible="false" />
     <None Include="$(MSBuildThisFileDirectory)docs/logo.jpeg" Pack="true" PackagePath="\" Visible="false" />
   </ItemGroup>
 

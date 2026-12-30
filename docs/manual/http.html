@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>HTTP API - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>HTTP API: the same endpoints on both servers</h1>
+<p>Messaging and administration have the same paths and JSON on the .NET server and on <code>macbeth-server</code>.</p>
+<h2>Turn it on (Rust)</h2>
+<pre>macbeth-server --data ./data --http-port 8080 --api-key-file admin.key [--api-reader-key-file reader.key] \
+    [--http-tls-cert server.pem --http-tls-key key.pem] \
+    [--secrets-redis host:6379 --master-key-file master.key [--secrets-redis-password-file f]] \
+    [--state-redis host:6379 [--state-redis-password-file f]]</pre>
+<p>A key file holds one key of at least 16 characters. The server does not start without a key unless <code>--allow-anonymous</code> is given. Clients send it as <code>X-Api-Key</code>, or log in (<a href="login-and-users.html">login and users</a>) and send the session token; the reader key and role may only <code>GET</code>. The master key is 32 random bytes in base64, also readable from <code>MACBETH_MASTER_KEY</code>.</p>
+<h2>Endpoints on both</h2>
+<table>
+<tr><th>Path under <code>/api/v1</code></th><th>Use</th></tr>
+<tr><td><code>GET /health</code> (no key), <code>GET /metrics</code></td><td>health, Prometheus metrics</td></tr>
+<tr><td><code>POST /messages</code></td><td>publish to the log and to the queues whose rules take the topic</td></tr>
+<tr><td><code>POST|GET /queues</code>, <code>GET /queues/{q}/stats</code></td><td>create (with <code>rules</code>, limits, TTL), list, counts</td></tr>
+<tr><td><code>POST /queues/{q}/dequeue|ack|nack</code>, <code>GET /queues/{q}/dlq</code>, <code>POST /queues/{q}/dlq/replay</code></td><td>work with a queue</td></tr>
+<tr><td><code>POST /exchanges</code>, <code>/exchanges/{x}/bindings</code> (GET, POST, DELETE), <code>POST /exchanges/{x}/messages</code></td><td>exchanges</td></tr>
+<tr><td><code>/partitioned...</code></td><td>create, publish, groups, poll, commit, lag, add partitions (<a href="partitions.html">partitions</a>)</td></tr>
+<tr><td><code>POST /transactions</code></td><td><a href="transactions.html">transactions</a></td></tr>
+<tr><td><code>POST|GET /streams</code>, <code>/streams/{s}/read|groups|commit|seek</code></td><td><a href="streams.html">streams</a></td></tr>
+<tr><td><code>GET /retained?filter=</code></td><td>retained messages</td></tr>
+<tr><td><code>GET|POST|DELETE /acl</code></td><td>MQTT topic permissions of this node</td></tr>
+<tr><td><code>GET /services</code></td><td><a href="services.html">live services</a></td></tr>
+<tr><td><code>/state/presence/{d}</code>, <code>/state/dedup</code>, <code>/state/ratelimit</code>, <code>/state/shadow/{d}</code></td><td>state of tenants: presence, deduplication, rate limit, device shadow</td></tr>
+<tr><td><code>POST /admin/maintenance</code></td><td>give back expired leases, apply retention</td></tr>
+<tr><td><code>/auth/login|password|logout</code>, <code>/secrets</code></td><td><a href="login-and-users.html">login</a>, <a href="secrets.html">secrets</a></td></tr>
+<tr><td><code>/platform/nodes|pods|manifests|logs|images/push</code></td><td><a href="platform.html">cluster and images</a></td></tr>
+<tr><td><code>/cluster.html</code> (not under <code>/api/v1</code>)</td><td>the cluster page</td></tr>
+</table>
+<p>On a Rust cluster node, a write of messages, queues, streams or retained messages sent to a follower gets <code>503</code> with the name of the leader. <code>/cluster</code>, <code>/cluster/partitions/{topic}</code> and <code>/cluster/nodes</code> show and change the members.</p>
+<h2>Differences</h2>
+<ul>
+<li>The <a href="databases.html">database</a> is chosen on both by the setup wizard; without it, .NET takes <code>ConnectionStrings</code> and Rust takes options.</li>
+<li>Queue stats: <code>ready</code>, <code>inFlight</code>, <code>delayed</code>, <code>dead</code> on both; .NET adds its log positions.</li>
+<li>Offsets are those of each server's own logs, and error texts differ. A Rust stream or group name is at most 100 characters.</li>
+<li>Payloads are UTF-8 text. A Rust request body is at most 2 MiB, one connection per thread; no performance figures have been measured.</li>
+<li>The platform programs of the Rust server can be chosen with <code>MACBETH_KUBECTL</code>, <code>MACBETH_OC</code> and <code>MACBETH_DOCKER</code>.</li>
+</ul>
+<h2>Limits on both</h2>
+<ul>
+<li>ACL changes made over HTTP are kept over a restart and, in a cluster of one implementation, made on every node (send them to the leader). A mixed cluster keeps them on the node that got them; a mixed .NET node loses them when it restarts.</li>
+<li>Without a database, tenant state is per node and lost on restart.</li>
+<li>Wrong passwords: 5 for a user from one address, or 100 from one address, give <code>429</code> for 15 minutes. Counted by each node on its own, and forgotten on restart.</li>
+</ul>
+<h2>Tested</h2>
+<p>The same requests are sent to both servers and the statuses and bodies must match (apart from tokens, times, offsets and error texts). Accounts, secrets and tenant state are shared between the two through a stand-in for Redis written for the tests: a real Redis has not been tried. The platform endpoints run against scripts in place of <code>kubectl</code> and <code>docker</code>. A three-node Rust cluster keeps streams and retained messages after its leader stops.</p>
+</main></body>
+</html>

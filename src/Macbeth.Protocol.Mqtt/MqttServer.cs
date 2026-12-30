@@ -614,7 +614,7 @@ internal sealed class MqttSession
     }
 
     /// <summary>Exchange records are written only through the broker's exchange API; publishes there are dropped.</summary>
-    private static bool IsReserved(string topic) => topic.StartsWith(ExchangeRegistry.TopicPrefix, StringComparison.Ordinal);
+    private static bool IsReserved(string topic) => ExchangeRegistry.IsReserved(topic);
 
     private void PublishToBroker(PublishPacket publish)
     {

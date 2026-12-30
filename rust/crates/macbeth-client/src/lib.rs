@@ -245,6 +245,31 @@ impl Client {
         Ok(reply.trim_end().to_string())
     }
 
+    /// Sends one line of the protocol and returns the reply lines, without the closing `END` of a list.
+    /// An `ERR` reply is an error.
+    pub fn command(&mut self, line: &str) -> Result<Vec<String>> {
+        if line.contains(['\n', '\r']) {
+            return Err(ClientError::Server("a command is one line".to_string()));
+        }
+        let mut words = line.split_whitespace();
+        let command = words.next().unwrap_or("").to_ascii_uppercase();
+        let list = matches!(command.as_str(), "READ" | "QDEQ" | "GREAD" | "GROUPS" | "PPOLL")
+            || (command == "PRESENCE" && words.next().is_some_and(|w| w.eq_ignore_ascii_case("LIST")));
+        let first = self.send(line)?;
+        if first.starts_with("ERR") {
+            return Err(ClientError::Server(first));
+        }
+        if !list {
+            return Ok(vec![first]);
+        }
+        if first == "END" {
+            return Ok(Vec::new());
+        }
+        let mut lines = vec![first];
+        lines.extend(self.lines_until_end()?);
+        Ok(lines)
+    }
+
     fn lines_until_end(&mut self) -> Result<Vec<String>> {
         let mut out = Vec::new();
         loop {

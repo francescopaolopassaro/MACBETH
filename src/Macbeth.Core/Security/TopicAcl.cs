@@ -53,6 +53,17 @@ public sealed class TopicAcl
         }
     }
 
+    /// <summary>Puts these rules, in this order, in place of the ones held: at no moment is the list half done.</summary>
+    public void Replace(IEnumerable<AclRule> rules)
+    {
+        var next = rules.ToList();
+        lock (_gate)
+        {
+            _rules.Clear();
+            _rules.AddRange(next);
+        }
+    }
+
     public IReadOnlyList<AclRule> List()
     {
         lock (_gate)
