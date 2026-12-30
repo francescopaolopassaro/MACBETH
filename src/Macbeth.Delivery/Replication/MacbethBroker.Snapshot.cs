@@ -91,7 +91,7 @@ public sealed partial class MacbethBroker
     /// <summary>Everything that is replicated besides the records of the logs, and how long those logs are.</summary>
     internal List<string> ExportState()
     {
-        var lines = new List<string>();
+        var lines = new List<string> { string.Create(CultureInfo.InvariantCulture, $"H {_log.NextOffset}") };
         foreach (var name in TopicNames()) Topic(name).Export(lines);
         lock (_gate)
         {
@@ -138,6 +138,9 @@ public sealed partial class MacbethBroker
             var f = line.Split(' ');
             switch (f[0])
             {
+                case "H":
+                    if (_log.NextOffset != Long(f[1])) throw BadSnapshot("The snapshot does not match the main log.");
+                    break;
                 case "T":
                     CreateOrGrow(f[1], Int(f[2])).RestoreRoundRobin(uint.Parse(f[3], CultureInfo.InvariantCulture));
                     break;
@@ -394,7 +397,6 @@ public sealed partial class MacbethBroker
             static bool Append(PartitionLog log, long offset, MessageEnvelope envelope)
             {
                 if (offset < log.NextOffset) return false;
-                if (offset > log.NextOffset) throw BadSnapshot("Records are missing before this one.");
                 log.AppendBuffered(envelope);
                 return true;
             }
@@ -402,6 +404,11 @@ public sealed partial class MacbethBroker
             foreach (var line in lines)
             {
                 var f = line.Split(' ');
+                // A record that does not follow what is here: the leader thinks this node has more than it does.
+                // The answer will correct it.
+                if (f[0] == "M" && Long(f[1]) > _broker.Log.NextOffset) return added;
+                if (f[0] == "D" && Long(f[2]) > _broker.DeadLetterLog(f[1]).NextOffset) return added;
+                if (f[0] == "N" && Long(f[3]) > _broker.Topic(f[1]).NextOffset(Int(f[2]))) return added;
                 switch (f[0])
                 {
                     case "M":
@@ -428,6 +435,34 @@ public sealed partial class MacbethBroker
             }
 
             return added;
+        }
+
+        /// <summary>
+        /// True when the last chunk has come and the logs are as long as the state says. When they are not (the leader
+        /// was wrong about what this node had), the state lines are dropped and asked for again after the records.
+        /// </summary>
+        public bool Complete(bool done, long at, int count)
+        {
+            if (!done || Lines.Count != at + count) return false;
+            var whole = Lines.Contains(string.Create(CultureInfo.InvariantCulture, $"H {_broker.Log.NextOffset}"));
+            foreach (var (name, next) in LogPositions(Lines))
+            {
+                long have;
+                if (name[0] == '!')
+                {
+                    lock (_broker._gate) have = _broker._deadLetterLogs.TryGetValue(name[1..], out var log) ? log.NextOffset : 0;
+                }
+                else
+                {
+                    var (topic, partition) = (_broker.GetPartitionedTopic(name[..name.IndexOf('/')]), Int(name[(name.IndexOf('/') + 1)..]));
+                    have = topic is not null && partition < topic.PartitionCount ? topic.NextOffset(partition) : 0;
+                }
+
+                whole &= have == next;
+            }
+
+            if (!whole) Lines.Clear();
+            return whole;
         }
 
         /// <summary>What this node has now, for the leader.</summary>

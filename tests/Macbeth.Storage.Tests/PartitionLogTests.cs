@@ -81,6 +81,30 @@ public sealed class PartitionLogTests : IDisposable
     }
 
     [Fact]
+    public void Truncates_to_an_offset_across_segments_and_goes_on()
+    {
+        var options = new PartitionLogOptions { SegmentMaxBytes = 256, FlushOnAppend = false };
+        using (var log = new PartitionLog(_root, options))
+        {
+            for (var i = 0; i < 50; i++) log.Append(Envelope("s/t", $"payload-{i:D3}"));
+            log.TruncateTo(50); // the end: nothing to do
+            log.SyncFrom(10);
+            log.TruncateTo(17);
+            Assert.Equal((17L, 17), (log.NextOffset, log.Read(0, 100).Count));
+            Assert.Throws<InvalidDataException>(() => log.TruncateTo(18));
+            Assert.Equal(17, log.Append(Envelope("s/t", "new")));
+        }
+
+        using (var reopened = new PartitionLog(_root, options))
+        {
+            Assert.Equal((18L, 18), (reopened.NextOffset, reopened.Read(0, 100).Count));
+            reopened.TruncateTo(0);
+            Assert.Equal(0, reopened.Append(Envelope("s/t", "first")));
+            Assert.Single(reopened.Read(0, 100));
+        }
+    }
+
+    [Fact]
     public void Segments_roll_and_reads_span_them()
     {
         var options = new PartitionLogOptions { SegmentMaxBytes = 256, FlushOnAppend = false };

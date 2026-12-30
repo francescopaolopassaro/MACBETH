@@ -328,7 +328,7 @@ public sealed class ClusterNode : IDisposable
         {
             var install = _installing ??= new MacbethBroker.SnapshotInstall(_broker, chunk.Index);
             install.Take(chunk.Index, chunk.At, chunk.Lines).ForEach(_broker.RaisePublished);
-            if (!chunk.Done || install.Lines.Count != chunk.At + chunk.Lines.Count)
+            if (!install.Complete(chunk.Done, chunk.At, chunk.Lines.Count))
             {
                 return _raft.ChunkTaken(from, chunk, install.Have());
             }

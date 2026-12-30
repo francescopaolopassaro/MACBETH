@@ -17,7 +17,7 @@ Macbeth__Cluster__Token=...
 # off this machine: Macbeth__Cluster__Tls__AuthorityPath, CertificatePath (PFX), ClientCertificatePath, CertificatePassword</pre>
 <p>In code: <code>ClusterNode.Start(broker, new ClusterOptions { ... })</code>. <code>GET /cluster</code> (with an API key) shows the node, its role, the term and the leader.</p>
 <h2>What is replicated, and how</h2>
-<p>The cluster replicates <b>commands</b>: every node runs the committed ones in the same order, with the time chosen by the leader, so all hold the same state. The replicated log is the only source: a node rebuilds its data from it at every start.</p>
+<p>The cluster replicates <b>commands</b>: every node runs the committed ones in the same order, with the time chosen by the leader, so all hold the same state. A node rebuilds its data at every start from its last snapshot and the entries after it.</p>
 <table>
 <tr><th></th><th>.NET nodes</th><th>Rust nodes</th><th>.NET and Rust together</th></tr>
 <tr><td>Main log, MQTT publishes</td><td>yes</td><td>yes</td><td>yes</td></tr>
@@ -27,6 +27,16 @@ Macbeth__Cluster__Token=...
 <tr><td>Streams and their offsets</td><td>yes</td><td>(Rust groups: yes)</td><td>refused</td></tr>
 </table>
 <p>Queues and streams of the two implementations work differently (.NET queues are cursors over the main log, Rust queues are stores of their own), so they need a cluster of one implementation.</p>
+<h2>Snapshots</h2>
+<p>From time to time each node saves its state and drops the head of the replicated log, so that this log stays short. A snapshot is taken every 10,000 entries, or earlier when the log passes 256 MiB: <code>--cluster-snapshot-entries</code> (Rust), <code>Macbeth__Cluster__SnapshotEntries</code> or <code>ClusterOptions.SnapshotEntries</code> (.NET).</p>
+<ul>
+<li>Saving is cheap: the message logs are only appended to, so they are not copied. The node forces them to disk and writes one file, <code>raft/raft.snapshot</code> (Rust: in <code>&lt;data&gt;.raft</code>), with the length of each log and the rest of the state (groups, producers, queues, exchanges). The file grows with the state (for instance the messages waiting in a queue), not with the history.</li>
+<li>At a restart the node cuts its logs back to those lengths, loads the file and applies the entries that follow.</li>
+<li>A node that is behind the dropped part, or new and empty, receives from the leader the records it is missing, in chunks, then the state. The leader never stops serving while it sends.</li>
+<li>Records arriving this way reach the MQTT subscribers of that node, possibly more than once.</li>
+<li>The message logs themselves still grow: retention stays off in a cluster.</li>
+<li>To replace a node, give it an empty data directory. A Rust node keeps its files beside the <code>--data</code> path (<code>data</code>, <code>data.raft</code>, <code>data.partitioned</code>, ...): remove all of them.</li>
+</ul>
 <h2>Using it</h2>
 <ul>
 <li>Write to the leader. A follower answers <code>ERR not leader n2</code> (Rust); the .NET broker throws <code>NotLeaderException</code> (HTTP 503 with <code>leader</code>). This includes taking messages from a queue, which changes its state.</li>
@@ -46,14 +56,16 @@ Macbeth__Cluster__Token=...
 <ul>
 <li>A node needs an empty data directory when it first joins.</li>
 <li>The list of nodes is fixed; there is no online membership change.</li>
-<li>No snapshots: the replicated log is kept whole and grows without limit; it is read in full at every start, which takes longer as it grows; each entry uses a little memory; messages are stored twice on each node.</li>
+<li>The message logs are never trimmed, so disk use grows with what was published. Recent messages are also held in the replicated log until the next snapshot.</li>
+<li>Upgrade all nodes together: a node without snapshot support cannot read a shortened log or the new messages.</li>
 <li>One replicated log and one leader for everything: adding nodes adds safety, not speed. A command is at most 3 MB.</li>
 <li>After a crash a subscriber may get a few messages again.</li>
 <li>Peers prove they belong with the CA-signed certificate and the token; a holder of both can claim any node name.</li>
 </ul>
 <h2>Tested</h2>
 <ul>
-<li>A simulated network with lost, late and reordered messages, partitions and restarts (150 runs, both implementations): never two leaders in a term, never two different committed entries at one position.</li>
+<li>A simulated network with lost, late and reordered messages, partitions and restarts (150 runs, both implementations, with and without compaction): never two leaders in a term, never two different committed entries at one position.</li>
+<li>Snapshots, on both implementations: a transfer cut half way leaves the node as before; a leader with outdated knowledge of a follower still sends it everything; a node deleted and restarted gets the whole state. Also one mixed cluster with a snapshot every 8 entries. A crash of the process in the middle of receiving a snapshot has not been tested directly.</li>
 <li>Three real Rust servers with mutual TLS; three .NET nodes with mutual TLS; one .NET node with two Rust servers. In the first two, queues, exchanges, partitioned topics, offsets, transactions and lease tokens are checked after the leader stops and after it returns; in the mixed one, partitioned topics and transactions.</li>
 <li>Not tested: machines on a real network, long runs, full disks, or an external checker such as Jepsen.</li>
 </ul>

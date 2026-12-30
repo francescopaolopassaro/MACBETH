@@ -4,11 +4,11 @@ Goal: production software that surpasses RabbitMQ (queues, routing) and Kafka (p
 
 ## Where it stands
 
-Exchanges, group commit, partitioned topics with consumer groups and idempotent producers; transactions; append-only log with CRC, retention and compaction; work queues with priority, delayed retry and dead letters; consumer groups over one log; MQTT broker with persistent sessions and QoS 2; Raft replication of messages, queues, exchanges, partitions, offsets and transactions, with failover. All on .NET and Rust. Publish throughput has been measured for MACBETH only (docs/manual/performance.html).
+Exchanges, group commit, partitioned topics with consumer groups and idempotent producers; transactions; append-only log with CRC, retention and compaction; work queues with priority, delayed retry and dead letters; consumer groups over one log; MQTT broker with persistent sessions and QoS 2; Raft replication of messages, queues, exchanges, partitions, offsets and transactions, with failover and snapshots. All on .NET and Rust. Publish throughput has been measured for MACBETH only (docs/manual/performance.html).
 
 ## Gap to Kafka
 
-1. Snapshots of the replicated log (it grows without limit and retention is off in a cluster) and online membership changes.
+1. Online membership changes, and retention and compaction in a cluster (message logs grow without limit there; the replicated log itself is kept short by snapshots).
 2. A leader per partition: today one leader takes all writes, so adding nodes does not add speed.
 3. Cooperative (incremental) rebalancing: it is sticky but every member still has to take the new generation. MQTT bridge into partitions.
 4. Batching and compression on the wire and on disk.

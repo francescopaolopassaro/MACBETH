@@ -392,9 +392,7 @@ impl Cluster {
         // A subscriber may get these again if the snapshot is not completed.
         install.take(&state, chunk.index, chunk.at, &chunk.lines, |e| state.notify(&e.topic, &e.payload, 1))?;
         let meta = snapshot::Meta { index: chunk.index, term: chunk.last_term, main: state.log.lock().unwrap().next_offset() };
-        // The last chunk, with everything before it received.
-        let complete = chunk.done && (install.lines.len() as u64 == chunk.at + chunk.lines.len() as u64);
-        if !complete {
+        if !install.complete(&state, chunk.done, chunk.at, chunk.lines.len())? {
             out.extend(inner.raft.chunk_taken(&chunk, install.have(&state)?));
             inner.installing = Some(install);
             return Ok(());

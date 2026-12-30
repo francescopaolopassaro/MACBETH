@@ -143,7 +143,7 @@ fn queue_lines(state: &State, out: &mut Vec<String>) {
 
 /// Everything that is replicated besides the records of the logs, and how long those logs are.
 pub fn export(state: &State) -> io::Result<Vec<String>> {
-    let mut out = Vec::new();
+    let mut out = vec![format!("H {}", state.log.lock().unwrap().next_offset())];
     for name in topics(state)? {
         let topic = topic(state, &name)?;
         let topic = topic.lock().unwrap();
@@ -182,6 +182,11 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
     for line in lines {
         let f: Vec<&str> = line.split(' ').collect();
         match f[..] {
+            ["H", next] => {
+                if state.log.lock().unwrap().next_offset() != number(next)? {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "the snapshot does not match the main log"));
+                }
+            }
             ["T", name, partitions, round_robin] => {
                 let topic = state.create_or_grow(name, number(partitions)?)?;
                 topic.lock().unwrap().restore_round_robin(number(round_robin)?);
@@ -401,7 +406,8 @@ impl Install {
                         drop(log);
                         deliver(&envelope);
                     } else if offset > log.next_offset() {
-                        return Err(bad());
+                        // The leader thinks this node has more than it does: the answer will correct it.
+                        return Ok(());
                     }
                 }
                 ["P", name, partitions] => {
@@ -409,7 +415,13 @@ impl Install {
                 }
                 ["N", name, partition, offset, ts, envelope_topic, key, payload] => {
                     let envelope = decode_envelope(ts, envelope_topic, key, payload).ok_or_else(bad)?;
-                    topic(state, name)?.lock().unwrap().append_replica(number(partition)?, number(offset)?, &envelope)?;
+                    let (partition, offset): (u32, i64) = (number(partition)?, number(offset)?);
+                    let topic = topic(state, name)?;
+                    let mut topic = topic.lock().unwrap();
+                    if topic.next_offset(partition).is_some_and(|next| offset > next) {
+                        return Ok(());
+                    }
+                    topic.append_replica(partition, offset, &envelope)?;
                 }
                 _ => {
                     // The state lines of a chunk come together; a chunk sent twice is taken once.
@@ -421,6 +433,25 @@ impl Install {
             }
         }
         Ok(())
+    }
+
+    /// True when the last chunk has come and the logs are as long as the state says. When they are not (the leader
+    /// was wrong about what this node had), the state lines are dropped and asked for again after the records.
+    pub fn complete(&mut self, state: &State, done: bool, at: u64, count: usize) -> io::Result<bool> {
+        if !done || self.lines.len() as u64 != at + count as u64 {
+            return Ok(false);
+        }
+        let main = state.log.lock().unwrap().next_offset();
+        let mut whole = self.lines.iter().any(|line| line.strip_prefix("H ").and_then(|n| n.parse().ok()) == Some(main));
+        let existing = topics(state)?;
+        for ((name, partition), next) in positions(&self.lines)? {
+            let have = if existing.contains(&name) { topic(state, &name)?.lock().unwrap().next_offset(partition).unwrap_or(0) } else { 0 };
+            whole &= have == next;
+        }
+        if !whole {
+            self.lines.clear();
+        }
+        Ok(whole)
     }
 
     /// What this node has now, for the leader.
@@ -528,7 +559,7 @@ mod tests {
         assert!(to.log.lock().unwrap().next_offset() > 1);
         install.abort(&to).unwrap();
         assert_eq!(to.log.lock().unwrap().next_offset(), 1);
-        assert_eq!(export(&to).unwrap(), Vec::<String>::new());
+        assert_eq!(export(&to).unwrap(), vec!["H 1".to_string()]);
 
         let mut install = Install::begin(&to, meta.index).unwrap();
         assert!(transfer(&from, meta, &lines, &to, &mut install, 100));
@@ -539,5 +570,44 @@ mod tests {
         assert!(run(&to, "PPUB orders - aGk= p 699").starts_with("DUP "));
         std::fs::remove_dir_all(from_dir).unwrap();
         std::fs::remove_dir_all(to_dir).unwrap();
+    }
+
+    /// The leader remembers what a follower said it had; the follower may since have lost it (wiped and restarted).
+    #[test]
+    fn a_leader_with_stale_knowledge_of_a_follower_still_gives_it_everything() {
+        let (from_dir, from) = server("stale-from");
+        for i in 0..100 {
+            run(&from, &format!("PUB t/{i} aGk="));
+        }
+        run(&from, "PCREATE orders 2");
+        for i in 0..50 {
+            run(&from, &format!("PPUB orders - aGk= p {i}"));
+        }
+        let lines = export(&from).unwrap();
+        let meta = Meta { index: 10, term: 1, main: from.log.lock().unwrap().next_offset() };
+
+        // Told it has part of the log, all of it, or all of it and some state lines.
+        for (n, stale) in ["I=10;M=29", "I=10;M=100;orders/0=25;orders/1=25", "I=10;M=100;orders/0=25;orders/1=25;K=3"].iter().enumerate() {
+            let (to_dir, to) = server(&format!("stale-to-{n}"));
+            let mut install = Install::begin(&to, meta.index).unwrap();
+            let mut ahead = ReadAhead::default();
+            let mut have = stale.to_string();
+            let mut rounds = 0;
+            loop {
+                let (at, done, chunk_lines) = chunk(&from, meta, &lines, &have, &mut ahead).unwrap();
+                install.take(&to, meta.index, at, &chunk_lines, |_| {}).unwrap();
+                if install.complete(&to, done, at, chunk_lines.len()).unwrap() {
+                    break;
+                }
+                have = install.have(&to).unwrap();
+                rounds += 1;
+                assert!(rounds < 50, "never completed from {stale}");
+            }
+            load(&to, &install.lines).unwrap();
+            assert_eq!(to.log.lock().unwrap().next_offset(), meta.main, "from {stale}");
+            assert_eq!(export(&to).unwrap(), lines, "from {stale}");
+            std::fs::remove_dir_all(to_dir).unwrap();
+        }
+        std::fs::remove_dir_all(from_dir).unwrap();
     }
 }

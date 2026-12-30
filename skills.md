@@ -14,7 +14,7 @@ Use for consume-transform-produce and for messages that must appear together. `b
 
 ## Cluster and failover (.NET and Rust)
 
-Raft cluster of 3 or 5 nodes: `--cluster-id/--cluster-listen/--cluster-peer` (Rust) or `Macbeth:Cluster:*` (.NET, broker with `BrokerOptions.Replicated`), mutual TLS off one machine. Replicated: messages, queues, exchanges, streams, partitioned topics, group offsets, transactions; lease tokens survive failover. Write (and dequeue) on the leader (`ERR not leader <node>`, `NotLeaderException`, HTTP 503); read anywhere; a timeout means "maybe committed". Mixed .NET/Rust clusters: messages, partitions and transactions only. Measured, three nodes on one machine: about 7,000-7,900 msg/s with 32 publishers, 750-850 with one. Do not rely on it for: retained messages or sessions after failover, adding nodes, retention or bounded disk use (the log grows forever, no snapshots), more speed by adding nodes. Simulation-tested, never run across real machines. Details: `docs/manual/cluster.html`.
+Raft cluster of 3 or 5 nodes: `--cluster-id/--cluster-listen/--cluster-peer` (Rust) or `Macbeth:Cluster:*` (.NET, broker with `BrokerOptions.Replicated`), mutual TLS off one machine. Replicated: messages, queues, exchanges, streams, partitioned topics, group offsets, transactions; lease tokens survive failover. Write (and dequeue) on the leader (`ERR not leader <node>`, `NotLeaderException`, HTTP 503); read anywhere; a timeout means "maybe committed". Mixed .NET/Rust clusters: messages, partitions and transactions only. Measured, three nodes on one machine: about 7,000-7,900 msg/s with 32 publishers, 750-850 with one. Do not rely on it for: retained messages or sessions after failover, changing the list of nodes, retention or bounded disk use (message logs grow forever in a cluster; snapshots keep only the Raft log short), more speed by adding nodes. A node replaced with an empty data directory gets the state from the leader (Rust: also remove `<data>.raft` and the other `<data>.*`). Snapshot every 10,000 entries: `--cluster-snapshot-entries` (Rust), `Macbeth:Cluster:SnapshotEntries` (.NET). Upgrade all nodes together. Simulation-tested, never run across real machines. Details: `docs/manual/cluster.html`.
 
 ## Throughput (measured, one development machine, durable QoS 1 MQTT, 100 bytes)
 
@@ -170,7 +170,7 @@ cd rust && cargo build -p macbeth-server && cargo test --workspace
 ## Known limits (say so when you rely on them)
 
 - The Rust line protocol token gives full access: there are no per-topic permissions on port 1884 (MQTT has ACLs).
-- A cluster has one leader and one log: failover, not write scaling. No snapshots or membership changes.
+- A cluster has one leader and one log: failover, not write scaling. No membership changes, no retention.
 - Only the publish figures above have been measured (no consume, no load over time).
 - Docker images and Kubernetes deployment have not been run on a live daemon or cluster.
 - Arduino and Raspberry clients are early; check their status in `docs/manual/` before you rely on them.

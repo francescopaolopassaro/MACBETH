@@ -35,7 +35,7 @@ public sealed class ClusterTests : IDisposable
 
     private static ClusterTls Tls() => new(Pfx("server"), Pfx("client"), X509CertificateLoader.LoadCertificateFromFile(RustMqttInteropTests.FixturePath("ca.pem")));
 
-    private (MacbethBroker Broker, ClusterNode Node) Start(int i, int[] ports, ClusterTls? tls)
+    private (MacbethBroker Broker, ClusterNode Node) Start(int i, int[] ports, ClusterTls? tls, long snapshotEntries = 10_000)
     {
         var broker = new MacbethBroker(Path.Combine(_root, "n" + i), new BrokerOptions { Replicated = true });
         var node = ClusterNode.Start(broker, new ClusterOptions
@@ -45,6 +45,7 @@ public sealed class ClusterTests : IDisposable
             Peers = Enumerable.Range(0, ports.Length).Where(o => o != i).ToDictionary(o => "n" + o, o => "localhost:" + ports[o]),
             Token = Token,
             Tls = tls,
+            SnapshotEntries = snapshotEntries,
         });
         return (broker, node);
     }
@@ -170,6 +171,114 @@ public sealed class ClusterTests : IDisposable
     }
 
     [Fact]
+    public async Task With_snapshots_a_wiped_node_and_a_restarted_cluster_get_the_whole_state_back()
+    {
+        int[] ports = [19121, 19122, 19123];
+        var nodes = Enumerable.Range(0, 3).Select(i => ((MacbethBroker Broker, ClusterNode Node)?)Start(i, ports, null, 8)).ToArray();
+        void Stop(int i)
+        {
+            nodes[i]?.Node.Dispose();
+            nodes[i]?.Broker.Dispose();
+            nodes[i] = null;
+        }
+
+        try
+        {
+            async Task<int> LeaderAsync() => int.Parse(await WaitAsync("a leader", () => Enumerable.Range(0, 3)
+                .Where(i => nodes[i]?.Node.Role == RaftRole.Leader).Select(i => i.ToString()).FirstOrDefault()));
+            string Raft(int i, string file) => Path.Combine(_root, "n" + i, "raft", file);
+
+            var first = await LeaderAsync();
+            var leader = nodes[first]!.Value.Broker;
+            var queue = leader.CreateQueue("jobs", [new RoutingRule(ExchangeType.Topic, "jobs/#")],
+                new QueueOptions { DefaultLeaseDuration = TimeSpan.FromMinutes(10), MaxDeliveries = 1 });
+            var stream = leader.CreateStream("audit", [new RoutingRule(ExchangeType.Topic, "jobs/#")]);
+            leader.DeclareExchange("ev", ExchangeType.Fanout);
+            leader.Bind("ev", "jobs", "x");
+            leader.PublishToExchange("ev", "k", "via-exchange"u8.ToArray());
+            queue.EnqueueWithPriority(new MessageEnvelope("jobs/urgent", "urgent"u8.ToArray(), 1), 9);
+            queue.EnqueueWithPriority(new MessageEnvelope("jobs/poison", "poison"u8.ToArray(), 1), 8);
+            var lease = Assert.Single(queue.Dequeue(1));
+            var poison = Assert.Single(queue.Dequeue(1));
+            Assert.True(queue.Nack(poison.Token)); // one attempt only: it goes to the dead letters
+            stream.Commit("g", 2);
+            var orders = leader.CreatePartitionedTopic("orders", 2);
+            var stored = orders.Publish(new MessageEnvelope("orders", "a"u8.ToArray(), 1, "k1"), "p1", 1);
+            var member = orders.Join("g", "m1", TimeSpan.FromMinutes(10));
+            orders.Commit("g", "m1", member.Generation, stored.Partition, 1);
+            leader.BeginTransaction().PublishToTopic("orders", "b"u8.ToArray(), "k1").Commit("tx", 1);
+
+            // The leader drops the head of its log once it has saved its state.
+            for (var i = 0; i < 40; i++) leader.Publish(Message("m" + i));
+            await WaitAsync("a snapshot", () => File.Exists(Raft(first, "raft.snapshot")) ? "ok" : null);
+
+            // A node loses everything: the entries it needs are gone, so the leader sends it the state.
+            var wiped = (first + 1) % 3;
+            Stop(wiped);
+            Directory.Delete(Path.Combine(_root, "n" + wiped), recursive: true);
+            orders.AddPartitions(3);
+            for (var i = 0; i < 1300; i++) leader.Publish(Message("n" + i));
+            orders.Publish(new MessageEnvelope("orders", "c"u8.ToArray(), 1, "k2"), "p2", 7);
+            var stats = queue.Stats();
+            var texts = leader.Log.Read(0, 5000).Select(r => Encoding.UTF8.GetString(r.Envelope.Payload.Span)).ToList();
+            var lag = orders.Lag("g");
+            nodes[wiped] = Start(wiped, ports, null, 8);
+
+            void SameState(MacbethBroker broker)
+            {
+                Assert.Equal(texts, broker.Log.Read(0, 5000).Select(r => Encoding.UTF8.GetString(r.Envelope.Payload.Span)));
+                var jobs = broker.GetQueue("jobs")!;
+                Assert.Equal(stats, jobs.Stats());
+                Assert.Equal("poison", Encoding.UTF8.GetString(Assert.Single(broker.ReadDeadLetters("jobs", 0, 10)).Envelope.Payload.Span));
+                Assert.Equal(2, broker.GetStream("audit")!.GetCommitted("g"));
+                var topic = broker.GetPartitionedTopic("orders")!;
+                Assert.Equal((3, lag), (topic.PartitionCount, topic.Lag("g")));
+            }
+
+            string? Caught(MacbethBroker broker)
+            {
+                try
+                {
+                    SameState(broker);
+                    return "ok";
+                }
+                catch (Exception ex) when (ex is Xunit.Sdk.XunitException or ObjectDisposedException or ArgumentException or KeyNotFoundException or NullReferenceException or InvalidOperationException or IOException)
+                {
+                    return null; // still arriving
+                }
+            }
+
+            await WaitAsync("the wiped node", () => Caught(nodes[wiped]!.Value.Broker));
+            Assert.True(File.Exists(Raft(wiped, "raft.snapshot")));
+            using (var log = new StreamReader(new FileStream(Raft(wiped, "raft.log"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite)))
+            {
+                Assert.StartsWith("B ", log.ReadLine());
+            }
+
+            // The whole cluster restarts: each node has its logs up to its snapshot and replays the rest.
+            for (var i = 0; i < 3; i++) Stop(i);
+            for (var i = 0; i < 3; i++) nodes[i] = Start(i, ports, null, 8);
+            var second = await LeaderAsync();
+            var next = nodes[second]!.Value.Broker;
+            next.Publish(Message("after"));
+            texts.Add("after");
+            foreach (var i in Enumerable.Range(0, 3)) await WaitAsync("node " + i, () => Caught(nodes[i]!.Value.Broker));
+
+            // What was taken before is still good on whoever leads now.
+            Assert.True(next.GetQueue("jobs")!.Ack(lease.Token));
+            var again = next.GetPartitionedTopic("orders")!;
+            Assert.True(again.Publish(new MessageEnvelope("orders", "a"u8.ToArray(), 1, "k1"), "p1", 1).Duplicate);
+            Assert.True(again.Publish(new MessageEnvelope("orders", "c"u8.ToArray(), 1, "k2"), "p2", 7).Duplicate);
+            Assert.True(next.BeginTransaction().PublishToTopic("orders", "b"u8.ToArray(), "k1").Commit("tx", 1).Duplicate);
+            Assert.Equal(1, next.PublishToExchange("ev", "k", "again"u8.ToArray()));
+        }
+        finally
+        {
+            for (var i = 0; i < 3; i++) Stop(i);
+        }
+    }
+
+    [Fact]
     public void A_cluster_without_tls_is_limited_to_this_machine_and_needs_a_token_and_an_empty_log()
     {
         using var broker = new MacbethBroker(Path.Combine(_root, "n"), new BrokerOptions { Replicated = true });
@@ -191,14 +300,16 @@ public sealed class ClusterTests : IDisposable
         int[] raft = [19111, 19112, 19113];
         int[] line = [0, 19114, 19115];
         var servers = new List<Process>();
-        foreach (var i in new[] { 1, 2 })
+        Process Server(int i)
         {
             var peers = string.Join(' ', new[] { 0, 1, 2 }.Where(o => o != i).Select(o => $"--cluster-peer n{o}=127.0.0.1:{raft[o]}"));
-            var start = new ProcessStartInfo(exe, $"--data \"{Path.Combine(_root, "r" + i)}\" --port {line[i]} --mqtt-port 0 --cluster-id n{i} --cluster-listen 127.0.0.1:{raft[i]} {peers}")
+            var start = new ProcessStartInfo(exe, $"--data \"{Path.Combine(_root, "r" + i)}\" --port {line[i]} --mqtt-port 0 --cluster-id n{i} --cluster-listen 127.0.0.1:{raft[i]} --cluster-snapshot-entries 8 {peers}")
             { UseShellExecute = false, CreateNoWindow = true };
             start.Environment["MACBETH_CLUSTER_TOKEN"] = Token;
-            servers.Add(Process.Start(start)!);
+            return Process.Start(start)!;
         }
+
+        foreach (var i in new[] { 1, 2 }) servers.Add(Server(i));
 
         using var broker = new MacbethBroker(Path.Combine(_root, "dotnet"), new BrokerOptions { Replicated = true });
         using var node = ClusterNode.Start(broker, new ClusterOptions
@@ -207,6 +318,7 @@ public sealed class ClusterTests : IDisposable
             Listen = "127.0.0.1:" + raft[0],
             Peers = new Dictionary<string, string> { ["n1"] = "127.0.0.1:" + raft[1], ["n2"] = "127.0.0.1:" + raft[2] },
             Token = Token,
+            SnapshotEntries = 8,
         });
         try
         {
@@ -277,14 +389,50 @@ public sealed class ClusterTests : IDisposable
                 await WaitAsync("a Rust node", () => clients[i].ReadAsync(0, 10).GetAwaiter().GetResult().Count == 1 ? "ok" : null);
             }
 
+            // Whoever leads drops the head of its log; a node that lost its data gets the state, from either kind of node.
+            for (var i = 0; i < 30; i++) await PublishAsync("m" + i, [1, 2]);
+            var texts = new List<string> { "one" };
+            texts.AddRange(Enumerable.Range(0, 30).Select(i => "m" + i));
+            servers[1].Kill(entireProcessTree: true);
+            servers[1].WaitForExit();
+            await clients[2].DisposeAsync();
+            // A Rust server keeps its files beside the data path: r2, r2.raft, r2.partitioned, ...
+            foreach (var path in Directory.EnumerateFileSystemEntries(_root, "r2*").ToList())
+            {
+                if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+                else File.Delete(path);
+            }
+            for (var i = 0; i < 30; i++)
+            {
+                await PublishAsync("w" + i, [1]);
+                texts.Add("w" + i);
+            }
+
+            servers[1].Dispose();
+            servers[1] = Server(2);
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    clients[2] = await MacbethRustClient.ConnectAsync("127.0.0.1", line[2]);
+                    break;
+                }
+                catch (SocketException) when (attempt < 100) { await Task.Delay(100); }
+            }
+
+            await WaitAsync("the wiped Rust node", () => clients[2].ReadAsync(0, 100).GetAwaiter().GetResult().Count == texts.Count ? "ok" : null);
+            await WaitAsync("its snapshot", () => File.Exists(Path.Combine(_root, "r2.raft", "raft.snapshot")) ? "ok" : null);
+            await WaitAsync("the .NET node", () => Texts(broker).SequenceEqual(texts) ? "ok" : null);
+
             // Whoever leads, losing one of the three nodes leaves a majority.
             servers[0].Kill(entireProcessTree: true);
             servers[0].WaitForExit();
             Assert.True(await OnLeaderAsync(() => broker.BeginTransaction().PublishToTopic("orders", "t"u8.ToArray(), "k1").Commit("tx", 1).Duplicate,
                 async c => (await c.CommitTransactionAsync(new RustTransaction().PublishToTopic("orders", "t"u8.ToArray(), "k1"), "tx", 1)).Duplicate, [2]));
-            Assert.Equal(1, await PublishAsync("two", [2]));
-            await WaitAsync("the .NET node", () => Texts(broker) is ["one", "two"] ? "ok" : null);
-            await WaitAsync("the Rust node", () => clients[2].ReadAsync(0, 10).GetAwaiter().GetResult().Count == 2 ? "ok" : null);
+            Assert.Equal(texts.Count, await PublishAsync("two", [2]));
+            texts.Add("two");
+            await WaitAsync("the .NET node", () => Texts(broker).SequenceEqual(texts) ? "ok" : null);
+            await WaitAsync("the Rust node", () => clients[2].ReadAsync(0, 100).GetAwaiter().GetResult().Count == texts.Count ? "ok" : null);
             foreach (var client in clients.Values) await client.DisposeAsync();
         }
         finally
