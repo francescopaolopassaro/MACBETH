@@ -495,7 +495,9 @@ public sealed class ClusterNode : IDisposable
         get { lock (_gate) return _raft.Term; }
     }
 
-    /// <summary>True when some node of the cluster is not a .NET node: queues and streams would not mean the same on it.</summary>
+    private string Implementation => _broker.Portable ? "dotnet-portable" : "dotnet";
+
+    /// <summary>True when some node of the cluster applies other commands: queues and streams would not mean the same on it.</summary>
     internal bool IsMixed => !_foreign.IsEmpty && Members.Any(_foreign.ContainsKey);
 
     /// <summary>Group membership and checks are the leader's alone.</summary>
@@ -801,7 +803,7 @@ public sealed class ClusterNode : IDisposable
 
             var groups = (_meta ?? this)._options.PartitionGroups;
             var channel = groups == 0 ? string.Empty : string.Create(CultureInfo.InvariantCulture, $" {(_meta is null ? "-" : _group.ToString(CultureInfo.InvariantCulture))}/{groups}");
-            await stream.WriteAsync(Encoding.UTF8.GetBytes($"HELLO {_options.NodeId} {_options.Token} dotnet{channel}\n"), timeout.Token).ConfigureAwait(false);
+            await stream.WriteAsync(Encoding.UTF8.GetBytes($"HELLO {_options.NodeId} {_options.Token} {Implementation}{channel}\n"), timeout.Token).ConfigureAwait(false);
             return (tcp, stream);
         }
         catch
@@ -949,7 +951,8 @@ public sealed class ClusterNode : IDisposable
                 return;
             }
 
-            if (implementation == "dotnet") _foreign.TryRemove(from, out _);
+            // A portable .NET node and a Rust node apply the same commands.
+            if (_broker.Portable ? implementation is "rust" or "dotnet-portable" : implementation == "dotnet") _foreign.TryRemove(from, out _);
             else _foreign[from] = true;
             limit = MaxLine;
             cancel = _stop.Token;

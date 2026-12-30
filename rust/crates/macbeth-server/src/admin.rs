@@ -430,7 +430,7 @@ impl State {
     pub fn administer(&self, operation: String) -> io::Result<()> {
         let reply = match self.cluster.get() {
             None => apply(self, &operation)?,
-            Some(cluster) if cluster.is_mixed() => return Err(io::Error::other("this needs a cluster of Rust servers only")),
+            Some(cluster) if cluster.is_mixed() => return Err(io::Error::other("this needs every .NET node of the cluster to be Portable")),
             Some(cluster) => cluster.execute(format!("AQ {} {operation}", now_ms())).map_err(|e| io::Error::other(e.reply()))?,
         };
         match reply.strip_prefix("ERR ") {

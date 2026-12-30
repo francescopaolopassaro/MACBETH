@@ -188,7 +188,7 @@ impl State {
 
     fn feed_pending(&self) -> io::Result<()> {
         let waiting = std::mem::take(&mut *self.to_feed.lock().unwrap());
-        waiting.iter().try_for_each(|envelope| self.feed(envelope))
+        waiting.iter().try_for_each(|envelope| at_time(envelope.timestamp_ms as u64, || self.feed(envelope)))
     }
 
     pub fn on_publish(&self, listener: impl Fn(&str, &[u8], u8) + Send + Sync + 'static) {
@@ -984,7 +984,7 @@ fn replicated(
         },
         "QCREATE" | "QPUB" | "QDEQ" | "QACK" | "QNACK" | "QREPLAY" | "XDECLARE" | "XBIND" | "XUNBIND" | "XPUB" => {
             if cluster.is_mixed() {
-                writeln!(out, "ERR queues and exchanges need a cluster of Rust servers only")?;
+                writeln!(out, "ERR queues and exchanges need every .NET node of the cluster to be Portable")?;
             } else {
                 execute(format!("RS {} {line}", now_ms()), out)?;
             }

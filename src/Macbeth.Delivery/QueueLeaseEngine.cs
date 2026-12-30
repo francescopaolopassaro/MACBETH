@@ -138,6 +138,30 @@ public sealed class QueueLeaseEngine : IDisposable
         }
     }
 
+    /// <summary>A queue of a cluster that mixes .NET and Rust nodes: the messages are in <see cref="PortableQueue"/>.</summary>
+    internal QueueLeaseEngine(string name, PortableQueue portable, MacbethBroker owner)
+    {
+        _portable = portable;
+        _owner = owner;
+        _log = null!;
+        _journalPath = null!;
+        _journal = null!;
+        _clockMs = () => Replicating.Now;
+        Name = name;
+        Options = new QueueOptions
+        {
+            MaxDeliveries = portable.MaxDeliveries,
+            DefaultLeaseDuration = TimeSpan.FromMilliseconds(portable.LeaseMs),
+            MessageTtl = portable.TtlMs is { } ttl ? TimeSpan.FromMilliseconds(ttl) : null,
+            MaxLength = portable.MaxLength,
+            DeadLetterTopic = portable.DeadLetterTopic,
+            ClientData = portable.ClientData,
+        };
+        Rules = [];
+    }
+
+    private readonly PortableQueue? _portable;
+
     public string Name { get; }
 
     /// <summary>Records published to an exchange are taken through bindings only; all the others through the queue rules.</summary>
@@ -147,7 +171,13 @@ public sealed class QueueLeaseEngine : IDisposable
             // Put straight into a queue: that queue knows it from its own journal.
             : !topic.StartsWith(ExchangeRegistry.QueuePrefix, StringComparison.Ordinal) && RoutingRule.AnyMatches(Rules, topic);
 
-    public IReadOnlyList<RoutingRule> Rules { get; }
+    public IReadOnlyList<RoutingRule> Rules
+    {
+        get => _portable is null ? _rules : _owner!.PortableRules(Name);
+        private init => _rules = value;
+    }
+
+    private readonly IReadOnlyList<RoutingRule> _rules = [];
 
     public QueueOptions Options { get; }
 
@@ -193,6 +223,7 @@ public sealed class QueueLeaseEngine : IDisposable
     /// </summary>
     public bool HasDue()
     {
+        if (_portable is not null) lock (_owner!.PortableGate) return _portable.HasDue(_clockMs());
         lock (_gate)
         {
             var now = _clockMs();
@@ -397,6 +428,12 @@ public sealed class QueueLeaseEngine : IDisposable
     /// <summary>Returns expired leases to the ready set. Returns how many were reclaimed.</summary>
     public int ReclaimExpired()
     {
+        if (_portable is not null)
+        {
+            ExpireDue();
+            return 0;
+        }
+
         if (_owner?.Cluster is not null)
         {
             return 0; // done by the next dequeue, at the same time on every node
@@ -415,6 +452,7 @@ public sealed class QueueLeaseEngine : IDisposable
     /// </summary>
     public void CatchUp()
     {
+        if (_portable is not null) return;
         if (_owner?.Replicator is { } cluster)
         {
             // Every node must look at the same records at the same point of the replicated log.
@@ -480,6 +518,14 @@ public sealed class QueueLeaseEngine : IDisposable
     /// </summary>
     public void ExpireDue()
     {
+        if (_portable is not null)
+        {
+            bool due;
+            lock (_owner!.PortableGate) due = _portable.ExpiryDue(_clockMs());
+            if (due && _owner.Replicator is { Role: Replication.RaftRole.Leader }) _owner.Replicate<bool>("queue.expire", Name);
+            return;
+        }
+
         if (_owner?.Replicator is { } cluster)
         {
             if (cluster.Role == Replication.RaftRole.Leader && AnythingExpired()) _owner.Replicate<bool>("queue.expire", Name);
@@ -552,6 +598,7 @@ public sealed class QueueLeaseEngine : IDisposable
 
     public QueueStats Stats()
     {
+        if (_portable is not null) lock (_owner!.PortableGate) return new QueueStats(0, 0, _portable.Ready, _portable.Leased, _portable.Delayed, 0);
         lock (_gate)
         {
             return new QueueStats(_watermark, _cursor, _ready.Count, _inFlight.Count, _delayed.Count, _done.Count);
@@ -560,6 +607,7 @@ public sealed class QueueLeaseEngine : IDisposable
 
     public void Dispose()
     {
+        if (_portable is not null) return;
         lock (_gate)
         {
             if (_disposed)
@@ -745,6 +793,7 @@ public sealed class QueueLeaseEngine : IDisposable
     /// <summary>Retention removed the records below <paramref name="start"/>: their messages and leases are gone.</summary>
     internal void Expire(long start)
     {
+        if (_portable is not null) return;
         lock (_gate)
         {
             var gone = _ready.InOrder().Select(r => r.Offset).Concat(_inFlight.Keys).Concat(_delayed.Keys).Where(o => o < start).Distinct().ToList();

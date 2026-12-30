@@ -85,8 +85,12 @@ public sealed partial class MacbethBroker
         var cluster = Cluster!;
         if (cluster.IsMixed)
         {
-            throw new NotSupportedException("Queues, streams and exchanges need a cluster of .NET nodes only.");
+            throw new NotSupportedException(Portable
+                ? "A .NET node of this cluster lacks Portable: set it on every .NET node."
+                : "Queues, streams and exchanges of a cluster that mixes .NET and Rust nodes need Portable on every .NET node.");
         }
+
+        if (Portable) return ReplicatePortable<T>(operation, arguments);
 
         var json = JsonSerializer.SerializeToUtf8Bytes<string?[]>([operation, Guid.NewGuid().ToString("N"), .. arguments]);
         return (T)cluster.Execute(string.Create(CultureInfo.InvariantCulture, $"NS {DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()} {Convert.ToBase64String(json)}"))!;
@@ -177,7 +181,14 @@ public sealed partial class MacbethBroker
             }
 
             case "TX":
-                return ApplyTransaction(f);
+                var result = ApplyTransaction(f);
+                if (Portable)
+                {
+                    FeedPending(); // the messages of the transaction, then the dead-letter copies they caused
+                    FeedPending();
+                }
+
+                return result;
 
             case "LT":
                 return ApplyTrim(f);
@@ -189,8 +200,10 @@ public sealed partial class MacbethBroker
                 return ApplyOperation(a[0]!, a[2..]);
             }
 
-            case "RS":
-                throw new InvalidDataException("This entry is a queue command of a Rust server: the cluster mixes implementations.");
+            case "RS" or "AQ" when Portable:
+                return ApplyPortable(f);
+            case "RS" or "AQ":
+                throw new InvalidDataException("This entry is a queue command of a mixed cluster: set Portable on every .NET node.");
             default:
                 throw new InvalidDataException("Bad cluster entry.");
         }
@@ -307,6 +320,7 @@ public sealed partial class MacbethBroker
                     {
                         stored.Add(_log.AppendBuffered(message));
                         RaisePublished(message);
+                        if (Portable) _toFeed.Add(message);
                     }
                 }
 

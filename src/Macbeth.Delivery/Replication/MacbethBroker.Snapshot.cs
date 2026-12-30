@@ -99,7 +99,8 @@ public sealed partial class MacbethBroker
         lock (_gate)
         {
             lines.AddRange(_transactionProducers.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => string.Create(CultureInfo.InvariantCulture, $"X {p.Key} {p.Value}")));
-            foreach (var (name, queue) in _queues.OrderBy(q => q.Key, StringComparer.Ordinal))
+            if (Portable) ExportPortable(lines);
+            foreach (var (name, queue) in _queues.Where(_ => !Portable).OrderBy(q => q.Key, StringComparer.Ordinal))
             {
                 lines.Add($"NQ {name} {Encode64(Json(queue.Rules))} {Encode64(Json(queue.Options))}");
                 lines.Add(string.Create(CultureInfo.InvariantCulture, $"NL {name} {_deadLetterLogs[name].NextOffset}"));
@@ -108,14 +109,14 @@ public sealed partial class MacbethBroker
                 queue.Export(lines);
             }
 
-            foreach (var (name, stream) in _streams.OrderBy(s => s.Key, StringComparer.Ordinal))
+            foreach (var (name, stream) in _streams.Where(_ => !Portable).OrderBy(s => s.Key, StringComparer.Ordinal))
             {
                 lines.Add($"NM {name} {Encode64(Json(stream.Rules))}");
                 lines.AddRange(stream.ListGroups().Order(StringComparer.Ordinal)
                     .Select(group => string.Create(CultureInfo.InvariantCulture, $"NG {name} {group} {stream.GetCommitted(group)}")));
             }
 
-            Exchanges.Export(lines);
+            if (!Portable) Exchanges.Export(lines);
         }
 
         ExportAcl(lines);
@@ -133,6 +134,7 @@ public sealed partial class MacbethBroker
             foreach (var queue in _queues.Values) queue.Dispose();
             _queues.Clear();
             _streams.Clear();
+            if (Portable) ClearPortable();
             _transactionProducers.Clear();
             Exchanges.Clear();
             var streams = Path.Combine(_dataDirectory, "streams");
@@ -170,7 +172,12 @@ public sealed partial class MacbethBroker
                     for (var p = 3; p < f.Length; p++) topic.StoreOffset(f[2], p - 3, Long(f[p]));
                     break;
                 default:
-                    lock (_gate) LoadOwnLine(f);
+                    lock (_gate)
+                    {
+                        if (Portable && f[0] != "X") LoadPortableLine(f);
+                        else LoadOwnLine(f);
+                    }
+
                     break;
             }
         }

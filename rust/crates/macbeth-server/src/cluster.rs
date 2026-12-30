@@ -878,7 +878,7 @@ impl Cluster {
         self.inner.lock().unwrap().raft.role() == Role::Leader
     }
 
-    /// True when some node of the cluster is not a Rust server: queues and exchanges would not mean the same on it.
+    /// True when some node of the cluster applies other commands (a .NET node without `Portable`).
     pub fn is_mixed(&self) -> bool {
         let inner = self.inner.lock().unwrap();
         let members = inner.raft.members();
@@ -947,7 +947,8 @@ fn apply_entry(state: &State, data: &str, deliver: bool) -> io::Result<String> {
             if deliver {
                 state.notify(&envelope.topic, &envelope.payload, qos.parse().map_err(|_| bad_entry())?);
             }
-            crate::at_time(envelope.timestamp_ms as u64, || state.feed(&envelope))?;
+            // The dead-letter copies too, at once: left waiting, each node would take them in at a different point.
+            crate::at_time(envelope.timestamp_ms as u64, || state.feed(&envelope).and_then(|()| state.feed_pending()))?;
             Ok(format!("OK {offset}"))
         }
     }
@@ -1069,7 +1070,8 @@ fn receive_loop(stream: TcpStream, token: &str, tls: Option<&Tls>, cluster: &Wea
     drop(target);
     if let Some(cluster) = main.upgrade() {
         let mut inner = cluster.inner.lock().unwrap();
-        if implementation == "rust" {
+        // A portable .NET node applies the same commands as this server.
+        if implementation == "rust" || implementation == "dotnet-portable" {
             inner.foreign.remove(&from);
         } else {
             inner.foreign.insert(from.clone());

@@ -196,9 +196,11 @@ pub(crate) fn apply_replicated(state: &State, f: &[&str], deliver: bool) -> io::
     drop(log);
     drop(topics);
     drop(coordinator);
+    // At the time of each message, the same on every node; then the dead-letter copies they caused.
     for message in &messages {
-        state.feed(message)?;
+        crate::at_time(message.timestamp_ms as u64, || state.feed(message))?;
     }
+    state.feed_pending()?;
     if deliver {
         messages.iter().for_each(|e| state.notify(&e.topic, &e.payload, 2));
     }

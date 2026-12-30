@@ -71,6 +71,8 @@ builder.Services.AddSingleton(_ => new MacbethBroker(dataDirectory, new BrokerOp
     RetentionMaxAge = retentionDays > 0 ? TimeSpan.FromDays(retentionDays) : null,
     LogOptions = logOptions,
     Replicated = clustered,
+    // Set on every .NET node of a cluster that has Rust nodes: queues, exchanges and streams then follow the Rust rules.
+    Portable = clustered && builder.Configuration.GetValue("Macbeth:Cluster:Portable", false),
     Acl = acl,
 }));
 builder.Services.AddSingleton(acl);

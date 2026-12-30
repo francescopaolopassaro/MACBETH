@@ -199,6 +199,16 @@ public sealed class ExchangeRegistry
         }
     }
 
+    /// <summary>The lines of the Rust server: the bindings that hold now.</summary>
+    internal void ExportPortable(List<string> lines)
+    {
+        lock (_gate)
+        {
+            lines.AddRange(_exchanges.OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => $"RX {e.Key} {e.Value.ToString().ToLowerInvariant()}"));
+            lines.AddRange(_bindings.Where(b => b.To is null).Select(b => $"RB {b.Exchange} {b.Queue} {b.Pattern}"));
+        }
+    }
+
     internal void Import(string[] f)
     {
         var invariant = System.Globalization.CultureInfo.InvariantCulture;

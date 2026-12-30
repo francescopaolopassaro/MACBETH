@@ -28,6 +28,12 @@ public sealed record BrokerOptions
     /// log at every start, and is not flushed file by file.
     /// </summary>
     public bool Replicated { get; init; }
+
+    /// <summary>
+    /// The cluster mixes .NET and Rust nodes (or will): queues, exchanges and streams then follow the rules of the
+    /// Rust server. Set it on every .NET node, from the first start of the cluster.
+    /// </summary>
+    public bool Portable { get; init; }
 }
 
 /// <summary>
@@ -103,6 +109,13 @@ public sealed partial class MacbethBroker : IDisposable
         }
 
         RaisePublished(envelope);
+        if (Portable)
+        {
+            _toFeed.Add(envelope);
+            FeedPending(); // the message, then the dead-letter copies it caused
+            FeedPending();
+        }
+
         return offset;
     }
 
@@ -204,6 +217,11 @@ public sealed partial class MacbethBroker : IDisposable
         lock (_gate)
         {
             ThrowIfDisposed();
+            if (Portable)
+            {
+                return Core(queue).Dead.Take(maxCount).Select(m => ((long)m.Offset, DeadEnvelope(m), m.Priority)).ToList();
+            }
+
             if (!_deadLetterLogs.TryGetValue(queue, out var dlq)) throw new KeyNotFoundException($"Queue '{queue}' does not exist.");
             var target = _queues[queue];
             return dlq.Read(ReplayedUnlocked(queue), maxCount).Select(r => (r.Offset, r.Envelope, target.DeadPriority(r.Offset))).ToList();
@@ -354,12 +372,15 @@ public sealed partial class MacbethBroker : IDisposable
     {
         lock (_gate)
         {
+            if (Portable) return Core(queue).Dead.Count;
             if (!_deadLetterLogs.TryGetValue(queue, out var dlq)) throw new KeyNotFoundException($"Queue '{queue}' does not exist.");
             var cursor = Path.Combine(_dataDirectory, "queues", queue, "dlq.replay");
             var replayed = File.Exists(cursor) ? long.Parse(File.ReadAllText(cursor).Trim(), NumberStyles.None, CultureInfo.InvariantCulture) : 0;
             return dlq.NextOffset - Math.Max(replayed, dlq.EarliestOffset);
         }
     }
+
+    private static MessageEnvelope DeadEnvelope(PortableQueue.Message message) => new(message.Topic, message.Payload, 0);
 
     /// <summary>Retained messages whose topic matches <paramref name="filter"/>.</summary>
     public IReadOnlyList<MessageEnvelope> GetRetained(string filter)
@@ -534,6 +555,11 @@ public sealed partial class MacbethBroker : IDisposable
     {
         lock (_gate)
         {
+            if (Portable)
+            {
+                return Core(queue).Dead.Where(m => (long)m.Offset >= fromOffset).Take(maxCount).Select(m => new LogRecord((long)m.Offset, DeadEnvelope(m))).ToList();
+            }
+
             if (!_deadLetterLogs.TryGetValue(queue, out var dlq))
             {
                 throw new KeyNotFoundException($"Queue '{queue}' does not exist.");
@@ -658,7 +684,7 @@ public sealed partial class MacbethBroker : IDisposable
     {
         var definitions = _streams.Values
             .Select(s => new StoredDefinition("stream", s.Name, s.Rules, null))
-            .Concat(_queues.Values.Select(q => new StoredDefinition("queue", q.Name, q.Rules, q.Options)))
+            .Concat(_queues.Values.Where(_ => !Portable).Select(q => new StoredDefinition("queue", q.Name, q.Rules, q.Options)))
             .OrderBy(d => d.Kind, StringComparer.Ordinal)
             .ThenBy(d => d.Name, StringComparer.Ordinal)
             .ToList();

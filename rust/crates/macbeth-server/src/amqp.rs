@@ -544,7 +544,7 @@ impl Amqp {
     fn op(&self, operation: String) -> io::Result<String> {
         match self.state.cluster.get() {
             None => apply(&self.state, &operation),
-            Some(cluster) if cluster.is_mixed() => Err(io::Error::other("queues and exchanges need a cluster of Rust servers only")),
+            Some(cluster) if cluster.is_mixed() => Err(io::Error::other("queues and exchanges need every .NET node of the cluster to be Portable")),
             Some(cluster) => cluster.execute(format!("AQ {} {operation}", now_ms())).map_err(|e| io::Error::other(e.reply())),
         }
     }
