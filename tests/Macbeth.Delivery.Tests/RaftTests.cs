@@ -15,8 +15,15 @@ public sealed class RaftTests
         private readonly int _seed;
         private long _now;
 
-        public Sim(int size, int seed)
+        private readonly int _voters;
+
+        public int Changes { get; private set; }
+
+        private static string? LastConfig(IEnumerable<RaftEntry> entries) => entries.Select(e => e.Data).LastOrDefault(d => d.StartsWith("CF ", StringComparison.Ordinal));
+
+        public Sim(int size, int seed, int? voters = null)
         {
+            _voters = voters ?? size; // the first this many are voters at the start; the others may be added
             _seed = seed;
             _random = new Random(seed);
             _ids = [.. Enumerable.Range(0, size).Select(i => "n" + i)];
@@ -53,7 +60,9 @@ public sealed class RaftTests
 
         public void Start(int i)
         {
-            Nodes[i] = new RaftNode(_ids[i], _ids.Where(id => id != _ids[i]), Disks[i], _now, seed: _random.Next());
+            Nodes[i] = new RaftNode(_ids[i], _ids.Take(_voters).Where(id => id != _ids[i]), Disks[i], _now, seed: _random.Next());
+            if (i >= _voters) Nodes[i]!.Join();
+            Nodes[i]!.SetBaseConfig(LastConfig(Saved(i)));
             Applied[i].Clear();
             Applied[i].AddRange(Saved(i));
             Staged(i).Clear();
@@ -82,6 +91,15 @@ public sealed class RaftTests
                 }
 
                 if (_random.Next(100) >= loss) _network.Add((_now + 1 + _random.Next(40), from, Array.IndexOf(_ids, to), message));
+            }
+        }
+
+        /// <summary>Asks whoever leads to hand over to the node.</summary>
+        public void HandOver(int to, int loss)
+        {
+            for (var i = 0; i < Nodes.Length; i++)
+            {
+                if (Nodes[i] is { } node) Post(i, node.TransferLeadership(_ids[to]), loss);
             }
         }
 
@@ -116,6 +134,7 @@ public sealed class RaftTests
                             _saved[to] = [.. staged];
                             staged.Clear();
                             Installs++;
+                            node.SetBaseConfig(LastConfig(_saved[to]));
                             replies.AddRange(node.Installed(leader, chunk));
                         }
                         else
@@ -150,7 +169,40 @@ public sealed class RaftTests
                 {
                     _saved[i] = [.. Applied[i]];
                     Disks[i].Compact(Math.Max(0, Applied[i].Count - 2));
+                    node.SetBaseConfig(LastConfig(_saved[i]));
                 }
+            }
+        }
+
+        /// <summary>Asks the leader to add the node (filling it first) or, when it is a voter, to remove it.</summary>
+        public void Change(int target, int loss)
+        {
+            var name = _ids[target];
+            for (var i = 0; i < Nodes.Length; i++)
+            {
+                if (Nodes[i] is not { Role: RaftRole.Leader } node) continue;
+                var members = node.Members.ToList();
+                var messages = new List<(string To, RaftMessage Message)>();
+                if (members.Contains(name))
+                {
+                    if (members.Count <= 2) continue;
+                    members.Remove(name);
+                }
+                else
+                {
+                    messages = node.AddLearner(name);
+                    if ((node.Matched(name) ?? 0) < node.CommitIndex)
+                    {
+                        Post(i, messages, loss);
+                        continue;
+                    }
+
+                    members.Add(name);
+                }
+
+                if (node.ProposeConfig("CF " + string.Join(',', members), out var more) is not null) Changes++;
+                messages.AddRange(more);
+                Post(i, messages, loss);
             }
         }
 
@@ -345,6 +397,95 @@ public sealed class RaftTests
         sim.Cut[lost] = false;
         for (var i = 0; i < 300; i++) sim.Step(0);
         Assert.Equal((RaftRole.Leader, term), (sim.Nodes[leader]!.Role, sim.Nodes[leader]!.Term));
+    }
+
+    [Fact]
+    public void A_node_that_lost_its_disk_is_filled_again()
+    {
+        var sim = new Sim(3, 9);
+        for (var i = 0; i < 300; i++) sim.Step(0);
+        for (var i = 0; i < 20; i++)
+        {
+            sim.Propose("w" + i, 0);
+            sim.Step(0);
+        }
+
+        for (var i = 0; i < 100; i++) sim.Step(0);
+        var leader = Array.FindIndex(sim.Nodes, n => n!.Role == RaftRole.Leader);
+        var wiped = (leader + 1) % 3;
+        sim.Crash(wiped);
+        sim.Disks[wiped] = new MemoryRaftStorage();
+        sim.Start(wiped);
+        for (var i = 0; i < 600; i++) sim.Step(0);
+        Assert.Equal(sim.Committed, sim.Applied[wiped]);
+    }
+
+    [Fact]
+    public void Leadership_is_handed_to_the_node_asked_for()
+    {
+        for (var seed = 1; seed <= 50; seed++)
+        {
+            var sim = new Sim(3, seed);
+            for (var i = 0; i < 300; i++) sim.Step(0);
+            var old = Array.FindIndex(sim.Nodes, n => n!.Role == RaftRole.Leader);
+            var target = (old + 1) % 3;
+            sim.Propose("a", 0);
+            for (var i = 0; i < 30; i++) sim.Step(0);
+            sim.HandOver(target, 0);
+            // Well before any election timeout.
+            for (var i = 0; i < 30; i++) sim.Step(0);
+            Assert.True(sim.Nodes[target]!.Role == RaftRole.Leader, $"seed {seed}");
+        }
+    }
+
+    [Fact]
+    public void Voters_are_added_and_removed_one_at_a_time_through_faults()
+    {
+        var (changes, installs) = (0, 0);
+        for (var seed = 1; seed <= 150; seed++)
+        {
+            var sim = new Sim(6, seed, voters: 3) { Compaction = seed % 2 == 0 ? 3 : 0 };
+            var faults = new Random(seed * 7919);
+            var target = 3;
+            for (var step = 0; step < 2500; step++)
+            {
+                if (step % 100 == 0)
+                {
+                    var which = faults.Next(6);
+                    switch (faults.Next(6))
+                    {
+                        case 0: sim.Cut[which] = true; break;
+                        case 1: sim.Crash(which); break;
+                        case 2: Array.Clear(sim.Cut); break;
+                        case 3 or 4: sim.StartCrashed(); break;
+                    }
+                }
+
+                if (step % 150 == 0) target = faults.Next(6);
+                if (step % 25 == 0)
+                {
+                    sim.Change(target, 10);
+                    if (step % 150 == 100) target = faults.Next(6);
+                }
+
+                if (step % 7 == 0) sim.Propose("m" + step, 10);
+                if (step % 170 == 3) sim.HandOver(faults.Next(6), 10);
+                sim.Step(10);
+            }
+
+            Array.Clear(sim.Cut);
+            sim.StartCrashed();
+            for (var i = 0; i < 800; i++) sim.Step(0);
+            sim.Propose("last", 0);
+            for (var i = 0; i < 300; i++) sim.Step(0);
+            Assert.True(sim.Committed[^1].Data == "last", $"seed {seed}: the cluster did not recover");
+            var members = sim.Nodes.First(n => n?.Role == RaftRole.Leader)!.Members;
+            foreach (var member in members) Assert.Equal(sim.Committed, sim.Applied[int.Parse(member[1..])]);
+            changes += sim.Changes;
+            installs += sim.Installs;
+        }
+
+        Assert.True(changes > 600 && installs > 50, $"the runs must change membership and use snapshots: {changes} {installs}");
     }
 
     [Fact]

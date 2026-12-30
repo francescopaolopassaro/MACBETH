@@ -17,7 +17,7 @@ namespace Macbeth.Storage.Log;
 /// anything after the first corrupt frame, so a <c>kill -9</c> never leaves a half-written record visible.
 /// </para>
 /// </summary>
-public sealed class PartitionLog : IDisposable
+public sealed partial class PartitionLog : IDisposable
 {
     private const int HeaderLength = 8;
     private const int MinBodyLength = 8 + 8 + 4 + 2;
@@ -42,6 +42,7 @@ public sealed class PartitionLog : IDisposable
         _options = options ?? new PartitionLogOptions();
         Directory.CreateDirectory(directory);
         Recover();
+        LoadStart();
     }
 
     /// <summary>Offset that the next appended record will receive.</summary>
@@ -50,10 +51,10 @@ public sealed class PartitionLog : IDisposable
         get { lock (_gate) { return _nextOffset; } }
     }
 
-    /// <summary>Lowest offset still stored (retention may raise it in later iterations).</summary>
+    /// <summary>Lowest offset a reader can get: retention raises it.</summary>
     public long EarliestOffset
     {
-        get { lock (_gate) { return _segments.Count == 0 ? 0 : _segments[0].BaseOffset; } }
+        get { lock (_gate) { return Math.Max(_startOffset, _segments.Count == 0 ? 0 : _segments[0].BaseOffset); } }
     }
 
     /// <summary>Appends an envelope and returns the offset assigned to it.</summary>
@@ -228,7 +229,9 @@ public sealed class PartitionLog : IDisposable
 
             var active = _segments[^1];
             var offset = preservedOffset ?? _nextOffset;
-            if (active.Size > 0 && active.Size + frameLength > _options.SegmentMaxBytes)
+            var old = _options.SegmentMaxAge is { } segmentAge && active.TimeIndex.Count > 0
+                && envelope.TimestampMs - active.TimeIndex[0].Timestamp >= (long)segmentAge.TotalMilliseconds;
+            if (active.Size > 0 && (old || active.Size + frameLength > _options.SegmentMaxBytes))
             {
                 RollSegment(offset);
                 active = _segments[^1];
@@ -289,6 +292,19 @@ public sealed class PartitionLog : IDisposable
     public List<LogRecord> Read(long fromOffset, int maxCount)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(fromOffset);
+        lock (_gate)
+        {
+            return ReadStored(Math.Max(fromOffset, _startOffset), maxCount);
+        }
+    }
+
+    /// <summary>
+    /// Like <see cref="Read"/>, but also gives records below <see cref="StartOffset"/> that are still on disk (a replica
+    /// catching up from a snapshot taken before the last trim needs them).
+    /// </summary>
+    public List<LogRecord> ReadStored(long fromOffset, int maxCount)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(fromOffset);
         var results = new List<LogRecord>();
         if (maxCount <= 0)
         {
@@ -333,7 +349,7 @@ public sealed class PartitionLog : IDisposable
             CloseActive();
             // Whole segments from that offset on go; one stays, so that the numbering goes on.
             var keep = _segments.Count - 1;
-            while (keep > 0 && _segments[keep].BaseOffset >= offset) keep--;
+            while (keep > 0 && _segments[keep].BaseOffset > offset) keep--;
             foreach (var later in _segments.Skip(keep + 1))
             {
                 File.Delete(later.Path);
@@ -503,6 +519,7 @@ public sealed class PartitionLog : IDisposable
             var tempOptions = new PartitionLogOptions
             {
                 SegmentMaxBytes = _options.SegmentMaxBytes,
+                SegmentMaxAge = _options.SegmentMaxAge,
                 IndexIntervalBytes = _options.IndexIntervalBytes,
                 MaxRecordBodyBytes = _options.MaxRecordBodyBytes,
                 FlushOnAppend = _options.FlushOnAppend,
@@ -515,6 +532,7 @@ public sealed class PartitionLog : IDisposable
                 }
 
                 temp.EnsureNextOffset(nextOffset);
+                temp.SetStart(_startOffset);
             }
 
             CloseActive();

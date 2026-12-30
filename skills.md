@@ -14,7 +14,7 @@ Use for consume-transform-produce and for messages that must appear together. `b
 
 ## Cluster and failover (.NET and Rust)
 
-Raft cluster of 3 or 5 nodes: `--cluster-id/--cluster-listen/--cluster-peer` (Rust) or `Macbeth:Cluster:*` (.NET, broker with `BrokerOptions.Replicated`), mutual TLS off one machine. Replicated: messages, queues, exchanges, streams, partitioned topics, group offsets, transactions; lease tokens survive failover. Write (and dequeue) on the leader (`ERR not leader <node>`, `NotLeaderException`, HTTP 503); read anywhere; a timeout means "maybe committed". Mixed .NET/Rust clusters: messages, partitions and transactions only. Measured, three nodes on one machine: about 7,000-7,900 msg/s with 32 publishers, 750-850 with one. Do not rely on it for: retained messages or sessions after failover, changing the list of nodes, retention or bounded disk use (message logs grow forever in a cluster; snapshots keep only the Raft log short), more speed by adding nodes. A node replaced with an empty data directory gets the state from the leader (Rust: also remove `<data>.raft` and the other `<data>.*`). Snapshot every 10,000 entries: `--cluster-snapshot-entries` (Rust), `Macbeth:Cluster:SnapshotEntries` (.NET). Upgrade all nodes together. Simulation-tested, never run across real machines. Details: `docs/manual/cluster.html`.
+Raft cluster of 3 or 5 nodes: `--cluster-id/--cluster-listen/--cluster-peer` (Rust) or `Macbeth:Cluster:*` (.NET, broker with `BrokerOptions.Replicated`), mutual TLS off one machine. Replicated: messages, queues, exchanges, streams, partitioned topics, group offsets, transactions; lease tokens survive failover. Write (and dequeue) on the leader (`ERR not leader <node>`, `NotLeaderException`, HTTP 503); read anywhere; a timeout means "maybe committed". Mixed .NET/Rust clusters: messages, partitions and transactions only. Measured, three nodes on one machine: about 7,000-7,900 msg/s with 32 publishers, 750-850 with one. Do not rely on it for: retained messages or sessions after failover, compaction by key, more speed by adding nodes. Message logs: set retention or they grow forever — days and size, segment roll by size and age (`Macbeth:Log:RetentionDays|RetentionMegabytes|SegmentMegabytes|SegmentHours`, Rust `--retention-days|--retention-megabytes|--segment-megabytes|--segment-hours`), also in a cluster. Retention removes unconsumed messages too, also from .NET queues (Rust queues are separate and untouched). A node replaced with an empty data directory gets the state from the leader (Rust: also remove `<data>.raft` and the other `<data>.*`). Snapshot every 10,000 entries: `--cluster-snapshot-entries` (Rust), `Macbeth:Cluster:SnapshotEntries` (.NET). Upgrade all nodes together. Members change online, one at a time, on the leader: start the new node with `--cluster-join` (`Macbeth:Cluster:Join=true`) and the members as peers, then `CLUSTER ADD <node> <host:port>` (Rust) or `POST /cluster/nodes` / `ClusterNode.AddNode` (.NET, admin); `CLUSTER REMOVE <node>` / `DELETE /cluster/nodes/<node>`, then stop it. Replace a dead machine under a new name. Simulation-tested, never run across real machines. Details: `docs/manual/cluster.html`.
 
 ## Throughput (measured, one development machine, durable QoS 1 MQTT, 100 bytes)
 
@@ -58,7 +58,7 @@ Good fit today (single node or cluster):
 | Ordered events per entity, parallel workers | Partitioned topic keyed by entity, one consumer group per service |
 | Protecting a saturated target | `SpillingPublisher` / overflow queue, then drain; rate limit only per client |
 
-Choose something else (for now) when you need retention in a replicated cluster, scaling by adding nodes, AMQP, or a managed cloud service. See `docs/ROADMAP.md`.
+Choose something else (for now) when you need compaction in a replicated cluster, scaling by adding nodes, AMQP, or a managed cloud service. See `docs/ROADMAP.md`.
 
 Which server: the .NET broker (`src/Macbeth.Server`) has the HTTP admin API, secrets and tenants; the Rust `macbeth-server` is the small standalone one with the TCP line protocol. Both have MQTT QoS 2, persistent sessions, transactions and cluster mode.
 
@@ -89,7 +89,7 @@ await mb.PublishAsync("shop/orders/created", new { id = 42 });
 
 - Protocol: MQTT 3.1.1, port `1883` by default.
 - Topics: no wildcards in publish topics. Subscriptions may use `+` and `#`.
-- Retained messages are kept for late subscribers.
+- Retained messages are kept for late subscribers and survive a restart (.NET and Rust); in a cluster each node keeps its own, they are not replicated.
 - One connection per client id: a new CONNECT with the same id closes the older one. Give every device its own id.
 - A last will is published only for an accepted login, and only on a topic the client may publish to.
 - Use QoS 1 for events you must not lose, QoS 2 when a repeat matters. Delivery uses the lower of publish and subscription QoS.
@@ -125,6 +125,14 @@ The full list is in `docs/manual/`.
 - Use one `MacbethConnection` per process and instance. Dispose it when the service stops.
 - Test against a local server with `dotnet run --project src/Macbeth.Server`, or in-process with `MacbethBroker` and `MqttServer` as the integration tests do.
 
+## MQTT session expiry (.NET and Rust)
+
+Kept sessions (clean session off) stay forever unless `Macbeth:Mqtt:SessionExpiryHours` / `--mqtt-session-expiry-hours` is set. Set it when client ids are not stable, or abandoned sessions fill the session limit.
+
+## Queue limits (.NET and Rust)
+
+Per queue, set at creation: TTL (`QueueOptions.MessageTtl`, HTTP `messageTtlSeconds`, Rust `ttl=<ms>`), maximum waiting messages with drop-oldest-of-lowest-priority to dead letters (`MaxLength`, `maxLength`, `max=<n>`), dead-letter topic. No reject-publish overflow. .NET applies the length when a consumer asks. Details: `docs/manual/queues.html`.
+
 ## Queues, tenants and retry (.NET)
 
 - Queues: `MacbethQueueClient` (`CreateAsync`, `EnqueueAsync`, `DequeueAsync`, `AckAsync`, `NackAsync`, `ReplayDeadLettersAsync`). Delivery is at least once: make handlers idempotent.
@@ -152,7 +160,7 @@ Line protocol and .NET `MacbethRustClient`:
 |---|---|---|
 | Append and read | `PUB`, `READ`, `READ AT <ms>` | `PublishAsync`, `ReadAsync`, `ReadAtAsync` |
 | Bulk with progress | `BULK <topic> <count>` | `BulkPublishAsync` |
-| Work queues | `QCREATE` (optional dead-letter topic), `QPUB`, `QDEQ`, `QACK`, `QNACK`, `QSTATS`, `QREPLAY` | `CreateQueueAsync`, `Queue*Async` |
+| Work queues | `QCREATE <q> <max deliveries> <lease ms> [dead-letter topic] [ttl=<ms>] [max=<messages>]`, `QPUB`, `QDEQ`, `QACK`, `QNACK`, `QSTATS`, `QREPLAY` | `CreateQueueAsync`, `Queue*Async` |
 | Consumer groups | `GREAD`, `GCOMMIT`, `GLAG`, `GROUPS` | - |
 | Maintenance | `RETAIN`, `COMPACT` | - |
 | State | `DEDUP`, `PRESENCE`, `RATE` | - |
@@ -170,7 +178,7 @@ cd rust && cargo build -p macbeth-server && cargo test --workspace
 ## Known limits (say so when you rely on them)
 
 - The Rust line protocol token gives full access: there are no per-topic permissions on port 1884 (MQTT has ACLs).
-- A cluster has one leader and one log: failover, not write scaling. No membership changes, no retention.
+- A cluster has one leader and one log: failover, not write scaling. No compaction.
 - Only the publish figures above have been measured (no consume, no load over time).
 - Docker images and Kubernetes deployment have not been run on a live daemon or cluster.
 - Arduino and Raspberry clients are early; check their status in `docs/manual/` before you rely on them.

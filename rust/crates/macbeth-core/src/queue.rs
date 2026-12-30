@@ -55,7 +55,7 @@ impl Default for QueueOptions {
 /// One piece of the whole state of a queue, for a replica's snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Saved {
-    Counters { next_offset: u64, token_seq: u64, ttl_ms: Option<u64> },
+    Counters { next_offset: u64, token_seq: u64, ttl_ms: Option<u64>, max_length: Option<usize> },
     Ready(Message),
     Delayed { visible_at_ms: u64, message: Message, attempts: u32 },
     Leased(Lease),
@@ -75,6 +75,7 @@ pub struct WorkQueue {
     dead: Vec<Message>,
     token_seq: u64,
     ttl_ms: Option<u64>,
+    max_length: Option<usize>,
     enqueued_at: HashMap<u64, u64>,
     events: Vec<QueueEvent>,
 }
@@ -99,6 +100,26 @@ impl WorkQueue {
         self.ttl_ms = ttl_ms;
     }
 
+    /// The most messages that may be ready: past it, the oldest of the lowest priority are dead-lettered. Leased and
+    /// delayed messages do not count. None means no limit.
+    pub fn set_max_length(&mut self, max_length: Option<usize>) {
+        self.max_length = max_length;
+    }
+
+    fn trim(&mut self) {
+        let Some(max) = self.max_length else { return };
+        while self.ready.len() > max {
+            let Some(at) = self.ready.iter().enumerate().min_by_key(|(_, m)| (m.priority, m.offset)).map(|(at, _)| at) else { return };
+            let Some(message) = self.ready.remove(at) else { return };
+            self.push_dead(message);
+        }
+    }
+
+    /// The time a message was enqueued at, restored from a journal: its TTL counts from then.
+    pub fn restore_enqueued_at(&mut self, offset: u64, at_ms: u64) {
+        self.enqueued_at.insert(offset, at_ms);
+    }
+
     /// Enqueue with the current time, so that the TTL can be applied.
     pub fn enqueue_at(&mut self, now_ms: u64, topic: &str, payload: &[u8]) -> u64 {
         self.enqueue_with_priority(now_ms, topic, payload, 0)
@@ -111,10 +132,13 @@ impl WorkQueue {
         self.enqueued_at.insert(offset, now_ms);
         let priority = priority.min(9);
         self.ready.push_back(Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority });
+        self.trim();
         offset
     }
 
     fn push_dead(&mut self, message: Message) {
+        self.attempts.remove(&message.offset);
+        self.enqueued_at.remove(&message.offset);
         self.events.push(QueueEvent::Dead(message.offset));
         self.dead.push(message);
     }
@@ -185,7 +209,6 @@ impl WorkQueue {
         while let Some(message) = self.ready.pop_front() {
             let born = self.enqueued_at.get(&message.offset).copied().unwrap_or(now_ms);
             if now_ms.saturating_sub(born) > ttl {
-                self.enqueued_at.remove(&message.offset);
                 self.push_dead(message);
             } else {
                 kept.push_back(message);
@@ -220,6 +243,7 @@ impl WorkQueue {
                 i += 1;
             }
         }
+        self.trim();
     }
 
     fn requeue_or_dead(&mut self, message: Message, attempts: u32) {
@@ -259,6 +283,7 @@ impl WorkQueue {
         match self.leased.remove(token) {
             Some(lease) => {
                 self.attempts.remove(&lease.message.offset);
+                self.enqueued_at.remove(&lease.message.offset);
                 true
             }
             None => false,
@@ -320,7 +345,7 @@ impl WorkQueue {
 
     /// The whole state, in an order that does not depend on hashing.
     pub fn export(&self) -> Vec<Saved> {
-        let mut out = vec![Saved::Counters { next_offset: self.next_offset, token_seq: self.token_seq, ttl_ms: self.ttl_ms }];
+        let mut out = vec![Saved::Counters { next_offset: self.next_offset, token_seq: self.token_seq, ttl_ms: self.ttl_ms, max_length: self.max_length }];
         out.extend(self.ready.iter().cloned().map(Saved::Ready));
         out.extend(self.delayed.iter().map(|(at, m, n)| Saved::Delayed { visible_at_ms: *at, message: m.clone(), attempts: *n }));
         let mut leased: Vec<&Lease> = self.leased.values().collect();
@@ -339,7 +364,9 @@ impl WorkQueue {
     /// Puts back one piece of `export`, in the same order, into a new queue.
     pub fn import(&mut self, saved: Saved) {
         match saved {
-            Saved::Counters { next_offset, token_seq, ttl_ms } => (self.next_offset, self.token_seq, self.ttl_ms) = (next_offset, token_seq, ttl_ms),
+            Saved::Counters { next_offset, token_seq, ttl_ms, max_length } => {
+                (self.next_offset, self.token_seq, self.ttl_ms, self.max_length) = (next_offset, token_seq, ttl_ms, max_length);
+            }
             Saved::Ready(message) => self.ready.push_back(message),
             Saved::Delayed { visible_at_ms, message, attempts } => self.delayed.push((visible_at_ms, message, attempts)),
             Saved::Leased(lease) => {
@@ -374,6 +401,31 @@ mod tests {
 
     fn queue(max: u32) -> WorkQueue {
         WorkQueue::new(QueueOptions { max_deliveries: max, lease_ms: 1000 }).unwrap()
+    }
+
+    #[test]
+    fn nothing_is_kept_about_a_message_that_is_gone() {
+        let mut q = queue(1);
+        q.enqueue_at(5, "t/a", b"acked");
+        q.enqueue_at(5, "t/a", b"dead");
+        let leases = q.dequeue(10, 2);
+        assert!(q.ack(&leases[0].token));
+        assert!(q.nack(10, &leases[1].token, 0));
+        assert_eq!(q.stats().dead, 1);
+        let per_message = q.export().into_iter().filter(|s| matches!(s, Saved::Attempts { .. } | Saved::EnqueuedAt { .. })).count();
+        assert_eq!(per_message, 0);
+    }
+
+    #[test]
+    fn past_the_maximum_length_the_oldest_of_the_lowest_priority_are_dead_lettered() {
+        let mut q = queue(3);
+        q.set_max_length(Some(2));
+        q.enqueue_with_priority(1, "t/a", b"urgent", 9);
+        q.enqueue_at(2, "t/a", b"old");
+        q.enqueue_at(3, "t/a", b"new");
+        assert_eq!(q.dead_letters().iter().map(|m| m.payload.clone()).collect::<Vec<_>>(), [b"old".to_vec()]);
+        let leases = q.dequeue(10, 5);
+        assert_eq!(leases.iter().map(|l| l.message.payload.clone()).collect::<Vec<_>>(), [b"urgent".to_vec(), b"new".to_vec()]);
     }
 
     #[test]

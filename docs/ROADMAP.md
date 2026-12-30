@@ -8,7 +8,7 @@ Exchanges, group commit, partitioned topics with consumer groups and idempotent 
 
 ## Gap to Kafka
 
-1. Online membership changes, and retention and compaction in a cluster (message logs grow without limit there; the replicated log itself is kept short by snapshots).
+1. Compaction in a cluster.
 2. A leader per partition: today one leader takes all writes, so adding nodes does not add speed.
 3. Cooperative (incremental) rebalancing: it is sticky but every member still has to take the new generation. MQTT bridge into partitions.
 4. Batching and compression on the wire and on disk.
@@ -17,7 +17,7 @@ Exchanges, group commit, partitioned topics with consumer groups and idempotent 
 
 1. AMQP 0-9-1, if existing clients must connect unchanged.
 2. Push delivery with a prefetch limit on the line protocol and HTTP (today consumers ask, with long polling; MQTT pushes).
-3. Message properties (headers travel in the routing key), per-queue TTL and length limits.
+3. Message properties (headers travel in the routing key); reject-publish as an overflow choice; changing a queue's options after creation.
 4. Management UI for the Rust server; latency and rate metrics on both.
 
 ## Parity between .NET and Rust
@@ -26,12 +26,10 @@ Exchanges, group commit, partitioned topics with consumer groups and idempotent 
 |---|---|---|
 | HTTP admin API, secrets, tenants | yes | no |
 | Line protocol (bulk, groups, queues over TCP) | no (HTTP and MQTT) | yes |
-| Retained messages after a restart | no (in memory) | yes |
 
 ## Also open
 
 - CLI `macbeth`; control plane and reconciler.
-- Expiry of MQTT sessions whose client never returns (both).
 - A cluster test across real machines, long runs, disk-full and an external consistency checker.
 - Measurements against RabbitMQ and Kafka on the same machine (needs Docker), consume side and long runs, before any claim of being faster.
 - Group commit on a single node for partitioned topics, queue journals, MQTT sessions and transactions.

@@ -143,7 +143,7 @@ public sealed partial class StreamEngine
         lock (_gate)
         {
             var committed = GetCommittedUnlocked(group);
-            return Math.Max(0, _log.NextOffset - committed);
+            return Math.Max(0, _log.NextOffset - Math.Max(committed, _log.StartOffset));
         }
     }
 

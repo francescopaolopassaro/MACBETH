@@ -60,13 +60,19 @@ bool direct = await publisher.PublishAsync("orders/created", bytes);  // false m
 
 await drainer.RunAsync(batch: 50, idle: TimeSpan.FromSeconds(1), ct: stopToken);</pre>
 <p>Stop it with its cancellation token. A message being handled when the token fires is not acked: its lease expires and it is delivered again, which is why delivery is at least once.</p>
+<h2>Expiry, length limit and dead-letter topic</h2>
+<table>
+<tr><th>What</th><th>.NET</th><th>Rust server</th></tr>
+<tr><td>Message TTL: an older message is dead-lettered when it would be delivered</td><td><code>QueueOptions.MessageTtl</code>; HTTP <code>messageTtlSeconds</code></td><td><code>ttl=&lt;ms&gt;</code></td></tr>
+<tr><td>Maximum length: past it, the oldest message of the lowest priority is dead-lettered</td><td><code>QueueOptions.MaxLength</code>; HTTP <code>maxLength</code></td><td><code>max=&lt;messages&gt;</code></td></tr>
+<tr><td>Dead-letter topic: each dead message is also published there, so another queue can take it</td><td><code>QueueOptions.DeadLetterTopic</code></td><td>a topic name</td></tr>
+</table>
+<pre>QCREATE orders 5 30000 orders.failed ttl=60000 max=10000</pre>
+<p>The options are fixed when the queue is created. The length counts the messages that wait, not those leased or delayed. .NET applies it when a consumer next asks, so the count can be higher in between; the Rust server applies it at once. There is no option to refuse the publish instead.</p>
 <h2>Limits</h2>
 <ul>
 <li>Delivery is at least once: a worker must be safe to run the same message twice.</li>
-<li>Only the .NET SDK has a queue client. The Rust crates do not have queues yet.</li>
-<li>Message TTL: set <code>QueueOptions.MessageTtl</code> (.NET) or <code>WorkQueue::set_ttl</code> (Rust). A message older than the TTL when it is due for delivery goes to the dead-letter list.</li>
-<li>Dead-letter exchange (.NET): set <code>QueueOptions.DeadLetterTopic</code>, then create a queue with a routing rule on that topic to collect failed messages. Rust parity is pending.</li>
-<li>Not yet implemented: per-message priority.</li>
+<li>The queue client is in the .NET SDK and, for <code>macbeth-server</code>, in the Rust crate <code>macbeth-client</code>.</li>
 </ul>
 <h2>Priority</h2>
 <p>Each message can have a priority from 0 (lowest) to 9 (highest). Higher priorities are delivered first; messages with equal priority keep their arrival order.</p>

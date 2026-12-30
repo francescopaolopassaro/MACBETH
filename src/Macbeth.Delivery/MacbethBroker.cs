@@ -11,8 +11,14 @@ public sealed record BrokerOptions
 {
     public PartitionLogOptions LogOptions { get; init; } = new();
 
-    /// <summary>Retention applied by <see cref="MacbethBroker.ApplyRetention"/>, in bytes across the main log.</summary>
+    /// <summary>
+    /// Size retention applied by <see cref="MacbethBroker.ApplyRetention"/>, for the main log and for each partition,
+    /// by whole segments. Zero or less: no limit.
+    /// </summary>
     public long RetentionMaxBytes { get; init; } = 1L * 1024 * 1024 * 1024;
+
+    /// <summary>Records older than this are removed by <see cref="MacbethBroker.ApplyRetention"/>. Null: no limit.</summary>
+    public TimeSpan? RetentionMaxAge { get; init; }
 
     /// <summary>
     /// The broker is a node of a cluster (<see cref="Replication.ClusterNode"/>): its data is rebuilt from the replicated
@@ -36,7 +42,7 @@ public sealed partial class MacbethBroker : IDisposable
     private readonly Dictionary<string, StreamEngine> _streams = new(StringComparer.Ordinal);
     private readonly Dictionary<string, QueueLeaseEngine> _queues = new(StringComparer.Ordinal);
     private readonly Dictionary<string, PartitionLog> _deadLetterLogs = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, MessageEnvelope> _retained = new(StringComparer.Ordinal);
+    private readonly RetainedStore _retained;
     private readonly object _gate = new();
     private bool _disposed;
 
@@ -57,6 +63,7 @@ public sealed partial class MacbethBroker : IDisposable
 
         _log = new PartitionLog(Path.Combine(_dataDirectory, "log"), _options.LogOptions);
         Exchanges = new ExchangeRegistry(Path.Combine(_dataDirectory, "exchanges.json"));
+        _retained = new RetainedStore(Path.Combine(_dataDirectory, "retained.log"));
         LoadDefinitions();
         RecoverTransactions();
     }
@@ -193,15 +200,13 @@ public sealed partial class MacbethBroker : IDisposable
 
             if (retain)
             {
-                if (envelope.Payload.IsEmpty)
-                {
-                    _retained.Remove(envelope.Topic);
-                }
-                else
-                {
-                    _retained[envelope.Topic] = envelope;
-                }
+                _retained.Set(envelope);
             }
+        }
+
+        if (retain)
+        {
+            _retained.Save(envelope.Topic);
         }
 
         if (cluster is not null)
@@ -220,7 +225,7 @@ public sealed partial class MacbethBroker : IDisposable
     {
         lock (_gate)
         {
-            return _retained.Values.Where(m => TopicMatcher.Matches(filter, m.Topic)).ToList();
+            return _retained.Messages.Where(m => TopicMatcher.Matches(filter, m.Topic)).ToList();
         }
     }
 
@@ -442,23 +447,6 @@ public sealed partial class MacbethBroker : IDisposable
         lock (_gate)
         {
             return _queues.Values.Sum(q => q.ReclaimExpired());
-        }
-    }
-
-    /// <summary>Compacts the main log by key and applies size retention. Returns the number of segments removed.</summary>
-    public int ApplyRetention()
-    {
-        if (Cluster is not null)
-        {
-            return 0; // offsets must stay the same on every node
-        }
-
-        lock (_gate)
-        {
-            ThrowIfDisposed();
-            _log.Compact();
-            return _log.ApplyRetention(_options.RetentionMaxBytes)
-                + ListPartitionedTopics().Sum(name => OpenPartitioned(name)?.ApplyRetention(_options.RetentionMaxBytes) ?? 0);
         }
     }
 

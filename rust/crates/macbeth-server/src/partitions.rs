@@ -43,6 +43,7 @@ impl State {
         }
         let mut topic = PartitionedTopic::open(dir)?;
         topic.fsync = self.fsync;
+        topic.set_segments(self.retention.segment_bytes, self.retention.segment_age_ms);
         let topic = Arc::new(Mutex::new(topic));
         topics.insert(name.to_string(), Arc::clone(&topic));
         Ok(Some(topic))
@@ -83,8 +84,24 @@ impl State {
         }
         let mut topic = PartitionedTopic::create(self.partitioned_dir.join(format!("t-{name}")), partitions)?;
         topic.fsync = self.fsync;
+        topic.set_segments(self.retention.segment_bytes, self.retention.segment_age_ms);
         topics.entry(name.to_string()).or_insert_with(|| Arc::new(Mutex::new(topic)));
         Ok(partitions)
+    }
+
+    pub(crate) fn each_partitioned_named(&self, mut apply: impl FnMut(&str, &PartitionedTopic) -> io::Result<()>) -> io::Result<()> {
+        if self.partitioned_dir.as_os_str().is_empty() || !self.partitioned_dir.exists() {
+            return Ok(());
+        }
+        for entry in std::fs::read_dir(&self.partitioned_dir)? {
+            let file = entry?.file_name();
+            if let Some(name) = file.to_str().and_then(|n| n.strip_prefix("t-")) {
+                if let Some(topic) = self.partitioned(name)? {
+                    apply(name, &topic.lock().unwrap())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Runs `apply` on every partitioned topic (used by RETAIN).

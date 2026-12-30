@@ -9,9 +9,10 @@
 <li>CONNECT, CONNACK, PINGREQ, DISCONNECT.</li>
 <li>PUBLISH at QoS 0, 1 and 2. QoS 2 is handled once, into the log (exactly once).</li>
 <li>SUBSCRIBE and UNSUBSCRIBE with <code>+</code> and <code>#</code> wildcards. Topics starting with <code>$</code> are not matched by root wildcards.</li>
-<li>Retained messages, last-will messages, and slow-consumer disconnection.</li>
+<li>Retained messages (kept in <code>retained.log</code> in the data directory, so they survive a restart; in a cluster each node keeps its own), last-will messages, and slow-consumer disconnection.</li>
 <li>One connection per client id: a new CONNECT with the same id closes the older one. A last will is published only for an accepted login and only on a topic the ACL lets the client publish. An empty client id is accepted only with a clean session.</li>
 <li>Delivery at QoS 0, 1 or 2: the lower of the publish and the subscription.</li>
+<li>Session expiry (off by default, as MQTT 3.1.1 keeps sessions): <code>Macbeth:Mqtt:SessionExpiryHours</code> (<code>MqttServerOptions.SessionExpiry</code>), on <code>macbeth-server</code> <code>--mqtt-session-expiry-hours</code>. A session whose client stays away longer is forgotten with its queued messages; the time counts from the disconnection, also across restarts.</li>
 </ul>
 <h2>Sessions and redelivery</h2>
 <p>With clean session 0 the broker keeps the client's subscriptions and its QoS 1 and 2 messages while it is away, also across restarts (files in <code>mqtt-sessions</code> in the data directory, or <code>MqttServerOptions.SessionDirectory</code>). A message sent and not acknowledged is sent again at the next connection, with the DUP flag; an interrupted QoS 2 handshake is resumed. A session belongs to the user that created it. A clean session discards it.</p>

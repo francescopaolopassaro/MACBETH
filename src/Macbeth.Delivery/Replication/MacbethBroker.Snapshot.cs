@@ -92,6 +92,9 @@ public sealed partial class MacbethBroker
     internal List<string> ExportState()
     {
         var lines = new List<string> { string.Create(CultureInfo.InvariantCulture, $"H {_log.NextOffset}") };
+        // Where the logs start, for those that retention has trimmed.
+        lines.AddRange(LogNames().Select(name => (Name: name, Start: LogNamed(name).StartOffset)).Where(l => l.Start > 0)
+            .Select(l => string.Create(CultureInfo.InvariantCulture, $"LS {l.Name} {l.Start}")));
         foreach (var name in TopicNames()) Topic(name).Export(lines);
         lock (_gate)
         {
@@ -121,6 +124,7 @@ public sealed partial class MacbethBroker
     /// <summary>Replaces the state (not the logs, which must already be as long as the snapshot says) with that of the lines.</summary>
     internal void LoadState(IReadOnlyList<string> lines)
     {
+        foreach (var name in LogNames()) LogNamed(name).SetStart(0);
         foreach (var name in TopicNames()) Topic(name).ClearState();
         lock (_gate)
         {
@@ -139,12 +143,19 @@ public sealed partial class MacbethBroker
             switch (f[0])
             {
                 case "H":
+                    // Every record may have been trimmed: nothing was sent, the numbering goes on from there.
+                    if (lines.Any(l => l.StartsWith("LS - ", StringComparison.Ordinal) && Long(l[5..]) == Long(f[1]))) _log.SkipTo(Long(f[1]));
                     if (_log.NextOffset != Long(f[1])) throw BadSnapshot("The snapshot does not match the main log.");
                     break;
+                case "LS":
+                    break; // applied at the end
+                case "MB":
+                    break; // the voters: the cluster node reads it
                 case "T":
                     CreateOrGrow(f[1], Int(f[2])).RestoreRoundRobin(uint.Parse(f[3], CultureInfo.InvariantCulture));
                     break;
                 case "E":
+                    if (lines.Contains($"LS {f[1]}/{f[2]} {f[3]}")) Topic(f[1]).Log(Int(f[2])).SkipTo(Long(f[3]));
                     if (Topic(f[1]).NextOffset(Int(f[2])) != Long(f[3])) throw BadSnapshot("The snapshot does not match the log of a partition.");
                     break;
                 case "S":
@@ -158,6 +169,12 @@ public sealed partial class MacbethBroker
                     lock (_gate) LoadOwnLine(f);
                     break;
             }
+        }
+
+        // Last, when the logs exist and hold what the lines say.
+        foreach (var line in lines)
+        {
+            if (line.Split(' ') is ["LS", var name, var start]) LogNamed(name).SetStart(Long(start));
         }
 
         lock (_gate)
@@ -312,10 +329,20 @@ public sealed partial class MacbethBroker
         if (have.Length == 0) return (0, false, lines); // first ask what it has
         var held = have.Split(';').Select(item => item.Split('=')).Where(p => p.Length == 2)
             .ToDictionary(p => p[0], p => Long(p[1]), StringComparer.Ordinal);
+        // Where a log started when the snapshot was taken: nothing before that is sent, the follower skips there.
+        var starts = snapshot.Select(l => l.Split(' ')).Where(f => f is ["LS", _, _]).ToDictionary(f => f[1], f => Long(f[2]), StringComparer.Ordinal);
+        long From(string name, long from, string jump)
+        {
+            var start = starts.GetValueOrDefault(name);
+            if (from >= start) return from;
+            lines.Add(string.Create(CultureInfo.InvariantCulture, $"J {jump} {start}"));
+            return start;
+        }
+
         var main = held.GetValueOrDefault("M");
         if (main < meta.Main)
         {
-            Fill(lines, _log.Read, main, meta.Main, "M");
+            Fill(lines, _log.ReadStored, From(MainLog, main, MainLog), meta.Main, "M");
             return (0, false, lines);
         }
 
@@ -334,7 +361,7 @@ public sealed partial class MacbethBroker
                 var (topic, partition) = (name[..name.IndexOf('/')], Int(name[(name.IndexOf('/') + 1)..]));
                 var owner = Topic(topic);
                 lines.Add(string.Create(CultureInfo.InvariantCulture, $"P {topic} {snapshot.Count(l => l.StartsWith($"E {topic} ", StringComparison.Ordinal))}"));
-                Fill(lines, (offset, max) => [.. owner.Read(partition, offset, max)], from, end, string.Create(CultureInfo.InvariantCulture, $"N {topic} {partition}"));
+                Fill(lines, owner.Log(partition).ReadStored, From(name, from, name), end, string.Create(CultureInfo.InvariantCulture, $"N {topic} {partition}"));
             }
 
             return (0, false, lines);
@@ -411,6 +438,9 @@ public sealed partial class MacbethBroker
                 if (f[0] == "N" && Long(f[3]) > _broker.Topic(f[1]).NextOffset(Int(f[2]))) return added;
                 switch (f[0])
                 {
+                    case "J":
+                        _broker.LogNamed(f[1]).SkipTo(Long(f[2]));
+                        break;
                     case "M":
                         var envelope = Envelope(f, 2);
                         if (Append(_broker.Log, Long(f[1]), envelope)) added.Add(envelope);
@@ -444,7 +474,8 @@ public sealed partial class MacbethBroker
         public bool Complete(bool done, long at, int count)
         {
             if (!done || Lines.Count != at + count) return false;
-            var whole = Lines.Contains(string.Create(CultureInfo.InvariantCulture, $"H {_broker.Log.NextOffset}"));
+            var main = Lines.FirstOrDefault(l => l.StartsWith("H ", StringComparison.Ordinal))?[2..];
+            var whole = main is not null && (Long(main) == _broker.Log.NextOffset || Lines.Contains("LS - " + main));
             foreach (var (name, next) in LogPositions(Lines))
             {
                 long have;
@@ -456,6 +487,7 @@ public sealed partial class MacbethBroker
                 {
                     var (topic, partition) = (_broker.GetPartitionedTopic(name[..name.IndexOf('/')]), Int(name[(name.IndexOf('/') + 1)..]));
                     have = topic is not null && partition < topic.PartitionCount ? topic.NextOffset(partition) : 0;
+                    if (Lines.Contains(string.Create(CultureInfo.InvariantCulture, $"LS {name} {next}"))) continue;
                 }
 
                 whole &= have == next;

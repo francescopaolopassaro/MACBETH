@@ -9,6 +9,7 @@ using System.Security.Cryptography.X509Certificates;
 using Macbeth.Protocol.Mqtt;
 using Macbeth.Server;
 using Macbeth.State.Redis;
+using Macbeth.Storage.Log;
 using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -24,7 +25,15 @@ if (args.Contains("--setup"))
 }
 
 var mqttPort = config.GetValue("Macbeth:MqttPort", 1883);
-var retentionBytes = config.GetValue("Macbeth:RetentionMegabytes", 1024L) * 1024 * 1024;
+// Message logs: Macbeth:Log:RetentionDays, RetentionMegabytes (0: no limit), SegmentMegabytes, SegmentHours, RetentionCheckSeconds.
+var retentionBytes = config.GetValue("Macbeth:Log:RetentionMegabytes", config.GetValue("Macbeth:RetentionMegabytes", 1024L)) * 1024 * 1024;
+var retentionDays = config.GetValue("Macbeth:Log:RetentionDays", 0.0);
+var segmentHours = config.GetValue("Macbeth:Log:SegmentHours", 24.0);
+var logOptions = new PartitionLogOptions
+{
+    SegmentMaxBytes = Math.Max(1, config.GetValue("Macbeth:Log:SegmentMegabytes", 64L)) * 1024 * 1024,
+    SegmentMaxAge = segmentHours > 0 ? TimeSpan.FromHours(segmentHours) : null,
+};
 
 // Database chosen by the setup wizard. Without a setup file the server runs in memory, for development.
 var setup = SetupStore.Load(dataDirectory);
@@ -60,7 +69,13 @@ else
 builder.Services.AddSingleton(secrets);
 builder.Services.AddSingleton<Macbeth.Orchestra.Platform.ICommandRunner>(new Macbeth.Orchestra.Platform.ProcessCommandRunner());
 var clustered = !string.IsNullOrWhiteSpace(config["Macbeth:Cluster:NodeId"]);
-builder.Services.AddSingleton(_ => new MacbethBroker(dataDirectory, new BrokerOptions { RetentionMaxBytes = retentionBytes, Replicated = clustered }));
+builder.Services.AddSingleton(_ => new MacbethBroker(dataDirectory, new BrokerOptions
+{
+    RetentionMaxBytes = retentionBytes,
+    RetentionMaxAge = retentionDays > 0 ? TimeSpan.FromDays(retentionDays) : null,
+    LogOptions = logOptions,
+    Replicated = clustered,
+}));
 builder.Services.AddSingleton(new TopicAcl());
 
 // Orchestra API keys. Priority: configured admin key, then the key saved by the wizard, then a generated key printed once.
@@ -113,6 +128,7 @@ builder.Services.AddSingleton(sp => new MqttServer(sp.GetRequiredService<Macbeth
     Users = mqttUsers,
     Certificate = certificate,
     RequireClientCertificate = config.GetValue("Macbeth:Mqtt:Tls:RequireClientCertificate", false),
+    SessionExpiry = config.GetValue("Macbeth:Mqtt:SessionExpiryHours", 0d) is > 0 and var hours ? TimeSpan.FromHours(hours) : null,
 }));
 builder.Services.AddHostedService<MqttHostedService>();
 builder.Services.AddHostedService<MaintenanceService>();
@@ -174,12 +190,43 @@ if (!string.IsNullOrWhiteSpace(nodeId))
         Token = config["Macbeth:Cluster:Token"] ?? string.Empty,
         Tls = tls,
         SnapshotEntries = long.TryParse(config["Macbeth:Cluster:SnapshotEntries"], out var every) && every > 0 ? every : 10_000,
+        Join = bool.TryParse(config["Macbeth:Cluster:Join"], out var join) && join,
     });
     app.Lifetime.ApplicationStopping.Register(node.Dispose);
     app.MapGet("/cluster", (HttpRequest request) => apiKeys.TryValidate(request.Headers["X-Api-Key"].FirstOrDefault(), out _)
-        ? Results.Ok(new { node = nodeId, role = node.Role.ToString(), term = node.Term, leader = node.Leader })
+        ? Results.Ok(new { node = nodeId, role = node.Role.ToString(), term = node.Term, leader = node.Leader, members = node.Members })
         : Results.Unauthorized());
+
+    // Changing the members takes an admin key.
+    IResult Change(HttpRequest request, Action change)
+    {
+        if (!apiKeys.TryValidate(request.Headers["X-Api-Key"].FirstOrDefault(), out var role)) return Results.Unauthorized();
+        if (role != ApiRole.Admin) return Results.StatusCode(StatusCodes.Status403Forbidden);
+        try
+        {
+            change();
+            return Results.Ok(new { members = node.Members });
+        }
+        catch (ArgumentException ex)
+        {
+            return Results.BadRequest(new { error = ex.Message });
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or Macbeth.Delivery.Replication.NotLeaderException)
+        {
+            return Results.Conflict(new { error = ex.Message });
+        }
+        catch (TimeoutException ex)
+        {
+            return Results.Json(new { error = ex.Message }, statusCode: StatusCodes.Status504GatewayTimeout);
+        }
+    }
+
+    app.MapPost("/cluster/nodes", (HttpRequest request, ClusterMember member) => Change(request, () => node.AddNode(member.Node, member.Address)));
+    app.MapDelete("/cluster/nodes/{id}", (HttpRequest request, string id) => Change(request, () => node.RemoveNode(id)));
     Console.WriteLine($"Cluster node {nodeId}.");
 }
 
 app.Run();
+
+/// <summary>Body of POST /cluster/nodes.</summary>
+internal sealed record ClusterMember(string Node, string Address);

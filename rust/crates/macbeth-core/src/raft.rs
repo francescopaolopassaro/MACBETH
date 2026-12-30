@@ -292,6 +292,10 @@ pub enum Message {
     Snapshot { term: u64, index: u64, last_term: u64, at: u64, done: bool, have: String, lines: Vec<String> },
     /// What the follower has so far: the next chunk starts from there.
     Snapshotted { term: u64, index: u64, have: String },
+    /// The leader of `term` hands over: the node starts an election at once.
+    TimeoutNow { term: u64 },
+    /// A vote request of a node the leader handed over to: given although a leader was just heard.
+    TransferVote { term: u64, last_index: u64, last_term: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,9 +347,26 @@ pub struct Chunk {
 
 pub type Outbox = Vec<(String, Message)>;
 
+/// The voters an entry names: `CF <node,node,...> [<node>=<address> ...]`. None for any other entry.
+pub fn config_members(data: &str) -> Option<Vec<String>> {
+    let rest = data.strip_prefix("CF ")?;
+    let mut members: Vec<String> = rest.split(' ').next()?.split(',').filter(|m| !m.is_empty()).map(str::to_owned).collect();
+    members.sort();
+    Some(members)
+}
+
 pub struct Raft<S: Storage> {
     id: String,
+    /// The other voters now.
     peers: Vec<String>,
+    /// Voters at the start: the nodes given to `new`, and this one unless it is joining.
+    initial: Vec<String>,
+    /// The configuration entry in force where the log starts, saved by the owner with its snapshots.
+    base_config: Option<String>,
+    /// Configuration entries of the log: (index, data). The last one counts, committed or not.
+    configs: Vec<(u64, String)>,
+    /// Nodes the leader fills before it gives them a vote.
+    learners: Vec<String>,
     pub storage: S,
     timing: Timing,
     role: Role,
@@ -366,9 +387,16 @@ pub struct Raft<S: Storage> {
 impl<S: Storage> Raft<S> {
     /// `peers` are the other nodes. `seed` varies the election timeouts.
     pub fn new(id: &str, peers: &[String], storage: S, timing: Timing, seed: u64, now_ms: u64) -> Self {
+        let mut initial = peers.to_vec();
+        initial.push(id.to_string());
+        initial.sort();
         let mut node = Self {
             id: id.to_string(),
             peers: peers.to_vec(),
+            initial,
+            base_config: None,
+            configs: Vec::new(),
+            learners: Vec::new(),
             storage,
             timing,
             role: Role::Follower,
@@ -387,7 +415,139 @@ impl<S: Storage> Raft<S> {
         node.reset_election(now_ms);
         // What was dropped from the log had been applied.
         (node.commit, node.applied) = (node.storage.base_index(), node.storage.base_index());
+        node.scan_configs();
         node
+    }
+
+    /// This node is being added to a running cluster: it has no vote until an entry of the log gives it one.
+    pub fn join(&mut self) {
+        let id = self.id.clone();
+        self.initial.retain(|m| *m != id);
+        self.refresh();
+    }
+
+    fn scan_configs(&mut self) {
+        let mut from = self.storage.base_index() + 1;
+        // A log that cannot be read fails at its first use anyway.
+        while let Ok(entries) = self.storage.entries(from, 1024) {
+            if entries.is_empty() {
+                break;
+            }
+            for (i, entry) in entries.iter().enumerate() {
+                if entry.data.starts_with("CF ") {
+                    self.configs.push((from + i as u64, entry.data.clone()));
+                }
+            }
+            from += entries.len() as u64;
+        }
+        self.refresh();
+    }
+
+    /// The configuration entry in force at `index`, when the voters are no longer those of the start.
+    pub fn config_at(&self, index: u64) -> Option<&str> {
+        self.configs.iter().rev().find(|(at, _)| *at <= index).map(|(_, data)| data.as_str()).or(self.base_config.as_deref())
+    }
+
+    /// The configuration in force now.
+    pub fn config(&self) -> Option<&str> {
+        self.config_at(u64::MAX)
+    }
+
+    /// The owner loaded a snapshot, or saved one: this was the configuration there.
+    pub fn set_base_config(&mut self, data: Option<String>) {
+        self.base_config = data;
+        self.refresh();
+    }
+
+    /// The voters, sorted.
+    pub fn members(&self) -> Vec<String> {
+        self.config().and_then(config_members).unwrap_or_else(|| self.initial.clone())
+    }
+
+    fn is_member(&self) -> bool {
+        self.peers.len() < self.members().len()
+    }
+
+    /// Brings the peers, and on a leader its followers, in line with the configuration.
+    fn refresh(&mut self) {
+        let id = self.id.clone();
+        self.peers = self.members().into_iter().filter(|m| *m != id).collect();
+        let peers = &self.peers;
+        self.learners.retain(|l| !peers.contains(l));
+        if self.role == Role::Leader {
+            let next = self.storage.last_index() + 1;
+            let heard_ms = self.followers.values().map(|p| p.heard_ms).max().unwrap_or(0);
+            let wanted: Vec<String> = self.peers.iter().chain(&self.learners).cloned().collect();
+            self.followers.retain(|name, _| wanted.contains(name));
+            for name in wanted {
+                self.followers.entry(name).or_insert_with(|| Peer { next, heard_ms, ..Peer::default() });
+            }
+        }
+    }
+
+    /// Leader: starts filling a node that is not a voter yet.
+    pub fn add_learner(&mut self, id: &str) -> io::Result<Outbox> {
+        let mut out = Vec::new();
+        if self.role == Role::Leader && id != self.id && !self.peers.iter().any(|p| p == id) {
+            if !self.learners.iter().any(|l| l == id) {
+                self.learners.push(id.to_string());
+                self.refresh();
+            }
+            self.send_to(id, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    pub fn remove_learner(&mut self, id: &str) {
+        self.learners.retain(|l| l != id);
+        self.refresh();
+    }
+
+    /// Leader: how far a voter or learner has the log.
+    pub fn matched(&self, id: &str) -> Option<u64> {
+        self.followers.get(id).map(|p| p.matched)
+    }
+
+    /// Changes the voters: `data` is a configuration entry that adds or removes one node. Returns its index, or None
+    /// when this node is not the leader or an earlier change is not committed yet.
+    pub fn propose_config(&mut self, data: &str) -> io::Result<(Option<u64>, Outbox)> {
+        let changed = match config_members(data) {
+            Some(new) if !new.is_empty() && !data.contains(['\n', '\r']) => {
+                let old = self.members();
+                new.iter().filter(|m| !old.contains(m)).count() + old.iter().filter(|m| !new.contains(m)).count()
+            }
+            _ => return Ok((None, Vec::new())),
+        };
+        let settled = self.configs.last().is_none_or(|(at, _)| *at <= self.commit) && self.storage.term_at(self.commit) == self.storage.term();
+        if self.role != Role::Leader || changed != 1 || !settled {
+            return Ok((None, Vec::new()));
+        }
+        let (first, out) = self.propose_batch(&[data])?;
+        Ok((first.map(|(index, _)| index), out))
+    }
+
+    /// Leader: hands over to a voter that has the whole log. Nothing happens otherwise.
+    pub fn transfer_leadership(&mut self, id: &str) -> Outbox {
+        let ready = self.role == Role::Leader
+            && self.peers.iter().any(|p| p == id)
+            && self.followers.get(id).is_some_and(|p| p.matched == self.storage.last_index());
+        if ready {
+            vec![(id.to_string(), Message::TimeoutNow { term: self.storage.term() })]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Appends entries, noting the configurations among them.
+    fn append_entries(&mut self, entries: &[Entry]) -> io::Result<()> {
+        let first = self.storage.last_index() + 1;
+        self.storage.append(entries)?;
+        let before = self.configs.len();
+        self.configs.extend(entries.iter().enumerate().filter(|(_, e)| e.data.starts_with("CF ")).map(|(i, e)| (first + i as u64, e.data.clone())));
+        if self.configs.len() != before {
+            self.refresh();
+        }
+        Ok(())
     }
 
     /// After a restart: the state up to `index` was loaded from a snapshot.
@@ -413,9 +573,12 @@ impl<S: Storage> Raft<S> {
     pub fn installed(&mut self, chunk: &Chunk) -> io::Result<Outbox> {
         if self.storage.last_index() >= chunk.index && self.storage.term_at(chunk.index) == chunk.last_term {
             self.storage.compact(chunk.index)?;
+            self.configs.retain(|(at, _)| *at > chunk.index);
         } else {
             self.storage.reset(chunk.index, chunk.last_term)?;
+            self.configs.clear();
         }
+        self.refresh();
         self.restore_applied(chunk.index);
         Ok(vec![(chunk.from.clone(), Message::Appended { term: self.storage.term(), success: true, index: chunk.index })])
     }
@@ -438,7 +601,12 @@ impl<S: Storage> Raft<S> {
     }
 
     fn majority(&self) -> usize {
-        (self.peers.len() + 1) / 2 + 1
+        self.members().len() / 2 + 1
+    }
+
+    /// Itself, when it has a vote, and the voters among the followers for which `test` holds.
+    fn voters_where(&self, test: impl Fn(&Peer) -> bool) -> usize {
+        usize::from(self.is_member()) + self.peers.iter().filter(|p| self.followers.get(*p).is_some_and(&test)).count()
     }
 
     fn reset_election(&mut self, now_ms: u64) {
@@ -464,7 +632,7 @@ impl<S: Storage> Raft<S> {
         let mut out = Vec::new();
         if self.role == Role::Leader {
             // A leader that no longer reaches a majority stops acting as one.
-            let reachable = 1 + self.followers.values().filter(|p| now_ms.saturating_sub(p.heard_ms) < self.timing.election_max_ms).count();
+            let reachable = self.voters_where(|p| now_ms.saturating_sub(p.heard_ms) < self.timing.election_max_ms);
             if reachable < self.majority() {
                 self.role = Role::Follower;
                 self.leader = None;
@@ -474,7 +642,7 @@ impl<S: Storage> Raft<S> {
                 self.followers.values_mut().for_each(|p| p.waiting = false);
                 self.replicate(&mut out)?;
             }
-        } else if now_ms >= self.election_at {
+        } else if now_ms >= self.election_at && self.is_member() {
             self.role = Role::Candidate;
             self.leader = None;
             self.pre_voting = true;
@@ -493,6 +661,21 @@ impl<S: Storage> Raft<S> {
         let last_index = self.storage.last_index();
         let request = Message::RequestVote { term, last_index, last_term: self.storage.term_at(last_index), pre };
         out.extend(self.peers.iter().map(|p| (p.clone(), request.clone())));
+    }
+
+    /// A vote of a term at least as new as this node's: given to the first candidate whose log is not behind.
+    fn vote(&mut self, from: &str, term: u64, last_index: u64, last_term: u64, now_ms: u64, out: &mut Outbox) -> io::Result<()> {
+        if term > self.storage.term() {
+            self.step_down(term)?;
+        }
+        let mine = (self.storage.term_at(self.storage.last_index()), self.storage.last_index());
+        let granted = term == self.storage.term() && self.storage.voted_for().is_none_or(|v| v == from) && (last_term, last_index) >= mine;
+        if granted {
+            self.storage.set_state(term, Some(from))?;
+            self.reset_election(now_ms);
+        }
+        out.push((from.to_string(), Message::Vote { term: self.storage.term(), granted, pre: false }));
+        Ok(())
     }
 
     /// A majority would vote: start the real election.
@@ -515,6 +698,7 @@ impl<S: Storage> Raft<S> {
         self.role = Role::Leader;
         self.leader = Some(self.id.clone());
         let next = self.storage.last_index() + 1;
+        self.learners.clear();
         self.followers = self.peers.iter().map(|p| (p.clone(), Peer { next, matched: 0, waiting: false, heard_ms: now_ms, have: String::new() })).collect();
         self.heartbeat_at = now_ms + self.timing.heartbeat_ms;
         // Entries of earlier terms are committed only together with one of this term.
@@ -524,8 +708,7 @@ impl<S: Storage> Raft<S> {
     }
 
     fn replicate(&mut self, out: &mut Outbox) -> io::Result<()> {
-        for i in 0..self.peers.len() {
-            let peer = self.peers[i].clone();
+        for peer in self.peers.clone().into_iter().chain(self.learners.clone()) {
             self.send_to(&peer, out)?;
         }
         Ok(())
@@ -563,8 +746,13 @@ impl<S: Storage> Raft<S> {
         let term = self.storage.term();
         let mut index = self.storage.last_index();
         while index > self.commit && self.storage.term_at(index) == term {
-            if 1 + self.followers.values().filter(|p| p.matched >= index).count() >= self.majority() {
+            if self.voters_where(|p| p.matched >= index) >= self.majority() {
                 self.commit = index;
+                // A leader that removed itself leaves once the others have that.
+                if !self.is_member() && self.configs.last().is_none_or(|(at, _)| *at <= index) {
+                    self.role = Role::Follower;
+                    self.leader = None;
+                }
                 return;
             }
             index -= 1;
@@ -591,7 +779,7 @@ impl<S: Storage> Raft<S> {
         let term = self.storage.term();
         let first = self.storage.last_index() + 1;
         let entries: Vec<Entry> = data.iter().map(|d| Entry { term, data: d.to_string() }).collect();
-        self.storage.append(&entries)?;
+        self.append_entries(&entries)?;
         self.advance_commit();
         self.replicate(&mut out)?;
         Ok((Some((first, term)), out))
@@ -617,9 +805,8 @@ impl<S: Storage> Raft<S> {
 
     pub fn receive(&mut self, from: &str, message: Message, now_ms: u64) -> io::Result<Outbox> {
         let mut out = Vec::new();
-        if !self.peers.iter().any(|p| p == from) {
-            return Ok(out);
-        }
+        // Messages of nodes this one does not know yet are heard: a new leader may be one of them.
+        let voter = self.peers.iter().any(|p| p == from);
         match message {
             Message::RequestVote { term, last_index, last_term, pre } => {
                 // While a leader is being heard, a node that lost contact cannot force an election.
@@ -636,23 +823,31 @@ impl<S: Storage> Raft<S> {
                     out.push((from.to_string(), Message::Vote { term, granted, pre: true }));
                     return Ok(out);
                 }
-                if term > self.storage.term() {
-                    self.step_down(term)?;
-                }
-                let mine = (self.storage.term_at(self.storage.last_index()), self.storage.last_index());
-                let granted = term == self.storage.term()
-                    && self.storage.voted_for().is_none_or(|v| v == from)
-                    && (last_term, last_index) >= mine;
-                if granted {
-                    self.storage.set_state(term, Some(from))?;
+                self.vote(from, term, last_index, last_term, now_ms, &mut out)?;
+            }
+            Message::TransferVote { term, last_index, last_term } => self.vote(from, term, last_index, last_term, now_ms, &mut out)?,
+            Message::TimeoutNow { term } => {
+                if term == self.storage.term() && self.role != Role::Leader && self.is_member() {
+                    self.role = Role::Candidate;
+                    self.leader = None;
+                    self.pre_voting = false;
+                    let id = self.id.clone();
+                    self.storage.set_state(term + 1, Some(&id))?;
+                    self.votes = HashSet::from([id]);
                     self.reset_election(now_ms);
+                    if self.votes.len() >= self.majority() {
+                        self.lead(now_ms, &mut out)?;
+                    } else {
+                        let last_index = self.storage.last_index();
+                        let request = Message::TransferVote { term: term + 1, last_index, last_term: self.storage.term_at(last_index) };
+                        out.extend(self.peers.iter().map(|p| (p.clone(), request.clone())));
+                    }
                 }
-                out.push((from.to_string(), Message::Vote { term: self.storage.term(), granted, pre: false }));
             }
             Message::Vote { term, granted, pre: true } => {
                 if !granted && term > self.storage.term() {
                     self.step_down(term)?;
-                } else if granted && self.role == Role::Candidate && self.pre_voting && term == self.storage.term() + 1 {
+                } else if granted && voter && self.role == Role::Candidate && self.pre_voting && term == self.storage.term() + 1 {
                     self.votes.insert(from.to_string());
                     if self.votes.len() >= self.majority() {
                         self.elect(now_ms, &mut out)?;
@@ -662,7 +857,7 @@ impl<S: Storage> Raft<S> {
             Message::Vote { term, granted, pre: false } => {
                 if term > self.storage.term() {
                     self.step_down(term)?;
-                } else if self.role == Role::Candidate && !self.pre_voting && term == self.storage.term() && granted {
+                } else if self.role == Role::Candidate && !self.pre_voting && term == self.storage.term() && granted && voter {
                     self.votes.insert(from.to_string());
                     if self.votes.len() >= self.majority() {
                         self.lead(now_ms, &mut out)?;
@@ -705,12 +900,14 @@ impl<S: Storage> Raft<S> {
                     }
                     if self.storage.term_at(index) != entries[new].term {
                         self.storage.truncate_from(index)?;
+                        self.configs.retain(|(at, _)| *at < index);
+                        self.refresh();
                         break;
                     }
                     new += 1;
                 }
                 if new < entries.len() {
-                    self.storage.append(&entries[new..])?;
+                    self.append_entries(&entries[new..])?;
                 }
                 let matched = prev_index + entries.len() as u64;
                 self.commit = self.commit.max(commit.min(matched));
@@ -763,6 +960,8 @@ impl<S: Storage> Raft<S> {
                             self.send_to(from, &mut out)?;
                         }
                     } else {
+                        // Less than it had before: it lost its disk. Lowering this only delays commits.
+                        peer.matched = peer.matched.min(index);
                         peer.next = (index + 1).min(peer.next.saturating_sub(1)).max(peer.matched + 1);
                         self.send_to(from, &mut out)?;
                     }
@@ -798,6 +997,8 @@ pub fn encode(message: &Message) -> String {
             out
         }
         Message::Snapshotted { term, index, have } => format!("s {term} {index} {}\n", if have.is_empty() { "-" } else { have }),
+        Message::TimeoutNow { term } => format!("N {term}\n"),
+        Message::TransferVote { term, last_index, last_term } => format!("T {term} {last_index} {last_term}\n"),
     }
 }
 
@@ -810,6 +1011,8 @@ pub fn decode(mut next_line: impl FnMut() -> io::Result<String>) -> io::Result<M
     match (words[0], words.len()) {
         ("V" | "P", 4) => Ok(Message::RequestVote { term: number(1)?, last_index: number(2)?, last_term: number(3)?, pre: words[0] == "P" }),
         ("v" | "p", 3) => Ok(Message::Vote { term: number(1)?, granted: number(2)? == 1, pre: words[0] == "p" }),
+        ("N", 2) => Ok(Message::TimeoutNow { term: number(1)? }),
+        ("T", 4) => Ok(Message::TransferVote { term: number(1)?, last_index: number(2)?, last_term: number(3)? }),
         ("a", 4) => Ok(Message::Appended { term: number(1)?, success: number(2)? == 1, index: number(3)? }),
         ("s", 4) => Ok(Message::Snapshotted { term: number(1)?, index: number(2)?, have: if words[3] == "-" { String::new() } else { words[3].to_string() } }),
         ("S", 7) => {
@@ -860,10 +1063,21 @@ mod tests {
         cut: Vec<bool>,
         now: u64,
         random: u64,
+        /// The first this many nodes are the voters at the start; the others may be added.
+        voters: usize,
+        changes: usize,
+    }
+
+    fn last_config(entries: &[Entry]) -> Option<String> {
+        entries.iter().rev().find(|e| e.data.starts_with("CF ")).map(|e| e.data.clone())
     }
 
     impl Sim {
         fn new(size: usize, seed: u64) -> Self {
+            Self::growing(size, size, seed)
+        }
+
+        fn growing(size: usize, voters: usize, seed: u64) -> Self {
             let ids: Vec<String> = (0..size).map(|i| format!("n{i}")).collect();
             let mut sim = Sim {
                 ids,
@@ -880,6 +1094,8 @@ mod tests {
                 cut: vec![false; size],
                 now: 0,
                 random: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1,
+                voters,
+                changes: 0,
             };
             (0..size).for_each(|i| sim.start(i));
             sim
@@ -893,9 +1109,14 @@ mod tests {
         }
 
         fn start(&mut self, i: usize) {
-            let peers: Vec<String> = self.ids.iter().filter(|id| **id != self.ids[i]).cloned().collect();
+            let peers: Vec<String> = self.ids[..self.voters].iter().filter(|id| **id != self.ids[i]).cloned().collect();
             let seed = self.roll(u64::MAX);
-            self.nodes[i] = Some(Raft::new(&self.ids[i], &peers, self.disks[i].clone(), Timing::default(), seed, self.now));
+            let mut node = Raft::new(&self.ids[i], &peers, self.disks[i].clone(), Timing::default(), seed, self.now);
+            if i >= self.voters {
+                node.join();
+            }
+            node.set_base_config(last_config(&self.saved[i]));
+            self.nodes[i] = Some(node);
             self.applied[i] = self.saved[i].clone();
             self.staged[i].clear();
             self.nodes[i].as_mut().unwrap().restore_applied(self.saved[i].len() as u64);
@@ -923,6 +1144,17 @@ mod tests {
                 if self.roll(100) >= loss {
                     let due = self.now + 1 + self.roll(40);
                     self.network.push((due, from, to, message));
+                }
+            }
+        }
+
+        /// Asks whoever leads to hand over to the node.
+        fn hand_over(&mut self, to: usize, loss: u64) {
+            let name = self.ids[to].clone();
+            for i in 0..self.nodes.len() {
+                if let Some(node) = self.nodes[i].as_mut() {
+                    let out = node.transfer_leadership(&name);
+                    self.post(i, out, loss);
                 }
             }
         }
@@ -967,6 +1199,7 @@ mod tests {
                             self.applied[to] = std::mem::take(&mut self.staged[to]);
                             self.saved[to] = self.applied[to].clone();
                             self.installs += 1;
+                            node.set_base_config(last_config(&self.saved[to]));
                             out.extend(node.installed(&chunk).unwrap());
                         } else {
                             out.extend(node.chunk_taken(&chunk, format!("{}:{}", chunk.index, self.staged[to].len())));
@@ -999,7 +1232,38 @@ mod tests {
                     let node = self.nodes[i].as_mut().unwrap();
                     let keep = self.saved[i].len().saturating_sub(2) as u64;
                     node.storage.compact(keep).unwrap();
+                    node.set_base_config(last_config(&self.saved[i]));
                 }
+            }
+        }
+
+        /// Asks the leader to add the node (filling it first) or, when it is a voter, to remove it.
+        fn change(&mut self, target: usize, loss: u64) {
+            let name = self.ids[target].clone();
+            for i in 0..self.nodes.len() {
+                let Some(node) = self.nodes[i].as_mut() else { continue };
+                if node.role() != Role::Leader {
+                    continue;
+                }
+                let mut members = node.members();
+                let mut out = Vec::new();
+                if let Some(at) = members.iter().position(|m| *m == name) {
+                    if members.len() <= 2 {
+                        continue;
+                    }
+                    members.remove(at);
+                } else {
+                    out = node.add_learner(&name).unwrap();
+                    if node.matched(&name).unwrap_or(0) < node.commit_index() {
+                        self.post(i, out, loss);
+                        continue;
+                    }
+                    members.push(name.clone());
+                }
+                let (index, more) = node.propose_config(&format!("CF {}", members.join(","))).unwrap();
+                self.changes += usize::from(index.is_some());
+                out.extend(more);
+                self.post(i, out, loss);
             }
         }
 
@@ -1167,6 +1431,115 @@ mod tests {
         }
         assert_eq!(sim.nodes[leader].as_ref().unwrap().role(), Role::Leader);
         assert_eq!(sim.nodes[leader].as_ref().unwrap().term(), term);
+    }
+
+    #[test]
+    fn a_node_that_lost_its_disk_is_filled_again() {
+        let mut sim = Sim::new(3, 9);
+        for _ in 0..300 {
+            sim.step(0);
+        }
+        for i in 0..20 {
+            sim.propose(&format!("w{i}"), 0);
+            sim.step(0);
+        }
+        for _ in 0..100 {
+            sim.step(0);
+        }
+        let leader = (0..3).find(|&i| sim.nodes[i].as_ref().is_some_and(|n| n.role() == Role::Leader)).unwrap();
+        let wiped = (leader + 1) % 3;
+        sim.crash(wiped);
+        sim.disks[wiped] = MemoryStorage::default();
+        sim.start(wiped);
+        for _ in 0..600 {
+            sim.step(0);
+        }
+        assert_eq!(sim.applied[wiped], sim.committed);
+    }
+
+    #[test]
+    fn leadership_is_handed_to_the_node_asked_for() {
+        for seed in 1..=50 {
+            let mut sim = Sim::new(3, seed);
+            (0..300).for_each(|_| sim.step(0));
+            let old = (0..3).find(|i| sim.nodes[*i].as_ref().unwrap().role() == Role::Leader).unwrap();
+            let target = (old + 1) % 3;
+            sim.propose("a", 0);
+            (0..30).for_each(|_| sim.step(0));
+            let name = sim.ids[target].clone();
+            let out = sim.nodes[old].as_mut().unwrap().transfer_leadership(&name);
+            sim.post(old, out, 0);
+            // Well before any election timeout.
+            (0..30).for_each(|_| sim.step(0));
+            assert_eq!(sim.nodes[target].as_ref().unwrap().role(), Role::Leader, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn voters_are_added_and_removed_one_at_a_time_through_faults() {
+        let (mut changes, mut installs) = (0, 0);
+        for seed in 1..=150 {
+            let mut sim = Sim::growing(6, 3, seed);
+            sim.compaction = if seed % 2 == 0 { 3 } else { 0 };
+            let mut faults = seed * 7919;
+            let mut roll = move |n: u64| {
+                faults = faults.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (faults >> 33) % n
+            };
+            let mut target = 3;
+            for step in 0..2500 {
+                if step % 100 == 0 {
+                    let which = roll(6) as usize;
+                    match roll(6) {
+                        0 => sim.cut[which] = true,
+                        1 => sim.crash(which),
+                        2 => sim.cut.iter_mut().for_each(|c| *c = false),
+                        3 | 4 => (0..6).for_each(|i| {
+                            if sim.nodes[i].is_none() {
+                                sim.start(i);
+                            }
+                        }),
+                        _ => {}
+                    }
+                }
+                if step % 150 == 0 {
+                    target = roll(6) as usize;
+                }
+                if step % 25 == 0 {
+                    sim.change(target, 10);
+                    target = if step % 150 == 100 { roll(6) as usize } else { target };
+                }
+                if step % 7 == 0 {
+                    sim.propose(&format!("m{step}"), 10);
+                }
+                if step % 170 == 3 {
+                    sim.hand_over(roll(6) as usize, 10);
+                }
+                sim.step(10);
+            }
+            sim.cut.iter_mut().for_each(|c| *c = false);
+            for i in 0..6 {
+                if sim.nodes[i].is_none() {
+                    sim.start(i);
+                }
+            }
+            for _ in 0..800 {
+                sim.step(0);
+            }
+            sim.propose("last", 0);
+            for _ in 0..300 {
+                sim.step(0);
+            }
+            assert_eq!(sim.committed.last().unwrap().data, "last", "seed {seed}: the cluster did not recover");
+            let members = sim.nodes.iter().flatten().find(|n| n.role() == Role::Leader).unwrap().members();
+            for member in &members {
+                let i = sim.ids.iter().position(|id| id == member).unwrap();
+                assert_eq!(sim.applied[i], sim.committed, "seed {seed}: voter {member}");
+            }
+            changes += sim.changes;
+            installs += sim.installs;
+        }
+        assert!(changes > 600 && installs > 50, "the runs must change membership and use snapshots: {changes} {installs}");
     }
 
     #[test]

@@ -98,6 +98,7 @@ pub struct PartitionedTopic {
     round_robin: u32,
     /// Force writes to the disk before returning.
     pub fsync: bool,
+    segments: (Option<u64>, Option<i64>),
 }
 
 fn invalid(text: &str) -> io::Error {
@@ -184,7 +185,7 @@ impl PartitionedTopic {
         write_atomic(&journal_path, &compacted)?;
         let journal = OpenOptions::new().append(true).open(&journal_path)?;
         let journal_lines = producers.len();
-        Ok(Self { dir, partitions, groups, producers, journal, journal_lines, round_robin: 0, fsync: true })
+        Ok(Self { dir, partitions, groups, producers, journal, journal_lines, round_robin: 0, fsync: true, segments: (None, None) })
     }
 
     pub fn partition_count(&self) -> u32 {
@@ -417,6 +418,7 @@ impl PartitionedTopic {
             .collect::<io::Result<Vec<_>>>()?;
         write_atomic(&self.dir.join("partitions"), &count.to_string())?;
         self.partitions.extend(added);
+        self.set_segments(self.segments.0, self.segments.1);
         for group in self.groups.values_mut() {
             group.offsets.resize(count as usize, 0);
             group.generation += 1;
@@ -533,10 +535,24 @@ impl PartitionedTopic {
         Ok(())
     }
 
+    /// The log of one partition.
+    pub fn log_mut(&mut self, partition: u32) -> Option<&mut Log> {
+        self.partitions.get_mut(partition as usize)
+    }
+
+    /// When the segments of the partitions, also of those added later, are rolled.
+    pub fn set_segments(&mut self, bytes: Option<u64>, age_ms: Option<i64>) {
+        self.segments = (bytes, age_ms);
+        for log in &mut self.partitions {
+            log.set_segment_max_bytes(bytes.unwrap_or(DEFAULT_SEGMENT_BYTES));
+            log.set_segment_max_age(age_ms);
+        }
+    }
+
     /// Records not yet committed by the group, over all partitions.
     pub fn lag(&self, group: &str) -> i64 {
         let offsets = self.groups.get(group).map(|g| g.offsets.as_slice());
-        self.partitions.iter().enumerate().map(|(p, log)| (log.next_offset() - offsets.map_or(0, |o| o[p])).max(0)).sum()
+        self.partitions.iter().enumerate().map(|(p, log)| (log.next_offset() - offsets.map_or(0, |o| o[p]).max(log.start_offset())).max(0)).sum()
     }
 
     /// Applies size retention to every partition.

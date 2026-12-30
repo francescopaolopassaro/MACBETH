@@ -45,6 +45,9 @@ public sealed record ClusterOptions
 
     public long SnapshotLogBytes { get; init; } = 256 * 1024 * 1024;
 
+    /// <summary>This node is being added to a running cluster: it has no vote until the leader admits it.</summary>
+    public bool Join { get; init; }
+
     public TimeSpan CommitTimeout { get; init; } = TimeSpan.FromSeconds(5);
 }
 
@@ -66,7 +69,7 @@ public sealed class ClusterNode : IDisposable
     private readonly FileRaftStorage _storage;
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _stop = new();
-    private readonly Dictionary<string, Channel<RaftMessage>> _peers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Address, Channel<RaftMessage> Messages)> _peers = new(StringComparer.Ordinal);
     private readonly Dictionary<long, (long Term, TaskCompletionSource<Outcome> Answer)> _waiting = [];
     // Commands not yet proposed. Whoever takes the lock proposes all of them with one write to disk.
     private readonly ConcurrentQueue<(string Data, TaskCompletionSource<Outcome> Answer)> _pending = new();
@@ -76,6 +79,7 @@ public sealed class ClusterNode : IDisposable
     private SnapshotMeta _snapshot;
     private List<string> _snapshotLines = []; // the state lines of that snapshot, sent to nodes that need it
     private MacbethBroker.SnapshotInstall? _installing;
+    private bool _trimmed;
     private long _delivered; // entries up to here were applied by an earlier run: their messages were announced then
     private long _saved; // _delivered is saved from time to time, not at every commit: that would slow every publish down
     private long _savedAt;
@@ -108,6 +112,8 @@ public sealed class ClusterNode : IDisposable
         }
 
         _raft = new RaftNode(options.NodeId, options.Peers.Keys, _storage, 0);
+        if (options.Join) _raft.Join();
+        _raft.SetBaseConfig(Configuration(_snapshotLines));
         if (_snapshot.Index > 0)
         {
             broker.LoadState(_snapshotLines); // the broker has already cut its logs back to the snapshot
@@ -128,7 +134,6 @@ public sealed class ClusterNode : IDisposable
     {
         ArgumentNullException.ThrowIfNull(broker);
         ArgumentNullException.ThrowIfNull(options);
-        static bool Name(string name) => name.Length is >= 1 and <= 64 && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
         if (!Name(options.NodeId) || options.Peers.Keys.Any(p => !Name(p) || p == options.NodeId))
         {
             throw new ArgumentException("Node names are 1-64 letters, digits, '-', '_' or '.', and all different.");
@@ -141,12 +146,6 @@ public sealed class ClusterNode : IDisposable
 
         if (options.Tls is null)
         {
-            static bool Loopback(string address)
-            {
-                var host = address[..address.LastIndexOf(':')].Trim('[', ']');
-                return IPAddress.TryParse(host, out var ip) ? IPAddress.IsLoopback(ip) : Dns.GetHostAddresses(host).All(IPAddress.IsLoopback);
-            }
-
             if (!Loopback(options.Listen) || !options.Peers.Values.All(Loopback))
             {
                 throw new ArgumentException("Cluster traffic off this machine needs TLS.");
@@ -167,17 +166,150 @@ public sealed class ClusterNode : IDisposable
 
         var node = new ClusterNode(broker, options);
         broker.Cluster = node;
-        foreach (var (id, address) in options.Peers)
+        lock (node._gate)
         {
-            var channel = Channel.CreateBounded<RaftMessage>(new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.DropWrite });
-            node._peers[id] = channel;
-            _ = Task.Run(() => node.SendLoopAsync(address, channel.Reader));
+            foreach (var (id, address) in options.Peers) node.Link(id, address);
+            node.LearnAddresses();
+            node.Apply();
         }
 
-        lock (node._gate) node.Apply();
         _ = Task.Run(node.AcceptLoopAsync);
         _ = Task.Run(node.TickLoopAsync);
         return node;
+    }
+
+    private static bool Name(string name) => name.Length is >= 1 and <= 64 && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+
+    private static bool Loopback(string address)
+    {
+        var host = address[..address.LastIndexOf(':')].Trim('[', ']');
+        return IPAddress.TryParse(host, out var ip) ? IPAddress.IsLoopback(ip) : Dns.GetHostAddresses(host).All(IPAddress.IsLoopback);
+    }
+
+    /// <summary>Starts sending to a node. Called with the lock held.</summary>
+    private void Link(string id, string address)
+    {
+        if (_peers.TryGetValue(id, out var old))
+        {
+            if (old.Address == address) return;
+            old.Messages.Writer.TryComplete();
+        }
+
+        var channel = Channel.CreateBounded<RaftMessage>(new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.DropWrite });
+        _peers[id] = (address, channel);
+        _ = Task.Run(() => SendLoopAsync(address, channel.Reader));
+    }
+
+    /// <summary>Connects to the nodes a configuration names. Called with the lock held.</summary>
+    private void LearnAddresses()
+    {
+        foreach (var part in _raft.Config?.Split(' ').Skip(2) ?? [])
+        {
+            var (id, address) = (part[..part.IndexOf('=')], part[(part.IndexOf('=') + 1)..]);
+            // Without TLS the cluster stays on this machine.
+            if (id != _options.NodeId && (_options.Tls is not null || Loopback(address))) Link(id, address);
+        }
+    }
+
+    /// <summary>The configuration an <c>MB</c> line of a snapshot holds.</summary>
+    private static string? Configuration(IReadOnlyList<string> lines) =>
+        lines.FirstOrDefault(l => l.StartsWith("MB ", StringComparison.Ordinal)) is { } line ? "CF " + line[3..] : null;
+
+    /// <summary>The voters, sorted.</summary>
+    public IReadOnlyList<string> Members
+    {
+        get { lock (_gate) return _raft.Members; }
+    }
+
+    /// <summary>
+    /// Adds a voter, while the cluster runs: the new node, started with <see cref="ClusterOptions.Join"/>, is filled
+    /// first so that the cluster does not wait for it. Call on the leader.
+    /// </summary>
+    public void AddNode(string id, string address, TimeSpan? timeout = null)
+    {
+        ArgumentNullException.ThrowIfNull(id);
+        ArgumentNullException.ThrowIfNull(address);
+        if (!Name(id) || address.Any(char.IsWhiteSpace) || !address.Contains(':')) throw new ArgumentException("A node name and its host:port are needed.");
+        if (_options.Tls is null && !Loopback(address)) throw new ArgumentException("Cluster traffic off this machine needs TLS.");
+        lock (_gate)
+        {
+            if (_raft.Role != RaftRole.Leader) throw new NotLeaderException(_raft.Leader);
+            if (_raft.Members.Contains(id, StringComparer.Ordinal)) throw new InvalidOperationException($"'{id}' is already a member.");
+            Link(id, address);
+            Send(_raft.AddLearner(id));
+        }
+
+        try
+        {
+            Change(id, address, timeout ?? TimeSpan.FromSeconds(60));
+        }
+        catch
+        {
+            lock (_gate) _raft.RemoveLearner(id);
+            throw;
+        }
+    }
+
+    /// <summary>Removes a voter, the leader itself included. Call on the leader, then stop the removed node.</summary>
+    public void RemoveNode(string id)
+    {
+        var members = Members;
+        if (!members.Contains(id, StringComparer.Ordinal) || members.Count < 2) throw new InvalidOperationException($"'{id}' is not a member, or the only one.");
+        Change(id, null, _options.CommitTimeout);
+    }
+
+    /// <summary>
+    /// Proposes the configuration with the node added (at <paramref name="address"/>, once it has caught up) or
+    /// removed, and waits until it is committed.
+    /// </summary>
+    private void Change(string id, string? address, TimeSpan timeout)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        (long Index, long Term)? proposed = null;
+        while (true)
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (proposed is var (index, term))
+                {
+                    // Dropped with a snapshot: that only happens once it is applied.
+                    if (_storage.BaseIndex >= index || (_raft.CommitIndex >= index && _storage.TermAt(index) == term)) return;
+                }
+                else
+                {
+                    if (_raft.Role != RaftRole.Leader) throw new NotLeaderException(_raft.Leader);
+                    if (address is null || _raft.Matched(id) >= _raft.CommitIndex)
+                    {
+                        if (_raft.ProposeConfig(ConfigurationEntry(id, address), out var messages) is { } at) proposed = (at, _storage.TermAt(at));
+                        Send(messages);
+                        Apply();
+                        if (proposed is not null) continue;
+                    }
+                }
+            }
+
+            if (clock.Elapsed >= timeout) throw new TimeoutException("The change of members was not committed in time.");
+            Thread.Sleep(20);
+        }
+    }
+
+    /// <summary>
+    /// <c>CF members [node=address ...]</c>: the current configuration with the node added or removed. The addresses
+    /// are those of the nodes added since the start.
+    /// </summary>
+    private string ConfigurationEntry(string id, string? address)
+    {
+        var members = _raft.Members.Where(m => m != id).ToList();
+        var addresses = (_raft.Config?.Split(' ').Skip(2) ?? []).Where(p => !p.StartsWith(id + "=", StringComparison.Ordinal)).ToList();
+        if (address is not null)
+        {
+            members.Add(id);
+            members.Sort(StringComparer.Ordinal);
+            addresses.Add($"{id}={address}");
+        }
+
+        return string.Join(' ', new[] { "CF", string.Join(',', members) }.Concat(addresses));
     }
 
     public RaftRole Role
@@ -196,7 +328,7 @@ public sealed class ClusterNode : IDisposable
     }
 
     /// <summary>True when some node of the cluster is not a .NET node: queues and streams would not mean the same on it.</summary>
-    internal bool IsMixed => !_foreign.IsEmpty;
+    internal bool IsMixed => !_foreign.IsEmpty && Members.Any(_foreign.ContainsKey);
 
     /// <summary>Group membership and checks are the leader's alone.</summary>
     internal void RequireLeader()
@@ -281,7 +413,8 @@ public sealed class ClusterNode : IDisposable
         var committed = _raft.TakeCommitted();
         foreach (var (index, entry) in committed)
         {
-            var outcome = entry.Data.Length == 0 ? new Outcome(Lost: false) : ApplyEntry(entry.Data, announce: index > _delivered);
+            // An empty entry starts a term, a CF one changes the voters: Raft itself acts on it.
+            var outcome = entry.Data.Length == 0 || entry.Data.StartsWith("CF ", StringComparison.Ordinal) ? new Outcome(Lost: false) : ApplyEntry(entry.Data, announce: index > _delivered);
             if (_waiting.Remove(index, out var waiter))
             {
                 waiter.Answer.TrySetResult(waiter.Term == entry.Term ? outcome : new Outcome(Lost: true));
@@ -301,14 +434,19 @@ public sealed class ClusterNode : IDisposable
         var applied = _raft.AppliedIndex;
         var since = applied - _snapshot.Index;
         var large = _storage.SizeBytes > _options.SnapshotLogBytes && since >= 16;
-        if (_installing is not null || since <= 0 || (since < _options.SnapshotEntries && !large)) return;
+        if (_installing is not null || since <= 0 || (since < _options.SnapshotEntries && !large && !_trimmed)) return;
         try
         {
             var lines = _broker.ExportState();
+            var config = _raft.ConfigAt(applied);
+            if (config is not null) lines.Add("MB " + config[3..]);
             _broker.SyncLogs(_snapshot.Main, MacbethBroker.LogPositions(_snapshotLines));
             var meta = new SnapshotMeta(applied, _storage.TermAt(applied), _broker.Log.NextOffset);
             MacbethBroker.WriteSnapshot(_directory, meta, lines);
             (_snapshot, _snapshotLines) = (meta, lines);
+            _trimmed = false;
+            _raft.SetBaseConfig(config);
+            _broker.Reclaim(); // no restart can need what is before the starts saved just now
             // A few entries stay, for followers just behind.
             _storage.Compact(applied - Math.Min(_options.SnapshotEntries / 4, 1000));
             if (_storage.SizeBytes > _options.SnapshotLogBytes) _storage.Compact(applied);
@@ -338,6 +476,8 @@ public sealed class ClusterNode : IDisposable
             var meta = new SnapshotMeta(chunk.Index, chunk.LastTerm, _broker.Log.NextOffset);
             MacbethBroker.WriteSnapshot(_directory, meta, install.Lines);
             (_snapshot, _snapshotLines, _installing) = (meta, install.Lines, null);
+            _broker.Reclaim();
+            _raft.SetBaseConfig(Configuration(install.Lines));
             var replies = _raft.Installed(from, chunk);
             _delivered = Math.Max(_delivered, chunk.Index);
             foreach (var index in _waiting.Keys.Where(i => i <= chunk.Index).ToList())
@@ -394,6 +534,7 @@ public sealed class ClusterNode : IDisposable
         {
             var f = data.Split(' ');
             outcome = new Outcome(false, f[0] is "0" or "1" or "2" ? _broker.ApplyReplicated(Decode(f)) : _broker.ApplyCommand(f));
+            _trimmed |= f[0] == "LT"; // a snapshot follows, so that the files can go
         }
         catch (Exception ex) when (ex is ArgumentException or KeyNotFoundException or InvalidOperationException or NotSupportedException)
         {
@@ -424,7 +565,7 @@ public sealed class ClusterNode : IDisposable
             }
 
             // A full queue means the peer is slow or away: the message is dropped, Raft sends it again.
-            if (_peers.TryGetValue(to, out var channel)) channel.Writer.TryWrite(message2);
+            if (_peers.TryGetValue(to, out var link)) link.Messages.Writer.TryWrite(message2);
         }
     }
 
@@ -436,6 +577,7 @@ public sealed class ClusterNode : IDisposable
             try
             {
                 Send(run(_raft, _clock.ElapsedMilliseconds));
+                LearnAddresses();
                 Apply();
                 if (_clock.ElapsedMilliseconds - _savedAt >= 200)
                 {
@@ -631,7 +773,7 @@ public sealed class ClusterNode : IDisposable
 
             if ((await ReadLineAsync().ConfigureAwait(false)).Split(' ') is not ["HELLO", var from, var token, var implementation]
                 || !CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(token), Encoding.UTF8.GetBytes(_options.Token))
-                || !_options.Peers.ContainsKey(from))
+                || !Name(from)) // any node with the token (and the certificate): members change while the cluster runs
             {
                 return;
             }

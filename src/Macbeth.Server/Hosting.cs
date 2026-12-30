@@ -1,5 +1,6 @@
 using Macbeth.Delivery;
 using Macbeth.Protocol.Mqtt;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 
 namespace Macbeth.Server;
@@ -13,9 +14,9 @@ internal sealed class MqttHostedService(MqttServer server) : IHostedService
 }
 
 /// <summary>Background maintenance: reclaims expired leases every second and applies compaction and retention periodically.</summary>
-internal sealed class MaintenanceService(MacbethBroker broker) : BackgroundService
+internal sealed class MaintenanceService(MacbethBroker broker, IConfiguration config) : BackgroundService
 {
-    private static readonly TimeSpan RetentionInterval = TimeSpan.FromMinutes(10);
+    private TimeSpan RetentionInterval => TimeSpan.FromSeconds(Math.Max(1, config.GetValue("Macbeth:Log:RetentionCheckSeconds", 600)));
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

@@ -16,6 +16,12 @@ public sealed record QueueOptions
     public TimeSpan? MessageTtl { get; init; }
 
     /// <summary>
+    /// The most messages that may wait in the queue. Past it, the oldest of the lowest priority are dead-lettered when a
+    /// consumer next asks. Messages that are leased or delayed do not count. Null means no limit.
+    /// </summary>
+    public int? MaxLength { get; init; }
+
+    /// <summary>
     /// Dead-letter exchange: when set, each dead-lettered message is also published to this topic in the main log,
     /// so a routing rule can send it to another queue (for example a "failed" queue). Null disables it.
     /// </summary>
@@ -96,6 +102,7 @@ public sealed class QueueLeaseEngine : IDisposable
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _deadLetterLog = deadLetterLog;
         Options = options ?? new QueueOptions();
+        if (Options.MaxLength is < 1) throw new ArgumentOutOfRangeException(nameof(options), "MaxLength is at least 1.");
         Name = name;
         Rules = rules ?? [];
         _clockMs = clockMs ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
@@ -193,6 +200,7 @@ public sealed class QueueLeaseEngine : IDisposable
             var now = _clockMs();
             ReclaimExpiredUnlocked(now);
             PromoteDelayedUnlocked(now);
+            TrimUnlocked();
 
             var leases = new List<Lease>();
             while (leases.Count < maxCount)
@@ -402,7 +410,7 @@ public sealed class QueueLeaseEngine : IDisposable
     /// Scans the log forward until at least one message is ready or the end of the log is reached.
     /// Returns false when there is nothing new to read. Non-matching records are marked done as they are skipped.
     /// </summary>
-    private bool ScanUnlocked()
+    private bool ScanUnlocked(bool toTheEnd = false)
     {
         while (true)
         {
@@ -434,10 +442,22 @@ public sealed class QueueLeaseEngine : IDisposable
             AppendJournalUnlocked($"C {_cursor}");
             AdvanceWatermarkUnlocked();
 
-            if (_ready.Count > 0)
+            if (_ready.Count > 0 && !toTheEnd)
             {
                 return true;
             }
+        }
+    }
+
+    /// <summary>With a maximum length, dead-letters what is beyond it.</summary>
+    private void TrimUnlocked()
+    {
+        if (Options.MaxLength is not { } max) return;
+        ScanUnlocked(toTheEnd: true);
+        foreach (var offset in _ready.RemoveOldestLowest(_ready.Count - max))
+        {
+            if (ReadRecordUnlocked(offset) is { } record) DeadLetterUnlocked(record);
+            else MarkDoneUnlocked(offset);
         }
     }
 
@@ -480,6 +500,8 @@ public sealed class QueueLeaseEngine : IDisposable
     {
         _done.Add(offset);
         _attempts.Remove(offset);
+        _priorities.Remove(offset);
+        _ready.Forget(offset);
         AppendJournalUnlocked($"D {offset}");
         AdvanceWatermarkUnlocked();
     }
@@ -538,6 +560,31 @@ public sealed class QueueLeaseEngine : IDisposable
         var bytes = System.Text.Encoding.ASCII.GetBytes(line + "\n");
         _journal.Write(bytes, 0, bytes.Length);
         _journal.Flush(flushToDisk: true);
+    }
+
+    /// <summary>Retention removed the records below <paramref name="start"/>: their messages and leases are gone.</summary>
+    internal void Expire(long start)
+    {
+        lock (_gate)
+        {
+            var gone = _ready.InOrder().Select(r => r.Offset).Concat(_inFlight.Keys).Concat(_delayed.Keys).Where(o => o < start).Distinct().ToList();
+            _ready.RemoveBelow(start);
+            foreach (var offset in gone)
+            {
+                if (_inFlight.Remove(offset, out var lease)) _tokens.Remove(lease.Token);
+                _delayed.Remove(offset);
+                MarkDoneUnlocked(offset);
+            }
+
+            _preQueued.RemoveWhere(o => o < start);
+            if (_cursor < start)
+            {
+                _cursor = start;
+                AppendJournalUnlocked($"C {_cursor}");
+            }
+
+            AdvanceWatermarkUnlocked();
+        }
     }
 
     // ---- snapshots of a replica ----
@@ -711,6 +758,16 @@ public sealed class QueueLeaseEngine : IDisposable
 
         public long Dequeue() => _heap.Dequeue();
 
+        /// <summary>Takes out up to <paramref name="count"/> offsets: lowest priority first, oldest first within one.</summary>
+        public List<long> RemoveOldestLowest(int count)
+        {
+            if (count <= 0) return [];
+            var items = _heap.UnorderedItems.OrderByDescending(i => i.Priority.Rank).ThenBy(i => i.Element).ToList();
+            _heap.Clear();
+            _heap.EnqueueRange(items.Skip(count));
+            return [.. items.Take(count).Select(i => i.Element)];
+        }
+
         /// <summary>The ready offsets as they would come out, with the priority each was queued at.</summary>
         public IEnumerable<(long Offset, int Priority)> InOrder() =>
             _heap.UnorderedItems.OrderBy(i => i.Priority).Select(i => (i.Element, -i.Priority.Rank));
@@ -719,6 +776,14 @@ public sealed class QueueLeaseEngine : IDisposable
         public IReadOnlyDictionary<long, int> Priorities => _priority;
 
         public void Remember(long offset, int priority) => _priority[offset] = priority;
+
+        public void RemoveBelow(long start)
+        {
+            var kept = _heap.UnorderedItems.Where(i => i.Element >= start).ToList();
+            _heap.Clear();
+            _heap.EnqueueRange(kept);
+            foreach (var offset in _priority.Keys.Where(o => o < start).ToList()) _priority.Remove(offset);
+        }
 
         public void Forget(long offset) => _priority.Remove(offset);
 

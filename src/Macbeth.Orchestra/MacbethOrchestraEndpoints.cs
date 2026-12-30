@@ -15,7 +15,7 @@ public sealed record PublishRequest(string Topic, string? Payload, string? Key, 
 
 public sealed record CreateStreamRequest(string Name, List<RoutingRule>? Rules);
 
-public sealed record CreateQueueRequest(string Name, List<RoutingRule>? Rules, int? MaxDeliveries, int? LeaseSeconds);
+public sealed record CreateQueueRequest(string Name, List<RoutingRule>? Rules, int? MaxDeliveries, int? LeaseSeconds, int? MessageTtlSeconds = null, int? MaxLength = null);
 
 public sealed record CommitRequest(string Group, long NextOffset);
 
@@ -113,6 +113,8 @@ public static class MacbethOrchestraEndpoints
             {
                 MaxDeliveries = request.MaxDeliveries ?? 5,
                 DefaultLeaseDuration = TimeSpan.FromSeconds(request.LeaseSeconds ?? 30),
+                MessageTtl = request.MessageTtlSeconds is > 0 and var ttl ? TimeSpan.FromSeconds(ttl) : null,
+                MaxLength = request.MaxLength,
             };
             broker.CreateQueue(request.Name, request.Rules, options);
             return Results.Created($"{prefix}/queues/{request.Name}", new { request.Name });

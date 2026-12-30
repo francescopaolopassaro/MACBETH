@@ -22,6 +22,15 @@ pub struct Log {
     active_size: u64,
     next_offset: i64,
     flusher: Option<(i64, Arc<File>)>,
+    /// First offset a reader can get (retention raises it); whole segments below it are deleted by `reclaim`.
+    start: i64,
+    /// A segment is also rolled once its first record is this much older than the one appended.
+    segment_max_age_ms: Option<i64>,
+    active_first_ms: Option<i64>,
+}
+
+fn read_start(dir: &Path) -> i64 {
+    fs::read_to_string(dir.join("start")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0)
 }
 
 fn segment_name(base: i64) -> String {
@@ -54,7 +63,76 @@ impl Log {
             OpenOptions::new().write(true).open(&path)?.set_len(valid_len)?;
         }
         let active = OpenOptions::new().create(true).append(true).read(true).open(&path)?;
-        Ok(Self { dir, segment_max_bytes, active: Some(active), active_base, active_size: valid_len, next_offset, flusher: None })
+        let start = read_start(&dir);
+        let active_first_ms = first_timestamp(&path)?;
+        Ok(Self { dir, segment_max_bytes, active: Some(active), active_base, active_size: valid_len, next_offset, flusher: None, start, segment_max_age_ms: None, active_first_ms })
+    }
+
+    pub fn set_segment_max_bytes(&mut self, bytes: u64) {
+        self.segment_max_bytes = bytes;
+    }
+
+    pub fn set_segment_max_age(&mut self, age_ms: Option<i64>) {
+        self.segment_max_age_ms = age_ms;
+    }
+
+    /// First offset a reader can get.
+    pub fn start_offset(&self) -> i64 {
+        self.start
+    }
+
+    /// Sets where the log starts (it may go back, when the state of a snapshot is restored).
+    pub fn set_start(&mut self, offset: i64) -> io::Result<()> {
+        if offset != self.start {
+            let tmp = self.dir.join("start.tmp");
+            fs::write(&tmp, offset.to_string())?;
+            fs::rename(&tmp, self.dir.join("start"))?;
+            self.start = offset;
+        }
+        Ok(())
+    }
+
+    /// Where the log would start to hold records no older than `max_age_ms` and segments no larger than `max_bytes`
+    /// in all (by whole segments for the size). Nothing changes.
+    pub fn retention_start(&self, now_ms: i64, max_age_ms: Option<i64>, max_bytes: Option<u64>) -> io::Result<i64> {
+        let mut start = self.start;
+        if let Some(age) = max_age_ms {
+            start = start.max(self.first_offset_at_or_after(now_ms - age)?.unwrap_or(self.next_offset));
+        }
+        if let Some(limit) = max_bytes {
+            let bases = segment_bases(&self.dir)?;
+            let mut sizes = Vec::with_capacity(bases.len());
+            for &base in &bases {
+                sizes.push(fs::metadata(self.dir.join(segment_name(base)))?.len());
+            }
+            let mut total: u64 = sizes.iter().sum();
+            for i in 0..bases.len().saturating_sub(1) {
+                if total <= limit {
+                    break;
+                }
+                total -= sizes[i];
+                start = start.max(bases[i + 1]);
+            }
+        }
+        Ok(start)
+    }
+
+    /// Deletes the whole segments that hold nothing from the start on. Returns how many.
+    pub fn reclaim(&mut self) -> io::Result<usize> {
+        // A log whose every record is gone starts a new segment, so that the old one can go.
+        if self.start >= self.next_offset && self.active_size > 0 {
+            self.roll(self.next_offset)?;
+        }
+        let bases = segment_bases(&self.dir)?;
+        let mut removed = 0;
+        for pair in bases.windows(2) {
+            if pair[1] > self.start || pair[0] == self.active_base {
+                break;
+            }
+            fs::remove_file(self.dir.join(segment_name(pair[0])))?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     pub fn next_offset(&self) -> i64 {
@@ -65,9 +143,7 @@ impl Log {
     pub fn append(&mut self, envelope: &Envelope) -> io::Result<i64> {
         let offset = self.next_offset;
         let frame = encode_frame(offset, envelope).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        if self.active_size > 0 && self.active_size + frame.len() as u64 > self.segment_max_bytes {
-            self.roll(offset)?;
-        }
+        self.roll_if_due(offset, frame.len() as u64, envelope.timestamp_ms)?;
         self.active_file()?.write_all(&frame)?;
         self.active_file()?.flush()?;
         self.active_size += frame.len() as u64;
@@ -81,9 +157,7 @@ impl Log {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "offset is below the next offset"));
         }
         let frame = encode_frame(offset, envelope).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        if self.active_size > 0 && self.active_size + frame.len() as u64 > self.segment_max_bytes {
-            self.roll(offset)?;
-        }
+        self.roll_if_due(offset, frame.len() as u64, envelope.timestamp_ms)?;
         self.active_file()?.write_all(&frame)?;
         self.active_file()?.flush()?;
         self.active_size += frame.len() as u64;
@@ -107,11 +181,12 @@ impl Log {
         }
         let dir = self.dir.clone();
         let segment_max_bytes = self.segment_max_bytes;
+        let age = self.segment_max_age_ms;
         let bases = segment_bases(&dir)?;
         self.active = None;
         self.flusher = None;
         // Whole segments from that offset on go; one stays, so that the numbering goes on.
-        let keep = bases.iter().rposition(|&base| base < offset).unwrap_or(0);
+        let keep = bases.iter().rposition(|&base| base <= offset).unwrap_or(0);
         for &base in &bases[keep + 1..] {
             fs::remove_file(dir.join(segment_name(base)))?;
         }
@@ -127,6 +202,7 @@ impl Log {
         }
         OpenOptions::new().write(true).open(&path)?.set_len(pos as u64)?;
         *self = Log::open(&dir, segment_max_bytes)?;
+        self.segment_max_age_ms = age;
         Ok(())
     }
 
@@ -145,7 +221,7 @@ impl Log {
     pub fn read_segment(&self, from: i64, max: usize) -> io::Result<Vec<Record>> {
         let next_base = segment_bases(&self.dir)?.into_iter().find(|&base| base > from);
         let limit = next_base.map_or(max, |next| max.min((next - from) as usize));
-        self.read(from, limit)
+        self.read_stored(from, limit)
     }
 
     /// First stored offset whose record time is at or after `timestamp_ms`. Timestamps are the server clock at write
@@ -175,9 +251,9 @@ impl Log {
         }
     }
 
-    /// First offset still stored (0 for an empty log that never had segments).
+    /// First offset a reader can get (0 for an empty log that never had segments).
     pub fn earliest_offset(&self) -> io::Result<i64> {
-        Ok(segment_bases(&self.dir)?.first().copied().unwrap_or(self.next_offset))
+        Ok(segment_bases(&self.dir)?.first().copied().unwrap_or(self.next_offset).max(self.start))
     }
 
     /// Retention by size: deletes the oldest whole segments while the total size exceeds `max_total_bytes`.
@@ -225,6 +301,11 @@ impl Log {
 
     /// Reads up to `max` records starting at `from` (inclusive).
     pub fn read(&self, from: i64, max: usize) -> io::Result<Vec<Record>> {
+        self.read_stored(from.max(self.start), max)
+    }
+
+    /// Like `read`, but also gives records below the start that are still on disk.
+    fn read_stored(&self, from: i64, max: usize) -> io::Result<Vec<Record>> {
         let mut bases: Vec<i64> = fs::read_dir(&self.dir)?
             .filter_map(|e| e.ok())
             .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".log").map(str::to_owned)))
@@ -298,16 +379,30 @@ impl Log {
     pub fn compact_in_place(&mut self) -> io::Result<()> {
         let dir = self.dir.clone();
         let segment_max_bytes = self.segment_max_bytes;
+        let (start, age) = (self.start, self.segment_max_age_ms);
         self.active = None;
         self.flusher = None; // release the segment file so the directory can be swapped on every platform
-        let result = compact(&dir, segment_max_bytes);
+        let result = compact_with(&dir, segment_max_bytes, age);
         *self = Log::open(&dir, segment_max_bytes)?;
+        self.segment_max_age_ms = age;
+        self.set_start(start)?;
         result
     }
 
     fn sync_all_segments(&self) -> io::Result<()> {
         for base in segment_bases(&self.dir)? {
             OpenOptions::new().write(true).open(self.dir.join(segment_name(base)))?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn roll_if_due(&mut self, offset: i64, frame: u64, timestamp_ms: i64) -> io::Result<()> {
+        let old = self.segment_max_age_ms.zip(self.active_first_ms).is_some_and(|(age, first)| timestamp_ms - first >= age);
+        if self.active_size > 0 && (old || self.active_size + frame > self.segment_max_bytes) {
+            self.roll(offset)?;
+        }
+        if self.active_size == 0 {
+            self.active_first_ms = Some(timestamp_ms);
         }
         Ok(())
     }
@@ -320,8 +415,16 @@ impl Log {
         self.active = Some(OpenOptions::new().create(true).append(true).read(true).open(self.dir.join(segment_name(base)))?);
         self.active_base = base;
         self.active_size = 0;
+        self.active_first_ms = None;
         Ok(())
     }
+}
+
+/// Timestamp of the first record of a segment file, or None when it has none.
+fn first_timestamp(path: &Path) -> io::Result<Option<i64>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.read_to_end(&mut bytes)?;
+    Ok(decode_frame(&bytes).ok().map(|(record, _)| record.envelope.timestamp_ms))
 }
 
 /// Returns (next offset, valid byte length). Stops at the first torn or corrupt frame.
@@ -376,7 +479,11 @@ fn last_timestamp(path: &Path) -> io::Result<Option<i64>> {
 /// keeps records without a key, and preserves offsets. The log is read in batches. The new log is built in a sibling
 /// directory and then swapped in. Do not run it while readers use the same directory.
 pub fn compact(dir: impl AsRef<Path>, segment_max_bytes: u64) -> io::Result<()> {
-    let dir = dir.as_ref().to_path_buf();
+    compact_with(dir.as_ref(), segment_max_bytes, None)
+}
+
+fn compact_with(dir: &Path, segment_max_bytes: u64, segment_max_age_ms: Option<i64>) -> io::Result<()> {
+    let dir = dir.to_path_buf();
     let next = {
         let src = Log::open(&dir, segment_max_bytes)?;
         let next = src.next_offset();
@@ -399,6 +506,8 @@ pub fn compact(dir: impl AsRef<Path>, segment_max_bytes: u64) -> io::Result<()> 
         let _ = fs::remove_dir_all(&tmp);
         {
             let mut out = Log::open(&tmp, segment_max_bytes)?;
+            out.set_segment_max_age(segment_max_age_ms);
+            out.set_start(src.start)?;
             let mut from = 0;
             loop {
                 let batch = src.read(from, 4096)?;
@@ -484,6 +593,36 @@ mod tests {
         for (time, offset) in [(0, Some(0)), (100, Some(0)), (101, Some(2)), (110, Some(2)), (140, Some(8)), (141, None)] {
             assert_eq!(log.first_offset_at_or_after(time).unwrap(), offset, "time {time}");
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn records_before_the_start_are_gone_and_old_segments_leave_the_disk() {
+        const DAY: i64 = 86_400_000;
+        let dir = temp_dir("start");
+        {
+            let mut log = Log::open(&dir, DEFAULT_SEGMENT_BYTES).unwrap();
+            log.set_segment_max_age(Some(DAY));
+            for day in [0, 1, 10] {
+                log.append(&Envelope::new("t", vec![b'x'], day * DAY)).unwrap();
+            }
+            assert_eq!(segment_bases(&dir).unwrap(), [0, 1, 2]); // one a day, however small
+            assert_eq!(log.retention_start(10 * DAY, Some(7 * DAY), None).unwrap(), 2);
+            assert_eq!(log.retention_start(10 * DAY, None, Some(1)).unwrap(), 2);
+            log.set_start(2).unwrap();
+            assert_eq!((log.earliest_offset().unwrap(), log.read(0, 10).unwrap().len()), (2, 1));
+            assert_eq!(log.read_segment(0, 10).unwrap().len(), 1); // still on disk
+            log.compact_in_place().unwrap();
+            assert_eq!(log.start_offset(), 2);
+            log.reclaim().unwrap();
+        }
+        let mut log = Log::open(&dir, DEFAULT_SEGMENT_BYTES).unwrap();
+        assert_eq!((log.start_offset(), log.next_offset()), (2, 3));
+        log.set_start(3).unwrap();
+        log.reclaim().unwrap();
+        assert_eq!((segment_bases(&dir).unwrap(), log.read(0, 10).unwrap().len()), (vec![3], 0));
+        log.truncate_to(3).unwrap(); // a restart cuts back to where the snapshot saw the log
+        assert_eq!(log.next_offset(), 3);
         fs::remove_dir_all(&dir).unwrap();
     }
 

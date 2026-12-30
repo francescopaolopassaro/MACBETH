@@ -263,6 +263,8 @@ fn a_cluster_of_three_replicates_and_fails_over() {
 
     const PORTS: [u16; 3] = [19201, 19202, 19203];
     const RAFT: [u16; 3] = [19204, 19205, 19206];
+    const NEW_PORT: u16 = 19207;
+    const NEW_RAFT: u16 = 19208;
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures/tls");
     let pem = |name: &str| fixtures.join(name).to_string_lossy().into_owned();
     let root = std::env::temp_dir().join(format!("macbeth-cluster-{}", std::process::id()));
@@ -279,6 +281,8 @@ fn a_cluster_of_three_replicates_and_fails_over() {
         command.env("MACBETH_CLUSTER_TOKEN", "cluster-token-0123456789").stdout(std::process::Stdio::null());
         // Snapshots very often, so that restarts and the lagging node below go through them.
         command.args(["--cluster-snapshot-entries", "8"]);
+        // Small segments and size retention, so that the leader trims the logs during the test.
+        command.args(["--segment-megabytes", "1", "--retention-megabytes", "1", "--retention-check-seconds", "1"]);
         command.spawn().unwrap()
     };
     struct Nodes([Option<std::process::Child>; 3]);
@@ -391,6 +395,36 @@ fn a_cluster_of_three_replicates_and_fails_over() {
     wait("the partition offsets", || (one(PORTS[lost], "PLAG orders g") == one(PORTS[second], "PLAG orders g")).then_some(()));
     wait("the group offsets", || (one(PORTS[lost], "GLAG readers") == one(PORTS[second], "GLAG readers")).then_some(()));
     assert!(snapshot_of(lost).starts_with("SNAP "), "it received one");
+    // Retention: the leader decides where the log starts, every node follows, the files go.
+    for i in 0..300 {
+        client.publish("bulk/big", &vec![b'x'; 10_000 + i]).unwrap();
+    }
+    let segments = |i: usize| std::fs::read_dir(root.join(format!("n{i}"))).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "log")).count();
+    let first_stored = |port: u16| ask(port, "READ 0 1").first().and_then(|l| l.split(' ').next()?.parse::<i64>().ok());
+    let start = wait("a trimmed log", || first_stored(PORTS[second]).filter(|&offset| offset > 1302));
+    for port in PORTS {
+        wait("the same start everywhere", || (first_stored(port) == Some(start)).then_some(()));
+    }
+    for i in 0..3 {
+        wait("old segments gone", || (segments(i) <= 2).then_some(()));
+    }
+    // A node without data joins a log that no longer starts at 0.
+    let mut killed = nodes.0[lost].take().unwrap();
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    for entry in std::fs::read_dir(&root).unwrap().map(Result::unwrap) {
+        if entry.file_name().to_string_lossy().starts_with(&format!("n{lost}")) {
+            let path = entry.path();
+            if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }.unwrap();
+        }
+    }
+    for _ in 0..20 {
+        client.publish("bulk/after", b"after").unwrap(); // enough for the leader to drop what the node would need
+    }
+    nodes.0[lost] = Some(spawn(lost));
+    let end = ask(PORTS[second], "READ 1610 100");
+    assert!(end.len() > 1);
+    wait("the trimmed main log", || (first_stored(PORTS[lost]) == Some(start) && ask(PORTS[lost], "READ 1610 100") == end).then_some(()));
     // And it works as a member: the cluster goes on with it when another node stops.
     let mut killed = nodes.0[second].take().unwrap();
     killed.kill().unwrap();
@@ -398,6 +432,60 @@ fn a_cluster_of_three_replicates_and_fails_over() {
     let third = wait("a third leader", || leader(Some(second)));
     assert_eq!(one(PORTS[third], "XPUB ev k am9iNA=="), "OK 1");
     assert!(one(PORTS[third], "PPUB orders azE= b25l p1 1").starts_with("DUP "), "producer sequences came with the snapshot");
+
+    // Membership changes while the cluster runs: a fourth node takes the place of the one that stopped.
+    let spawn_joining = || {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_macbeth-server"));
+        command.args(["--data", &root.join("n3").to_string_lossy(), "--port", &NEW_PORT.to_string(), "--mqtt-port", "0", "--cluster-join"]);
+        command.args(["--cluster-id", "n3", "--cluster-listen", &format!("127.0.0.1:{NEW_RAFT}")]);
+        for other in 0..3 {
+            command.args(["--cluster-peer", &format!("n{other}=localhost:{}", RAFT[other])]);
+        }
+        command.args(["--cluster-tls-ca", &pem("ca.pem"), "--cluster-tls-cert", &pem("server.pem"), "--cluster-tls-key", &pem("server-key.pem")]);
+        command.args(["--cluster-tls-client-cert", &pem("client.pem"), "--cluster-tls-client-key", &pem("client-key.pem")]);
+        command.env("MACBETH_CLUSTER_TOKEN", "cluster-token-0123456789").stdout(std::process::Stdio::null());
+        command.args(["--cluster-snapshot-entries", "8"]);
+        command.spawn().unwrap()
+    };
+    let mut fourth = Nodes([Some(spawn_joining()), None, None]);
+    wait("the fourth node", || ask(NEW_PORT, "CLUSTER").pop());
+    let gone = second;
+    let all = |names: &[usize]| format!("OK {}", names.iter().map(|i| format!("n{i}")).collect::<Vec<_>>().join(","));
+    assert_eq!(one(PORTS[third], &format!("CLUSTER ADD n3 localhost:{NEW_RAFT}")), "OK");
+    assert_eq!(one(PORTS[third], "CLUSTER MEMBERS"), all(&[0, 1, 2, 3]));
+    assert_eq!(one(PORTS[third], &format!("CLUSTER REMOVE n{gone}")), "OK");
+    let other = (0..3).find(|i| *i != gone && *i != third).unwrap();
+    let mut members = vec![third, other, 3];
+    members.sort_unstable();
+    for port in [PORTS[third], PORTS[other], NEW_PORT] {
+        wait("the new membership everywhere", || (one(port, "CLUSTER MEMBERS") == all(&members)).then_some(()));
+    }
+    wait("the data on the new node", || (ask(NEW_PORT, "READ 1610 100") == ask(PORTS[third], "READ 1610 100")).then_some(()));
+    // The new node counts: with it, the cluster survives the loss of another one.
+    let mut killed = nodes.0[other].take().unwrap();
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    assert!(ask(PORTS[third], "PUB t/last b2s=")[0].starts_with("OK "));
+    // The leader can remove itself; restarted nodes remember the membership.
+    let mut restarted = nodes.0[third].take().unwrap();
+    restarted.kill().unwrap();
+    restarted.wait().unwrap();
+    nodes.0[third] = Some(spawn(third));
+    nodes.0[other] = Some(spawn(other));
+    let ports = [(third, PORTS[third]), (other, PORTS[other]), (3, NEW_PORT)];
+    let (chief, port) = wait("a leader again", || ports.into_iter().find(|(_, p)| ask(*p, "CLUSTER").first().is_some_and(|r| r.contains(" leader "))));
+    assert_eq!(one(port, "CLUSTER MEMBERS"), all(&members));
+    assert_eq!(one(port, &format!("CLUSTER REMOVE n{chief}")), "OK");
+    let remaining: Vec<usize> = members.iter().copied().filter(|m| *m != chief).collect();
+    let next = wait("a leader among the others", || {
+        ports.into_iter().filter(|(i, _)| *i != chief).find(|(_, p)| ask(*p, "CLUSTER").first().is_some_and(|r| r.contains(" leader ")))
+    });
+    assert_eq!(one(next.1, "CLUSTER MEMBERS"), all(&remaining));
+    assert!(ask(next.1, "PUB t/two b2s=")[0].starts_with("OK "));
+    drop(fourth.0[0].take().map(|mut c| {
+        let _ = c.kill();
+        c.wait()
+    }));
     drop(nodes);
     let _ = std::fs::remove_dir_all(&root);
 }

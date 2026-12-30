@@ -27,6 +27,12 @@ public sealed record SnapshotChunk(long Term, long Index, long LastTerm, long At
 /// <summary>What the follower has so far: the next chunk starts from there.</summary>
 public sealed record Snapshotted(long Term, long Index, string Have) : RaftMessage(Term);
 
+/// <summary>The leader of the term hands over: the node starts an election at once.</summary>
+public sealed record TimeoutNow(long Term) : RaftMessage(Term);
+
+/// <summary>A vote request of a node the leader handed over to: given although a leader was just heard.</summary>
+public sealed record TransferVote(long Term, long LastIndex, long LastTerm) : RaftMessage(Term);
+
 public enum RaftRole
 {
     Follower,
@@ -61,7 +67,11 @@ public sealed class RaftNode
         public string Have = string.Empty; // what the follower last said it has of the snapshot
     }
 
-    private readonly string[] _peers;
+    private string[] _peers;
+    private IReadOnlyList<string> _initial = [];
+    private string? _baseConfig;
+    private readonly List<(long Index, string Data)> _configs = [];
+    private readonly List<string> _learners = [];
     private readonly IRaftStorage _storage;
     private readonly RaftTiming _timing;
     private readonly HashSet<string> _votes = new(StringComparer.Ordinal);
@@ -84,6 +94,8 @@ public sealed class RaftNode
         _random = seed is { } s ? new Random(s) : new Random();
         ResetElection(nowMs);
         CommitIndex = _applied = storage.BaseIndex; // what was dropped from the log had been applied
+        _initial = [.. _peers.Append(Id).Order(StringComparer.Ordinal)];
+        ScanConfigs();
     }
 
     public long AppliedIndex => _applied;
@@ -109,8 +121,18 @@ public sealed class RaftNode
     /// <summary>The owner has taken the whole state up to the chunk's index and saved it.</summary>
     public List<(string To, RaftMessage Message)> Installed(string from, SnapshotChunk chunk)
     {
-        if (_storage.LastIndex >= chunk.Index && _storage.TermAt(chunk.Index) == chunk.LastTerm) _storage.Compact(chunk.Index);
-        else _storage.Reset(chunk.Index, chunk.LastTerm);
+        if (_storage.LastIndex >= chunk.Index && _storage.TermAt(chunk.Index) == chunk.LastTerm)
+        {
+            _storage.Compact(chunk.Index);
+            _configs.RemoveAll(c => c.Index <= chunk.Index);
+        }
+        else
+        {
+            _storage.Reset(chunk.Index, chunk.LastTerm);
+            _configs.Clear();
+        }
+
+        Refresh();
         RestoreApplied(chunk.Index);
         return [(from, new Appended(_storage.Term, true, chunk.Index))];
     }
@@ -126,7 +148,154 @@ public sealed class RaftNode
 
     public long CommitIndex { get; private set; }
 
-    private int Majority => ((_peers.Length + 1) / 2) + 1;
+    private int Majority => (Members.Count / 2) + 1;
+
+    private bool IsMember => _peers.Length < Members.Count;
+
+    /// <summary>Itself, when it has a vote, and the voters among the followers for which <paramref name="test"/> holds.</summary>
+    private int VotersWhere(Func<Peer, bool> test) =>
+        (IsMember ? 1 : 0) + _peers.Count(p => _followers.TryGetValue(p, out var peer) && test(peer));
+
+    /// <summary>The voters an entry names: <c>CF node,node,... [node=address ...]</c>. Null for any other entry.</summary>
+    public static IReadOnlyList<string>? ConfigMembers(string data) =>
+        data.StartsWith("CF ", StringComparison.Ordinal)
+            ? [.. data.Split(' ')[1].Split(',', StringSplitOptions.RemoveEmptyEntries).Order(StringComparer.Ordinal)]
+            : null;
+
+    /// <summary>The voters now, sorted.</summary>
+    public IReadOnlyList<string> Members => Config is { } config ? ConfigMembers(config)! : _initial;
+
+    /// <summary>The configuration entry in force, when the voters are no longer those of the start.</summary>
+    public string? Config => ConfigAt(long.MaxValue);
+
+    public string? ConfigAt(long index)
+    {
+        for (var i = _configs.Count - 1; i >= 0; i--)
+        {
+            if (_configs[i].Index <= index) return _configs[i].Data;
+        }
+
+        return _baseConfig;
+    }
+
+    /// <summary>The owner loaded a snapshot, or saved one: this was the configuration there.</summary>
+    public void SetBaseConfig(string? data)
+    {
+        _baseConfig = data;
+        Refresh();
+    }
+
+    /// <summary>This node is being added to a running cluster: it has no vote until an entry of the log gives it one.</summary>
+    public void Join()
+    {
+        _initial = [.. _initial.Where(m => m != Id)];
+        Refresh();
+    }
+
+    private void ScanConfigs()
+    {
+        var from = _storage.BaseIndex + 1;
+        for (var entries = _storage.Entries(from, 1024); entries.Count > 0; entries = _storage.Entries(from, 1024))
+        {
+            for (var i = 0; i < entries.Count; i++)
+            {
+                if (entries[i].Data.StartsWith("CF ", StringComparison.Ordinal)) _configs.Add((from + i, entries[i].Data));
+            }
+
+            from += entries.Count;
+        }
+
+        Refresh();
+    }
+
+    /// <summary>Brings the peers, and on a leader its followers, in line with the configuration.</summary>
+    private void Refresh()
+    {
+        _peers = [.. Members.Where(m => m != Id)];
+        _learners.RemoveAll(l => _peers.Contains(l, StringComparer.Ordinal));
+        if (Role != RaftRole.Leader) return;
+        var next = _storage.LastIndex + 1;
+        var heard = _followers.Count == 0 ? 0 : _followers.Values.Max(p => p.HeardMs);
+        var wanted = _peers.Concat(_learners).ToList();
+        foreach (var gone in _followers.Keys.Except(wanted, StringComparer.Ordinal).ToList()) _followers.Remove(gone);
+        foreach (var added in wanted.Where(w => !_followers.ContainsKey(w))) _followers[added] = new Peer { Next = next, HeardMs = heard };
+    }
+
+    /// <summary>Leader: starts filling a node that is not a voter yet.</summary>
+    public List<(string To, RaftMessage Message)> AddLearner(string id)
+    {
+        if (Role == RaftRole.Leader && id != Id && !_peers.Contains(id, StringComparer.Ordinal))
+        {
+            if (!_learners.Contains(id, StringComparer.Ordinal))
+            {
+                _learners.Add(id);
+                Refresh();
+            }
+
+            SendTo(id);
+        }
+
+        return Drain();
+    }
+
+    public void RemoveLearner(string id)
+    {
+        _learners.Remove(id);
+        Refresh();
+    }
+
+    /// <summary>Leader: how far a voter or learner has the log.</summary>
+    public long? Matched(string id) => _followers.TryGetValue(id, out var peer) ? peer.Matched : null;
+
+    /// <summary>
+    /// Changes the voters: <paramref name="data"/> is a configuration entry that adds or removes one node. Returns its
+    /// index, or null when this node is not the leader or an earlier change is not committed yet.
+    /// </summary>
+    public long? ProposeConfig(string data, out List<(string To, RaftMessage Message)> messages)
+    {
+        messages = [];
+        if (Role != RaftRole.Leader || ConfigMembers(data) is not { Count: > 0 } wanted) return null;
+        var old = Members;
+        var changed = wanted.Except(old, StringComparer.Ordinal).Count() + old.Except(wanted, StringComparer.Ordinal).Count();
+        var settled = (_configs.Count == 0 || _configs[^1].Index <= CommitIndex) && _storage.TermAt(CommitIndex) == _storage.Term;
+        return changed == 1 && settled ? ProposeBatch([data], out messages)?.Index : null;
+    }
+
+    /// <summary>Leader: hands over to a voter that has the whole log. Nothing happens otherwise.</summary>
+    public List<(string To, RaftMessage Message)> TransferLeadership(string id) =>
+        Role == RaftRole.Leader && _peers.Contains(id, StringComparer.Ordinal) && Matched(id) == _storage.LastIndex
+            ? [(id, new TimeoutNow(_storage.Term))]
+            : [];
+
+    /// <summary>A vote of a term at least as new as this node's: given to the first candidate whose log is not behind.</summary>
+    private void CastVote(string from, long term, long lastIndex, long lastTerm, long nowMs)
+    {
+        if (term > _storage.Term) StepDown(term);
+        var mine = (_storage.TermAt(_storage.LastIndex), _storage.LastIndex);
+        var granted = term == _storage.Term
+            && (_storage.VotedFor is null || _storage.VotedFor == from)
+            && (lastTerm, lastIndex).CompareTo(mine) >= 0;
+        if (granted)
+        {
+            _storage.SetState(term, from);
+            ResetElection(nowMs);
+        }
+
+        _out.Add((from, new Vote(_storage.Term, granted)));
+    }
+
+    private void AppendEntries(IReadOnlyList<RaftEntry> entries)
+    {
+        var first = _storage.LastIndex + 1;
+        _storage.Append(entries);
+        var before = _configs.Count;
+        for (var i = 0; i < entries.Count; i++)
+        {
+            if (entries[i].Data.StartsWith("CF ", StringComparison.Ordinal)) _configs.Add((first + i, entries[i].Data));
+        }
+
+        if (_configs.Count != before) Refresh();
+    }
 
     private void ResetElection(long nowMs) =>
         _electionAt = nowMs + _random.NextInt64(_timing.ElectionMinMs, _timing.ElectionMaxMs + 1);
@@ -155,7 +324,7 @@ public sealed class RaftNode
         if (Role == RaftRole.Leader)
         {
             // A leader that no longer reaches a majority stops acting as one.
-            if (1 + _followers.Values.Count(p => nowMs - p.HeardMs < _timing.ElectionMaxMs) < Majority)
+            if (VotersWhere(p => nowMs - p.HeardMs < _timing.ElectionMaxMs) < Majority)
             {
                 Role = RaftRole.Follower;
                 Leader = null;
@@ -168,7 +337,7 @@ public sealed class RaftNode
                 Replicate();
             }
         }
-        else if (nowMs >= _electionAt)
+        else if (nowMs >= _electionAt && IsMember)
         {
             Role = RaftRole.Candidate;
             Leader = null;
@@ -208,6 +377,7 @@ public sealed class RaftNode
         Leader = Id;
         var next = _storage.LastIndex + 1;
         _followers.Clear();
+        _learners.Clear();
         foreach (var peer in _peers) _followers[peer] = new Peer { Next = next, HeardMs = nowMs };
         _heartbeatAt = nowMs + _timing.HeartbeatMs;
         // Entries of earlier terms are committed only together with one of this term.
@@ -218,7 +388,7 @@ public sealed class RaftNode
 
     private void Replicate()
     {
-        foreach (var peer in _peers) SendTo(peer);
+        foreach (var peer in _peers.Concat(_learners).ToList()) SendTo(peer);
     }
 
     private void SendTo(string id)
@@ -245,9 +415,16 @@ public sealed class RaftNode
     {
         for (var index = _storage.LastIndex; index > CommitIndex && _storage.TermAt(index) == _storage.Term; index--)
         {
-            if (1 + _followers.Values.Count(p => p.Matched >= index) >= Majority)
+            if (VotersWhere(p => p.Matched >= index) >= Majority)
             {
                 CommitIndex = index;
+                // A leader that removed itself leaves once the others have that.
+                if (!IsMember && (_configs.Count == 0 || _configs[^1].Index <= index))
+                {
+                    Role = RaftRole.Follower;
+                    Leader = null;
+                }
+
                 return;
             }
         }
@@ -273,7 +450,7 @@ public sealed class RaftNode
 
         var term = _storage.Term;
         var first = _storage.LastIndex + 1;
-        _storage.Append([.. data.Select(d => new RaftEntry(term, d))]);
+        AppendEntries([.. data.Select(d => new RaftEntry(term, d))]);
         AdvanceCommit();
         Replicate();
         messages = Drain();
@@ -300,7 +477,8 @@ public sealed class RaftNode
 
     public List<(string To, RaftMessage Message)> Receive(string from, RaftMessage message, long nowMs)
     {
-        if (!_peers.Contains(from, StringComparer.Ordinal)) return [];
+        // Messages of nodes this one does not know yet are heard: a new leader may be one of them.
+        var voter = _peers.Contains(from, StringComparer.Ordinal);
         switch (message)
         {
             case RequestVote request:
@@ -316,27 +494,43 @@ public sealed class RaftNode
                     break;
                 }
 
-                if (request.Term > _storage.Term) StepDown(request.Term);
-                var mine = (_storage.TermAt(_storage.LastIndex), _storage.LastIndex);
-                var granted = request.Term == _storage.Term
-                    && (_storage.VotedFor is null || _storage.VotedFor == from)
-                    && (request.LastTerm, request.LastIndex).CompareTo(mine) >= 0;
-                if (granted)
-                {
-                    _storage.SetState(request.Term, from);
-                    ResetElection(nowMs);
-                }
-
-                _out.Add((from, new Vote(_storage.Term, granted)));
+                CastVote(from, request.Term, request.LastIndex, request.LastTerm, nowMs);
                 break;
             }
+
+            case TransferVote request:
+                CastVote(from, request.Term, request.LastIndex, request.LastTerm, nowMs);
+                break;
+
+            case TimeoutNow now:
+                if (now.Term == _storage.Term && Role != RaftRole.Leader && IsMember)
+                {
+                    Role = RaftRole.Candidate;
+                    Leader = null;
+                    _preVoting = false;
+                    _storage.SetState(now.Term + 1, Id);
+                    _votes.Clear();
+                    _votes.Add(Id);
+                    ResetElection(nowMs);
+                    if (_votes.Count >= Majority)
+                    {
+                        Lead(nowMs);
+                    }
+                    else
+                    {
+                        var request = new TransferVote(now.Term + 1, _storage.LastIndex, _storage.TermAt(_storage.LastIndex));
+                        _out.AddRange(_peers.Select(p => (p, (RaftMessage)request)));
+                    }
+                }
+
+                break;
 
             case Vote { Pre: true } vote:
                 if (!vote.Granted && vote.Term > _storage.Term)
                 {
                     StepDown(vote.Term);
                 }
-                else if (vote.Granted && Role == RaftRole.Candidate && _preVoting && vote.Term == _storage.Term + 1)
+                else if (vote.Granted && voter && Role == RaftRole.Candidate && _preVoting && vote.Term == _storage.Term + 1)
                 {
                     _votes.Add(from);
                     if (_votes.Count >= Majority) Elect(nowMs);
@@ -349,7 +543,7 @@ public sealed class RaftNode
                 {
                     StepDown(vote.Term);
                 }
-                else if (Role == RaftRole.Candidate && !_preVoting && vote.Term == _storage.Term && vote.Granted)
+                else if (Role == RaftRole.Candidate && !_preVoting && vote.Term == _storage.Term && vote.Granted && voter)
                 {
                     _votes.Add(from);
                     if (_votes.Count >= Majority) Lead(nowMs);
@@ -433,11 +627,13 @@ public sealed class RaftNode
             if (_storage.TermAt(index) != append.Entries[next].Term)
             {
                 _storage.TruncateFrom(index);
+                _configs.RemoveAll(c => c.Index >= index);
+                Refresh();
                 break;
             }
         }
 
-        if (next < append.Entries.Count) _storage.Append([.. append.Entries.Skip(next)]);
+        if (next < append.Entries.Count) AppendEntries([.. append.Entries.Skip(next)]);
         var matched = append.PrevIndex + append.Entries.Count;
         CommitIndex = Math.Max(CommitIndex, Math.Min(append.Commit, matched));
         _out.Add((from, new Appended(append.Term, true, matched)));
@@ -476,6 +672,8 @@ public sealed class RaftNode
         }
         else
         {
+            // Less than it had before: it lost its disk. Lowering this only delays commits.
+            peer.Matched = Math.Min(peer.Matched, reply.Index);
             peer.Next = Math.Max(Math.Min(reply.Index + 1, peer.Next - 1), peer.Matched + 1);
             SendTo(from);
         }
@@ -511,6 +709,10 @@ public static class RaftWire
                 return chunk.ToString();
             case Snapshotted s:
                 return string.Create(inv, $"s {s.Term} {s.Index} {(s.Have.Length == 0 ? "-" : s.Have)}\n");
+            case TimeoutNow n:
+                return string.Create(inv, $"N {n.Term}\n");
+            case TransferVote t:
+                return string.Create(inv, $"T {t.Term} {t.LastIndex} {t.LastTerm}\n");
             default:
                 throw new ArgumentException("Unknown message.", nameof(message));
         }
@@ -529,6 +731,10 @@ public static class RaftWire
                 return new RequestVote(Number(1), Number(2), Number(3), words[0] == "P");
             case ["v" or "p", _, _]:
                 return new Vote(Number(1), Number(2) == 1, words[0] == "p");
+            case ["N", _]:
+                return new TimeoutNow(Number(1));
+            case ["T", _, _, _]:
+                return new TransferVote(Number(1), Number(2), Number(3));
             case ["a", _, _, _]:
                 return new Appended(Number(1), Number(2) == 1, Number(3));
             case ["s", _, _, _]:

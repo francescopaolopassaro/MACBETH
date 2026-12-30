@@ -55,6 +55,11 @@ internal sealed class MqttSessionState : IDisposable
 
     public bool Persistent => _path is not null;
 
+    /// <summary>When the client of a kept session went away (Unix milliseconds); null while it is connected.</summary>
+    public long? OfflineSinceMs { get; private set; }
+
+    private static long Now() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
     public static MqttSessionState Temporary(string clientId, string? user, int maxPending) => new(null, clientId, user, maxPending);
 
     public static MqttSessionState Create(string directory, string clientId, string? user, int maxPending)
@@ -131,8 +136,15 @@ internal sealed class MqttSessionState : IDisposable
                 case "J" when f.Length == 2:
                     state._inbound.Remove(ushort.Parse(f[1], CultureInfo.InvariantCulture));
                     break;
+                case "O" when f.Length == 2:
+                    var since = long.Parse(f[1], CultureInfo.InvariantCulture);
+                    state.OfflineSinceMs = since > 0 ? since : null;
+                    break;
             }
         }
+
+        // Connected when the server stopped: away from now.
+        state.OfflineSinceMs ??= Now();
 
         state.Rewrite();
         return state;
@@ -171,6 +183,11 @@ internal sealed class MqttSessionState : IDisposable
             text.Append($"I {id}\n");
         }
 
+        if (OfflineSinceMs is { } away)
+        {
+            text.Append($"O {away}\n");
+        }
+
         _journal?.Dispose();
         var temporary = _path + ".tmp";
         using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write))
@@ -206,6 +223,11 @@ internal sealed class MqttSessionState : IDisposable
         {
             _owner = owner;
             _send = send;
+            if (OfflineSinceMs is not null)
+            {
+                OfflineSinceMs = null;
+                Note("O 0\n", durable: true);
+            }
             foreach (var m in _pending)
             {
                 m.Sent = false;
@@ -223,6 +245,8 @@ internal sealed class MqttSessionState : IDisposable
             {
                 _owner = null;
                 _send = null;
+                OfflineSinceMs = Now();
+                Note($"O {OfflineSinceMs}\n", durable: true);
             }
         }
     }

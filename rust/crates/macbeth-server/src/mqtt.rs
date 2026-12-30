@@ -282,6 +282,8 @@ pub struct Broker {
     acl: Acl,
     /// Retained messages: last payload per topic. An empty payload clears the topic.
     retained: Mutex<HashMap<String, Vec<u8>>>,
+    /// Lines in the retained file; its lock orders the writers.
+    retained_lines: Mutex<usize>,
     /// Persistent sessions by client id. Written to the sessions file on every change, so they survive a restart.
     sessions: Mutex<HashMap<String, Session>>,
     /// Lines appended to the sessions file since it was last rewritten whole.
@@ -299,6 +301,8 @@ struct Session {
     subs: Vec<(String, u8)>,
     pending: std::collections::VecDeque<(String, Vec<u8>, u8)>,
     online: bool,
+    /// When the client went away, in Unix milliseconds; 0 while it is connected.
+    offline_since: u64,
     /// Sent with QoS 1 or 2 and not acknowledged yet: sent again at the next connection (MQTT 3.1.1, 4.4).
     inflight: Vec<InFlight>,
 }
@@ -399,6 +403,7 @@ impl Broker {
             users,
             tls,
             acl,
+            retained_lines: Mutex::new(retained.len()),
             retained: Mutex::new(retained),
             sessions: Mutex::new(load_sessions(&state.sessions_file)),
             live: Mutex::new(HashMap::new()),
@@ -418,13 +423,27 @@ impl Broker {
             }
         }
         let path = &self.state.retained_file;
-        if !path.as_os_str().is_empty() {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        // One writer at a time, writing what the map holds now: the file ends like the map.
+        let mut lines = self.retained_lines.lock().unwrap();
+        let (line, live) = {
+            let map = self.retained.lock().unwrap();
+            (retained_line(topic, map.get(topic).map_or(&[][..], Vec::as_slice)), map.len())
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if *lines >= 2 * live + 1000 {
+            let map = self.retained.lock().unwrap().clone();
+            write_retained(path, &map)?;
+            *lines = map.len();
+        } else {
             let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-            writeln!(f, "{topic}\t{}", if payload.is_empty() { String::new() } else { crate::b64_encode(payload) })?;
+            f.write_all(line.as_bytes())?;
             f.sync_all()?;
+            *lines += 1;
         }
         Ok(())
     }
@@ -524,6 +543,7 @@ impl Broker {
             subs.retain(|s| !Arc::ptr_eq(&s.conn, &old));
             let _ = old.socket.shutdown(std::net::Shutdown::Both);
         }
+        self.expire_sessions();
         let mut sessions = self.sessions.lock().unwrap();
         if conn.clean_session {
             if sessions.remove(&conn.id).is_some() {
@@ -541,6 +561,7 @@ impl Broker {
         let session = sessions.entry(conn.id.clone()).or_default();
         session.user = conn.user.clone();
         session.online = true;
+        session.offline_since = 0;
         for (filter, qos) in &session.subs {
             subs.push(Subscription { conn: Arc::clone(conn), filter: filter.clone(), qos: *qos });
         }
@@ -553,7 +574,9 @@ impl Broker {
         for (topic, payload, qos) in queued {
             send.push(session.track(conn, &topic, &payload, qos).packet(false));
         }
-        if changed {
+        if present && !changed {
+            self.note_presence(&sessions, &conn.id, 0);
+        } else {
             self.save_sessions_quietly(&sessions);
         }
         (present, send)
@@ -615,6 +638,31 @@ impl Broker {
         } else if let Some(session) = sessions.get_mut(&conn.id) {
             session.subs = mine;
             session.online = false;
+            session.offline_since = crate::now_ms();
+            let since = session.offline_since;
+            self.note_presence(&sessions, &conn.id, since);
+        }
+    }
+
+    fn note_presence(&self, sessions: &HashMap<String, Session>, client: &str, since: u64) {
+        let line = format!("O {} {since}\n", crate::b64_encode(client.as_bytes()));
+        if let Err(e) = self.append_session_lines(sessions, &line, true) {
+            eprintln!("could not save MQTT sessions: {e}");
+        }
+    }
+
+    /// Forgets the kept sessions whose client has been away longer than the expiry, when one is set.
+    fn expire_sessions(&self) {
+        let expiry = self.state.session_expiry_ms;
+        if expiry == 0 {
+            return;
+        }
+        let now = crate::now_ms();
+        let mut sessions = self.sessions.lock().unwrap();
+        let before = sessions.len();
+        sessions.retain(|_, s| s.online || now.saturating_sub(s.offline_since) <= expiry);
+        if sessions.len() != before {
+            self.save_sessions_quietly(&sessions);
         }
     }
 
@@ -832,19 +880,39 @@ fn handle(broker: &Broker, conn: &Arc<Conn>, p: Packet) -> io::Result<bool> {
     }
 }
 
-/// Reads the retained-message file: the last line for each topic wins, and an empty payload clears the topic.
+/// Reads the retained-message file: the last line for each topic wins, and an empty payload clears the topic. A line
+/// cut short by a stop is dropped, and the file is rewritten with one line for each topic.
 fn load_retained(path: &std::path::Path) -> HashMap<String, Vec<u8>> {
     let mut map = HashMap::new();
     let Ok(text) = std::fs::read_to_string(path) else { return map };
-    for line in text.lines() {
-        let Some((topic, encoded)) = line.split_once('\t') else { continue };
+    for line in text.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')) {
+        let Some((topic, encoded)) = line.trim_end_matches('\r').split_once('\t') else { continue };
         if encoded.is_empty() {
             map.remove(topic);
         } else if let Some(payload) = crate::b64_decode(encoded) {
             map.insert(topic.to_string(), payload);
         }
     }
+    if let Err(e) = write_retained(path, &map) {
+        eprintln!("mqtt: cannot rewrite the retained messages: {e}");
+    }
     map
+}
+
+fn retained_line(topic: &str, payload: &[u8]) -> String {
+    format!("{topic}\t{}\n", if payload.is_empty() { String::new() } else { crate::b64_encode(payload) })
+}
+
+fn write_retained(path: &std::path::Path, map: &HashMap<String, Vec<u8>>) -> io::Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let mut file = std::fs::File::create(&temporary)?;
+    for (topic, payload) in map {
+        file.write_all(retained_line(topic, payload).as_bytes())?;
+    }
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, path)
 }
 
 /// Session file format, one record per line, text fields in base64:
@@ -860,6 +928,7 @@ fn encode_sessions(sessions: &HashMap<String, Session>) -> String {
     for (client, session) in sessions {
         out.push_str(&format!("C {}\n", crate::b64_encode(client.as_bytes())));
         out.push_str(&format!("U {}\n", crate::b64_encode(session.user.as_bytes())));
+        out.push_str(&format!("O {} {}\n", crate::b64_encode(client.as_bytes()), session.offline_since));
         for (filter, qos) in &session.subs {
             out.push_str(&format!("S {qos} {}\n", crate::b64_encode(filter.as_bytes())));
         }
@@ -911,6 +980,13 @@ fn load_sessions(path: &std::path::Path) -> HashMap<String, Session> {
                     }
                 }
             }
+            ["O", client, since] => {
+                if let (Some(client), Ok(since)) = (text_of(client), since.parse()) {
+                    if let Some(session) = sessions.get_mut(&client) {
+                        session.offline_since = since;
+                    }
+                }
+            }
             [kind @ ("R" | "D"), client, id] => {
                 if let (Some(client), Ok(id)) = (text_of(client), id.parse::<u16>()) {
                     if let Some(session) = sessions.get_mut(&client) {
@@ -927,6 +1003,9 @@ fn load_sessions(path: &std::path::Path) -> HashMap<String, Session> {
             _ => {}
         }
     }
+    // Connected when the server stopped: away from now.
+    let now = crate::now_ms();
+    sessions.values_mut().filter(|s| s.offline_since == 0).for_each(|s| s.offline_since = now);
     sessions
 }
 
@@ -1053,6 +1132,18 @@ pub fn serve(listener: TcpListener, state: Arc<State>, users: Option<HashMap<Str
             }
         }
     });
+    let expiry = broker.state.session_expiry_ms;
+    if expiry > 0 {
+        let weak = Arc::downgrade(&broker);
+        let pause = std::time::Duration::from_millis((expiry / 4).clamp(100, 60_000));
+        thread::spawn(move || {
+            while let Some(broker) = weak.upgrade() {
+                broker.expire_sessions();
+                drop(broker);
+                thread::sleep(pause);
+            }
+        });
+    }
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
         // Over the limit the new connection is dropped at once; existing clients are not affected.
@@ -1280,6 +1371,18 @@ mod tests {
     }
 
     #[test]
+    fn the_retained_journal_does_not_grow_with_every_update_and_a_torn_line_is_dropped() {
+        let path = std::env::temp_dir().join(format!("macbeth-retained-journal-{}", std::process::id()));
+        std::fs::write(&path, "a\tb25l\nb\tdHdv\na\tdHdv\nc\tb2").unwrap();
+        let map = load_retained(&path);
+        assert_eq!(map.len(), 2);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "rewritten with one line for each topic: {text:?}");
+        assert!(text.ends_with('\n'));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn retained_messages_reach_later_subscribers_clear_and_survive_restart() {
         let dir = std::env::temp_dir().join(format!("macbeth-retained-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1473,6 +1576,42 @@ mod tests {
         // A clean-session reconnect starts from nothing.
         let (_clean, clean_ack) = open_with_clean(addr, "sess-a", true);
         assert_eq!(clean_ack, vec![0, 0], "clean session is never present");
+    }
+
+    #[test]
+    fn a_session_whose_client_stays_away_expires_also_across_a_restart() {
+        let dir = std::env::temp_dir().join(format!("macbeth-expiry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let start = || {
+            let st = State::new(Log::open(dir.join("data"), DEFAULT_SEGMENT_BYTES).unwrap(), Groups::open(dir.join("g")).unwrap());
+            let mut st = st.with_sessions_file(dir.join("data.sessions"));
+            st.session_expiry_ms = 1000;
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            thread::spawn(move || serve(listener, Arc::new(st), None, None, None));
+            addr
+        };
+        let present = |addr, id: &str| {
+            let (mut client, ack) = open_with_clean(addr, id, false);
+            client.write_all(&packet(0xE0, &[])).unwrap(); // DISCONNECT
+            ack[0]
+        };
+        let pause = |ms| thread::sleep(std::time::Duration::from_millis(ms));
+
+        let first = start();
+        let (_connected, _) = open_with_clean(first, "stays", false);
+        assert_eq!(present(first, "away"), 0);
+        pause(100);
+        assert_eq!(present(first, "away"), 1);
+        pause(1500);
+        let saved = std::fs::read_to_string(dir.join("data.sessions")).unwrap();
+        assert_eq!(saved.lines().filter(|l| l.starts_with("C ")).count(), 1, "only the connected one is left: {saved}");
+        assert_eq!(present(first, "away"), 0);
+
+        // The time away goes on while the server is stopped.
+        pause(1200);
+        assert_eq!(present(start(), "away"), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

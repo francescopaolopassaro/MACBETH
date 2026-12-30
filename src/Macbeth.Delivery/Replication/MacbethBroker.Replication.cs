@@ -164,6 +164,9 @@ public sealed partial class MacbethBroker
 
             case "TX":
                 return ApplyTransaction(f);
+
+            case "LT":
+                return ApplyTrim(f);
             case "NS":
             {
                 var a = JsonSerializer.Deserialize<string?[]>(Convert.FromBase64String(f[2]))!;

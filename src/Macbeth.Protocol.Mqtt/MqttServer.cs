@@ -40,6 +40,12 @@ public sealed record MqttServerOptions
     /// <summary>Largest number of kept sessions (clean session off).</summary>
     public int MaxPersistentSessions { get; init; } = 10_000;
 
+    /// <summary>
+    /// A kept session whose client stays away this long is forgotten with its queued messages. Null keeps it until the
+    /// client comes back, as MQTT 3.1.1 says.
+    /// </summary>
+    public TimeSpan? SessionExpiry { get; init; }
+
     /// <summary>Where kept sessions are stored. Null uses the folder <c>mqtt-sessions</c> of the broker data.</summary>
     public string? SessionDirectory { get; init; }
 
@@ -116,6 +122,11 @@ public sealed class MqttServer : IAsyncDisposable
         _broker.MessagePublished += OnMessagePublished;
         _cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        if (_options.SessionExpiry is { } expiry)
+        {
+            _ = Task.Run(() => ExpireLoopAsync(expiry, _cts.Token));
+        }
+
         return Task.CompletedTask;
     }
 
@@ -171,6 +182,33 @@ public sealed class MqttServer : IAsyncDisposable
         _cts?.Dispose();
     }
 
+    private bool Expired(MqttSessionState state) =>
+        _options.SessionExpiry is { } expiry && state.OfflineSinceMs is { } since
+        && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - since > (long)expiry.TotalMilliseconds;
+
+    private async Task ExpireLoopAsync(TimeSpan expiry, CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(Math.Clamp(expiry.TotalMilliseconds / 4, 100, 60_000)));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+            {
+                lock (_keptGate)
+                {
+                    foreach (var (id, state) in _kept.Where(k => Expired(k.Value)).ToList())
+                    {
+                        state.Delete();
+                        _kept.Remove(id);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // stopping
+        }
+    }
+
     private string SessionDirectory => _options.SessionDirectory ?? Path.Combine(_broker.DataDirectory, "mqtt-sessions");
 
     /// <summary>The delivery state for an accepted CONNECT, and whether a kept session was found.</summary>
@@ -180,7 +218,7 @@ public sealed class MqttServer : IAsyncDisposable
         {
             if (_kept.TryGetValue(clientId, out var kept))
             {
-                if (!cleanSession && string.Equals(kept.User, user, StringComparison.Ordinal))
+                if (!cleanSession && !Expired(kept) && string.Equals(kept.User, user, StringComparison.Ordinal))
                 {
                     return (kept, true);
                 }

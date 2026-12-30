@@ -36,6 +36,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long a command waits for the majority.
+/// How long adding a node waits for it to catch up.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest line a peer may send.
 const MAX_LINE: u64 = 4 * 1024 * 1024;
@@ -84,6 +86,33 @@ pub struct Config {
     pub tls: Option<Tls>,
     /// Entries applied between two snapshots.
     pub snapshot_every: u64,
+    /// This node is being added to a running cluster: it has no vote until the leader admits it.
+    pub join: bool,
+}
+
+/// How this node reaches another.
+struct Link {
+    address: String,
+    sender: SyncSender<Message>,
+}
+
+struct Dialer {
+    hello: String,
+    tls: Option<Arc<Tls>>,
+}
+
+impl Dialer {
+    fn link(&self, address: &str) -> Link {
+        let (sender, receiver) = sync_channel(64);
+        let (hello, to, tls) = (self.hello.clone(), address.to_string(), self.tls.clone());
+        thread::spawn(move || send_loop(&to, &hello, tls.as_deref(), &receiver));
+        Link { address: address.to_string(), sender }
+    }
+
+    /// Without TLS the cluster stays on this machine.
+    fn may_reach(&self, address: &str) -> bool {
+        self.tls.is_some() || address.to_socket_addrs().is_ok_and(|mut a| a.all(|a| a.ip().is_loopback()))
+    }
 }
 
 #[derive(Debug)]
@@ -109,7 +138,7 @@ struct Inner {
     raft: Raft<FileStorage>,
     /// Commands waiting for their entry: index -> (term, where the reply goes).
     waiting: HashMap<u64, (u64, SyncSender<Option<String>>)>,
-    peers: HashMap<String, SyncSender<Message>>,
+    peers: HashMap<String, Link>,
     /// Peers that said they are not this implementation.
     foreign: HashSet<String>,
     /// Entries up to here were applied by an earlier run: their messages were delivered then.
@@ -128,6 +157,7 @@ struct Inner {
     read_ahead: HashMap<String, snapshot::ReadAhead>,
     /// The snapshot being taken in from the leader.
     installing: Option<snapshot::Install>,
+    trimmed: bool,
 }
 
 pub struct Cluster {
@@ -136,6 +166,7 @@ pub struct Cluster {
     pending: Mutex<Vec<(String, SyncSender<Option<String>>)>>,
     state: Weak<State>,
     started: Instant,
+    dialer: Dialer,
 }
 
 pub(crate) fn key_field(key: Option<&str>) -> String {
@@ -249,17 +280,17 @@ impl Cluster {
         let marker = dir.join("raft.applied");
         let delivered = std::fs::read_to_string(&marker).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0).max(meta.index);
         let mut raft = Raft::new(&config.id, &peers, storage, Timing::default(), seed, 0);
+        if config.join {
+            raft.join();
+        }
+        if let Some((_, lines)) = &saved {
+            raft.set_base_config(configuration(lines));
+        }
         raft.restore_applied(meta.index);
         raft.restore_commit(delivered);
         let tls = config.tls.map(Arc::new);
-        let mut senders = HashMap::new();
-        for (id, address) in &config.peers {
-            let (sender, receiver) = sync_channel(64);
-            senders.insert(id.clone(), sender);
-            let hello = format!("HELLO {} {} rust\n", config.id, config.token);
-            let (address, tls) = (address.clone(), tls.clone());
-            thread::spawn(move || send_loop(&address, &hello, tls.as_deref(), &receiver));
-        }
+        let dialer = Dialer { hello: format!("HELLO {} {} rust\n", config.id, config.token), tls: tls.clone() };
+        let senders = config.peers.iter().map(|(id, address)| (id.clone(), dialer.link(address))).collect();
         let cluster = Arc::new(Cluster {
             inner: Mutex::new(Inner {
                 raft,
@@ -277,15 +308,21 @@ impl Cluster {
                 sending: None,
                 read_ahead: HashMap::new(),
                 installing: None,
+                trimmed: false,
             }),
             pending: Mutex::new(Vec::new()),
             state: Arc::downgrade(state),
             started,
+            dialer,
         });
         if state.cluster.set(Arc::clone(&cluster)).is_err() {
             return refuse("this server is already in a cluster");
         }
-        cluster.apply(&mut cluster.inner.lock().unwrap())?;
+        {
+            let mut inner = cluster.inner.lock().unwrap();
+            cluster.learn_addresses(&mut inner);
+            cluster.apply(&mut inner)?;
+        }
 
         let ticking = Arc::downgrade(&cluster);
         thread::spawn(move || {
@@ -299,9 +336,9 @@ impl Cluster {
         let token = config.token;
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (cluster, token, tls, peers) = (accepting.clone(), token.clone(), tls.clone(), peers.clone());
+                let (cluster, token, tls) = (accepting.clone(), token.clone(), tls.clone());
                 thread::spawn(move || {
-                    let _ = receive_loop(stream, &token, tls.as_deref(), &peers, &cluster);
+                    let _ = receive_loop(stream, &token, tls.as_deref(), &cluster);
                 });
             }
         });
@@ -321,6 +358,7 @@ impl Cluster {
                 if let Err(e) = self.take_chunk(&mut inner, &mut out) {
                     stop(&e);
                 }
+                self.learn_addresses(&mut inner);
                 self.send(&mut inner, out);
             }
             Err(e) => eprintln!("cluster: {e}"),
@@ -346,6 +384,7 @@ impl Cluster {
             let reply = if entry.data.is_empty() {
                 None
             } else {
+                inner.trimmed |= entry.data.starts_with("LT "); // a snapshot follows, so that the files can go
                 Some(apply_entry(&state, &entry.data, index > inner.delivered)?)
             };
             if let Some((term, waiter)) = inner.waiting.remove(&index) {
@@ -361,10 +400,12 @@ impl Cluster {
         let applied = inner.raft.applied_index();
         let since = applied.saturating_sub(inner.snapshot.index);
         let large = inner.raft.storage.size_bytes() > LOG_BYTES;
-        if since == 0 || (since < inner.snapshot_every && !(large && since >= 16)) {
+        if since == 0 || (since < inner.snapshot_every && !(large && since >= 16) && !inner.trimmed) {
             return Ok(());
         }
-        let lines = snapshot::export(state)?;
+        let mut lines = snapshot::export(state)?;
+        let config = inner.raft.config_at(applied).map(str::to_owned);
+        lines.extend(config.iter().map(|c| format!("MB {}", &c[3..])));
         snapshot::sync_logs(state, inner.snapshot.main, &inner.partitions_at)?;
         let meta = snapshot::Meta { index: applied, term: inner.raft.storage.term_at(applied), main: state.log.lock().unwrap().next_offset() };
         snapshot::write(&inner.dir, meta, &lines)?;
@@ -372,6 +413,9 @@ impl Cluster {
         inner.snapshot = meta;
         inner.sending = None;
         inner.read_ahead.clear();
+        inner.trimmed = false;
+        inner.raft.set_base_config(config);
+        state.reclaim()?; // no restart can need what is before the starts saved just now
         // Some entries stay, so that a follower a little behind gets them and not the whole state.
         let keep = (inner.snapshot_every / 4).min(1000);
         inner.raft.storage.compact(applied.saturating_sub(keep))?;
@@ -379,6 +423,103 @@ impl Cluster {
             inner.raft.storage.compact(applied)?;
         }
         Ok(())
+    }
+
+    /// Connects to the nodes a configuration names and this one does not reach yet.
+    fn learn_addresses(&self, inner: &mut Inner) {
+        let Some(config) = inner.raft.config() else { return };
+        let named: Vec<(String, String)> = config.split(' ').skip(2).filter_map(|p| p.split_once('=')).map(|(i, a)| (i.to_string(), a.to_string())).collect();
+        for (id, address) in named {
+            if id != inner.raft.id() && inner.peers.get(&id).is_none_or(|link| link.address != address) && self.dialer.may_reach(&address) {
+                let link = self.dialer.link(&address);
+                inner.peers.insert(id, link);
+            }
+        }
+    }
+
+    /// The voters, sorted.
+    pub fn members(&self) -> Vec<String> {
+        self.inner.lock().unwrap().raft.members()
+    }
+
+    /// Adds a voter: fills the new node first, so that the cluster does not wait for it. Call on the leader.
+    pub fn add_node(&self, id: &str, address: &str) -> Result<(), PublishError> {
+        let refuse = |text: &str| Err(PublishError::Io(io::Error::new(io::ErrorKind::InvalidInput, text.to_string())));
+        if !is_node_name(id) || address.contains(char::is_whitespace) || !address.contains(':') {
+            return refuse("a node name and its host:port are needed");
+        }
+        if !self.dialer.may_reach(address) {
+            return refuse("cluster traffic off this machine needs TLS");
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.raft.role() != Role::Leader {
+                drop(inner);
+                return Err(self.not_leader());
+            }
+            if inner.raft.members().iter().any(|m| m == id) {
+                return refuse("that node is already a member");
+            }
+            let link = self.dialer.link(address);
+            inner.peers.insert(id.to_string(), link);
+            let out = inner.raft.add_learner(id).map_err(PublishError::Io)?;
+            self.send(&mut inner, out);
+        }
+        let result = self.change(id, Some(address), JOIN_TIMEOUT);
+        if result.is_err() {
+            self.inner.lock().unwrap().raft.remove_learner(id);
+        }
+        result
+    }
+
+    /// Removes a voter, the leader itself included. Call on the leader.
+    pub fn remove_node(&self, id: &str) -> Result<(), PublishError> {
+        let members = self.members();
+        if !members.iter().any(|m| m == id) || members.len() < 2 {
+            return Err(PublishError::Io(io::Error::new(io::ErrorKind::InvalidInput, "not a member, or the only one")));
+        }
+        self.change(id, None, COMMIT_TIMEOUT)
+    }
+
+    /// Proposes the configuration with the node added (at `address`, once it has caught up) or removed, and waits
+    /// until it is committed.
+    fn change(&self, id: &str, address: Option<&str>, timeout: Duration) -> Result<(), PublishError> {
+        let until = Instant::now() + timeout;
+        let mut proposed: Option<(u64, u64)> = None;
+        loop {
+            {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some((index, term)) = proposed {
+                    if inner.raft.commit_index() >= index && inner.raft.storage.term_at(index) == term {
+                        return Ok(());
+                    }
+                    // The entry may have been dropped with a snapshot, which only happens once it is applied.
+                    if inner.raft.storage.base_index() >= index {
+                        return Ok(());
+                    }
+                } else {
+                    if inner.raft.role() != Role::Leader {
+                        drop(inner);
+                        return Err(self.not_leader());
+                    }
+                    let caught_up = address.is_none() || inner.raft.matched(id).is_some_and(|m| m >= inner.raft.commit_index());
+                    if caught_up {
+                        let entry = configuration_entry(&inner.raft, id, address);
+                        let (index, out) = inner.raft.propose_config(&entry).map_err(PublishError::Io)?;
+                        proposed = index.map(|i| (i, inner.raft.storage.term_at(i)));
+                        self.send(&mut inner, out);
+                        if let Err(e) = self.apply(&mut inner) {
+                            stop(&e);
+                        }
+                        continue;
+                    }
+                }
+            }
+            if Instant::now() >= until {
+                return Err(PublishError::Timeout);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Follower: takes in the chunk the last message carried, if it did.
@@ -403,6 +544,8 @@ impl Cluster {
         inner.partitions_at = snapshot::positions(&install.lines)?;
         inner.snapshot = meta;
         inner.sending = None;
+        state.reclaim()?;
+        inner.raft.set_base_config(configuration(&install.lines));
         out.extend(inner.raft.installed(&chunk)?);
         inner.delivered = inner.delivered.max(chunk.index);
         Ok(())
@@ -433,8 +576,8 @@ impl Cluster {
                 }
             }
             // A full queue means the peer is slow or away: the message is dropped, Raft sends it again.
-            if let Some(sender) = inner.peers.get(&to) {
-                let _ = sender.try_send(message);
+            if let Some(link) = inner.peers.get(&to) {
+                let _ = link.sender.try_send(message);
             }
         }
     }
@@ -500,7 +643,9 @@ impl Cluster {
 
     /// True when some node of the cluster is not a Rust server: queues and exchanges would not mean the same on it.
     pub fn is_mixed(&self) -> bool {
-        !self.inner.lock().unwrap().foreign.is_empty()
+        let inner = self.inner.lock().unwrap();
+        let members = inner.raft.members();
+        inner.foreign.iter().any(|f| members.contains(f))
     }
 
     /// Replicates a message and returns its offset once a majority has it.
@@ -533,7 +678,10 @@ fn stop(error: &io::Error) -> ! {
 fn apply_entry(state: &State, data: &str, deliver: bool) -> io::Result<String> {
     let f: Vec<&str> = data.split(' ').collect();
     match f[0] {
+        // A change of the voters: Raft itself acts on it.
+        "CF" => Ok("OK".to_string()),
         "PC" | "PG" | "PP" => partitions::apply(state, &f),
+        "LT" => crate::retention::apply(state, &f),
         "TX" => txn::apply_replicated(state, &f, deliver),
         "RS" => {
             let mut parts = data.splitn(3, ' ').skip(1);
@@ -557,6 +705,27 @@ fn apply_entry(state: &State, data: &str, deliver: bool) -> io::Result<String> {
             Ok(format!("OK {offset}"))
         }
     }
+}
+
+/// The configuration an `MB` line of a snapshot holds.
+fn configuration(lines: &[String]) -> Option<String> {
+    lines.iter().find_map(|l| l.strip_prefix("MB ")).map(|rest| format!("CF {rest}"))
+}
+
+/// `CF <members> [<node>=<address> ...]`: the current configuration with the node added or removed. The addresses
+/// are those of the nodes added since the start.
+fn configuration_entry(raft: &Raft<FileStorage>, id: &str, address: Option<&str>) -> String {
+    let mut members = raft.members();
+    members.retain(|m| m != id);
+    let mut addresses: Vec<String> =
+        raft.config().map_or_else(Vec::new, |c| c.split(' ').skip(2).filter(|p| p.split_once('=').is_some_and(|(i, _)| i != id)).map(str::to_owned).collect());
+    if let Some(address) = address {
+        members.push(id.to_string());
+        members.sort();
+        addresses.push(format!("{id}={address}"));
+    }
+    addresses.insert(0, format!("CF {}", members.join(",")));
+    addresses.join(" ")
 }
 
 fn raft_seed(id: &str) -> u64 {
@@ -607,7 +776,7 @@ fn read_line(reader: &mut impl BufRead) -> io::Result<String> {
     Ok(line)
 }
 
-fn receive_loop(stream: TcpStream, token: &str, tls: Option<&Tls>, peers: &[String], cluster: &Weak<Cluster>) -> io::Result<()> {
+fn receive_loop(stream: TcpStream, token: &str, tls: Option<&Tls>, cluster: &Weak<Cluster>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let timeouts = stream.try_clone()?;
     let stream: Box<dyn Stream> = match tls {
@@ -620,7 +789,8 @@ fn receive_loop(stream: TcpStream, token: &str, tls: Option<&Tls>, peers: &[Stri
     reader.by_ref().take(512).read_line(&mut hello)?;
     let words: Vec<&str> = hello.trim_end().split(' ').collect();
     let ["HELLO", from, sent, implementation] = words[..] else { return Ok(()) };
-    if !equal_ct(sent.as_bytes(), token.as_bytes()) || !peers.iter().any(|p| p == from) {
+    // Any node with the token (and the certificate): members change while the cluster runs.
+    if !equal_ct(sent.as_bytes(), token.as_bytes()) || !is_node_name(from) {
         return Ok(());
     }
     let from = from.to_string();

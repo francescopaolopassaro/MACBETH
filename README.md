@@ -190,8 +190,8 @@ MACBETH/
 │   └── Macbeth.Aspire.Client/      Application extensions: AddMacbethClient(...), health check
 └── tests/
     ├── Macbeth.Storage.Tests/      Log, recovery, CRC, segment roll, persistent index (15 tests passing)
-    ├── Macbeth.Delivery.Tests/     Broker, queues, streams, topic matcher (70 tests passing)
-    └── Macbeth.Integration.Tests/  End-to-end tests: MQTT, HTTP API, login, secrets, platform, SDK, logs, tenant ACL, Rust server interop (85 tests passing, including .NET MQTT client against the Rust MQTT server: plain, auth, ACL, TLS, retained, last will, QoS 2, persistent session)
+    ├── Macbeth.Delivery.Tests/     Broker, queues, streams, topic matcher (78 tests passing)
+    └── Macbeth.Integration.Tests/  End-to-end tests: MQTT, HTTP API, login, secrets, platform, SDK, logs, tenant ACL, Rust server interop (88 tests passing, including .NET MQTT client against the Rust MQTT server: plain, auth, ACL, TLS, retained, last will, QoS 2, persistent session)
 ```
 
 Rule: **dependencies point downward.** `Core` depends on nothing. `Storage.Log` and `State.Redis` depend on `Core`. `Delivery` depends on `Core` and `Storage.Log`. Protocol and ControlPlane depend on `Delivery`. Only `Server` and the samples compose everything.
@@ -218,13 +218,13 @@ Dashboard theme: dark only (decided). The cluster page and the existing KPI widg
 
 Multi-pod logs (done): `GET /api/v1/platform/logs` streams the logs of every pod and container matching a label selector, as server-sent events, and the cluster page has a log panel. Attribution: the behaviour was studied from the MIT-licensed Lens extension `andrea-falco/lens-multi-pod-logs`; the implementation is MACBETH's own. Not yet run against a live cluster.
 
-Rust parity (rule: updated at every step). Tests from the last run: .NET 174 of 174 (storage 15, delivery 70, integration 85, Aspire 4; the Docker one returns without running), Rust 120 of 120 (core 45, log 14, server 55 unit + 6 interop). On both: [a replicated cluster with automatic failover](docs/manual/cluster.html) for messages, queues, exchanges, partitioned topics, consumer offsets and transactions (Raft with snapshots: the replicated log is shortened, and a lagging or empty node gets the state from the leader; .NET and Rust nodes can be mixed for everything except queues and streams), [transactions](docs/manual/transactions.html), MQTT persistent sessions and QoS 2, partitioned topics with sticky consumer groups, idempotent producers and added partitions ([manual](docs/manual/partitions.html)), direct, topic, fanout and headers [exchanges](docs/manual/exchanges.html), long polling, [Prometheus metrics](docs/manual/monitoring.html), group commit ([measurements](docs/manual/performance.html), 32 publishers on one development machine: single node about 9,200 (.NET) and 7,700 (Rust) durable messages per second, three-node cluster about 7,100 and 7,900; Kafka and RabbitMQ have not been measured). `macbeth-server` offers:
+Rust parity (rule: updated at every step). Tests from the last run: .NET 185 of 185 (storage 15, delivery 78, integration 88, Aspire 4; the Docker one returns without running), Rust 129 of 129 (core 49, log 15, server 59 unit + 6 interop). Cluster members can be added and removed while it runs; queues have a TTL, a length limit and a dead-letter topic; retained messages survive a restart; abandoned MQTT sessions can expire. Message logs roll by size and age and keep a maximum of days and/or size, also in a cluster ([settings](docs/manual/storage-log.html)). On both: [a replicated cluster with automatic failover](docs/manual/cluster.html) for messages, queues, exchanges, partitioned topics, consumer offsets and transactions (Raft with snapshots: the replicated log is shortened, and a lagging or empty node gets the state from the leader; .NET and Rust nodes can be mixed for everything except queues and streams), [transactions](docs/manual/transactions.html), MQTT persistent sessions and QoS 2, partitioned topics with sticky consumer groups, idempotent producers and added partitions ([manual](docs/manual/partitions.html)), direct, topic, fanout and headers [exchanges](docs/manual/exchanges.html), long polling, [Prometheus metrics](docs/manual/monitoring.html), group commit ([measurements](docs/manual/performance.html), 32 publishers on one development machine: single node about 9,200 (.NET) and 7,700 (Rust) durable messages per second, three-node cluster about 7,100 and 7,900; Kafka and RabbitMQ have not been measured). `macbeth-server` offers:
 
 - **Line protocol** (port 1884): append and read by offset or time, bulk publish with progress, work queues (priority, delayed retries, dead letters and dead-letter topic, durable through a journal), consumer groups, retention, compaction, deduplication keys, presence, per-connection rate limit. Token authentication (`--token-file` or `MACBETH_TOKEN`) and TLS / mutual TLS (`--tls-cert`, `--tls-key`, `--client-ca`).
 - **MQTT 3.1.1** (port 1883): QoS 0/1/2, wildcards, retained, last will, persistent sessions on disk, users with PBKDF2 hashes, topic ACLs, TLS / mutual TLS.
 - **Production guards**: log flushed to disk before acknowledging (`--no-fsync` turns it off), limits on connections, line and packet size and subscriptions, slow consumers disconnected, refusal to listen on the network without authentication (`--allow-anonymous` overrides).
 
-What is missing to replace RabbitMQ or Kafka is listed in [docs/ROADMAP.md](docs/ROADMAP.md): above all a leader per partition, online membership changes, retention in a cluster and AMQP 0-9-1.
+What is missing to replace RabbitMQ or Kafka is listed in [docs/ROADMAP.md](docs/ROADMAP.md): above all a leader per partition and AMQP 0-9-1.
 
 Validation status (this machine):
 - `docker/docker-compose.yml`: `docker compose config` passes.
@@ -474,8 +474,8 @@ foreach (var record in log.Read(fromOffset: 0, maxCount: 100))
 | Project | What it covers | Status |
 |---|---|---|
 | `Macbeth.Storage.Tests` | CRC-32C check value, append and read order, reopen, torn-tail recovery, segment roll, timestamp lookup, rejection of wildcard topics, persistent index, retention, compaction, truncation | 15 passing |
-| `Macbeth.Delivery.Tests` | MQTT wildcard matching, filter validation, topic name validation, queues, streams, partitions, exchanges, transactions, Raft, snapshots | 70 passing |
-| `Macbeth.Integration.Tests` | End-to-end through the server and AppHost | 85 passing |
+| `Macbeth.Delivery.Tests` | MQTT wildcard matching, filter validation, topic name validation, queues, streams, partitions, exchanges, transactions, Raft, snapshots, retention, retained messages, queue limits | 78 passing |
+| `Macbeth.Integration.Tests` | End-to-end through the server and AppHost | 88 passing |
 | `Macbeth.Aspire.Tests` | Aspire hosting modes (the Docker one returns without running) | 4 passing |
 
 Run all tests with `dotnet test MACBETH.sln`.

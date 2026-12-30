@@ -126,9 +126,10 @@ fn queue_lines(state: &State, out: &mut Vec<String>) {
         let topic = dead_letter_topics.get(name).map_or_else(|| "-".to_string(), |t| b64_encode(t.as_bytes()));
         for item in queue.export() {
             out.push(match item {
-                Saved::Counters { next_offset, token_seq, ttl_ms } => {
+                Saved::Counters { next_offset, token_seq, ttl_ms, max_length } => {
                     let ttl = ttl_ms.map_or_else(|| "-".to_string(), |t| t.to_string());
-                    format!("RQ {name} {} {} {next_offset} {token_seq} {ttl} {topic}", options.max_deliveries, options.lease_ms)
+                    let length = max_length.map_or_else(|| "-".to_string(), |n| n.to_string());
+                    format!("RQ {name} {} {} {next_offset} {token_seq} {ttl} {topic} {length}", options.max_deliveries, options.lease_ms)
                 }
                 Saved::Ready(m) => format!("RR {name} {}", message_fields(&m)),
                 Saved::Delayed { visible_at_ms, message, attempts } => format!("RY {name} {visible_at_ms} {attempts} {}", message_fields(&message)),
@@ -144,6 +145,13 @@ fn queue_lines(state: &State, out: &mut Vec<String>) {
 /// Everything that is replicated besides the records of the logs, and how long those logs are.
 pub fn export(state: &State) -> io::Result<Vec<String>> {
     let mut out = vec![format!("H {}", state.log.lock().unwrap().next_offset())];
+    // Where the logs start, for those that retention has trimmed.
+    for name in state.log_names()? {
+        let start = state.with_log(&name, |log| Ok(log.start_offset()))?;
+        if start > 0 {
+            out.push(format!("LS {name} {start}"));
+        }
+    }
     for name in topics(state)? {
         let topic = topic(state, &name)?;
         let topic = topic.lock().unwrap();
@@ -175,6 +183,9 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
     state.exchanges.lock().unwrap().clear()?;
     state.groups.lock().unwrap().clear()?;
     state.transactions.lock().unwrap().restore_producers(Vec::new())?;
+    for name in state.log_names()? {
+        state.with_log(&name, |log| log.set_start(0))?;
+    }
     for name in topics(state)? {
         topic(state, &name)?.lock().unwrap().clear_state()?;
     }
@@ -182,7 +193,13 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
     for line in lines {
         let f: Vec<&str> = line.split(' ').collect();
         match f[..] {
+            ["LS", ..] => {} // applied at the end
+            ["MB", ..] => {} // the voters: the cluster layer reads it
             ["H", next] => {
+                // Every record may have been trimmed: nothing was sent, the numbering goes on from there.
+                if lines.iter().any(|l| l.strip_prefix("LS - ") == Some(next)) {
+                    state.log.lock().unwrap().pad_to(number(next)?)?;
+                }
                 if state.log.lock().unwrap().next_offset() != number(next)? {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "the snapshot does not match the main log"));
                 }
@@ -192,6 +209,10 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
                 topic.lock().unwrap().restore_round_robin(number(round_robin)?);
             }
             ["E", name, partition, next] => {
+                let log = format!("{name}/{partition}");
+                if lines.iter().any(|l| *l == format!("LS {log} {next}")) {
+                    state.with_log(&log, |log| log.pad_to(number(next)?))?;
+                }
                 if topic(state, name)?.lock().unwrap().next_offset(number(partition)?) != Some(number(next)?) {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "the snapshot does not match the log of a partition"));
                 }
@@ -207,10 +228,15 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
                 }
             }
             ["X", id, sequence] => producers.push((id.to_string(), number(sequence)?)),
-            ["RQ", name, max, lease_ms, next_offset, token_seq, ttl, dead_letter] => {
+            // Snapshots written before queues had a maximum length lack the last field.
+            ["RQ", name, max, lease_ms, next_offset, token_seq, ttl, dead_letter, ref length @ ..] => {
                 let mut queue = WorkQueue::new(QueueOptions { max_deliveries: number(max)?, lease_ms: number(lease_ms)? }).map_err(|_| bad())?;
                 let ttl_ms = if ttl == "-" { None } else { Some(number(ttl)?) };
-                queue.import(Saved::Counters { next_offset: number(next_offset)?, token_seq: number(token_seq)?, ttl_ms });
+                let max_length = match length.first() {
+                    None | Some(&"-") => None,
+                    Some(n) => Some(n.parse::<usize>().map_err(|_| bad())?),
+                };
+                queue.import(Saved::Counters { next_offset: number(next_offset)?, token_seq: number(token_seq)?, ttl_ms, max_length });
                 if dead_letter != "-" {
                     state.dead_letter_topics.lock().unwrap().insert(name.to_string(), text(dead_letter)?);
                 }
@@ -235,7 +261,14 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "the snapshot holds state of another implementation: the cluster mixes them")),
         }
     }
-    state.transactions.lock().unwrap().restore_producers(producers)
+    state.transactions.lock().unwrap().restore_producers(producers)?;
+    // Last, when the logs exist and hold what the lines say.
+    for line in lines {
+        if let ["LS", name, start] = line.split(' ').collect::<Vec<_>>()[..] {
+            state.with_log(name, |log| log.set_start(number(start)?))?;
+        }
+    }
+    Ok(())
 }
 
 /// Forces to disk what the logs got since `since`, so that the entries that wrote it can be dropped.
@@ -335,8 +368,24 @@ pub fn chunk(state: &State, meta: Meta, snapshot: &[String], have: &str, ahead: 
         return Ok((0, false, lines)); // first ask what it has
     }
     let have = parse_have(have);
+    // Where a log started when the snapshot was taken: nothing before that is sent, the follower skips there.
+    let starts: HashMap<&str, i64> = snapshot
+        .iter()
+        .filter_map(|l| l.strip_prefix("LS "))
+        .filter_map(|l| l.split_once(' '))
+        .filter_map(|(name, start)| Some((name, start.parse().ok()?)))
+        .collect();
+    let skip = |lines: &mut Vec<String>, name: &str, from: i64| {
+        let start = starts.get(name).copied().unwrap_or(0);
+        if from >= start {
+            return from;
+        }
+        lines.push(format!("J {name} {start}"));
+        start
+    };
     let main = have.get("M").copied().unwrap_or(0);
     if main < meta.main {
+        let main = skip(&mut lines, "-", main);
         fill(&mut lines, ahead, "M", (main, meta.main), |from, max| state.log.lock().unwrap().read_segment(from, max), |_| "M".to_string())?;
         return Ok((0, false, lines));
     }
@@ -349,6 +398,7 @@ pub fn chunk(state: &State, meta: Meta, snapshot: &[String], have: &str, ahead: 
         let topic = topic(state, name)?;
         let count = snapshot.iter().filter(|l| l.starts_with(&format!("E {name} "))).count();
         lines.push(format!("P {name} {count}"));
+        let from = skip(&mut lines, &key, from);
         let read = |from, max| topic.lock().unwrap().read_segment(*partition, from, max);
         fill(&mut lines, ahead, &key, (from, end), read, |_| format!("N {name} {partition}"))?;
         return Ok((0, false, lines));
@@ -397,6 +447,10 @@ impl Install {
         for line in lines {
             let f: Vec<&str> = line.split(' ').collect();
             match f[..] {
+                ["J", name, offset] => {
+                    let offset = number(offset)?;
+                    state.with_log(name, |log| log.pad_to(offset))?;
+                }
                 ["M", offset, ts, topic, key, payload] => {
                     let envelope = decode_envelope(ts, topic, key, payload).ok_or_else(bad)?;
                     let offset: i64 = number(offset)?;
@@ -442,11 +496,13 @@ impl Install {
             return Ok(false);
         }
         let main = state.log.lock().unwrap().next_offset();
-        let mut whole = self.lines.iter().any(|line| line.strip_prefix("H ").and_then(|n| n.parse().ok()) == Some(main));
+        let trimmed = |log: &str, next: i64| self.lines.iter().any(|l| *l == format!("LS {log} {next}"));
+        let expected: Option<i64> = self.lines.iter().find_map(|l| l.strip_prefix("H ")).and_then(|n| n.parse().ok());
+        let mut whole = expected.is_some_and(|next| next == main || trimmed("-", next));
         let existing = topics(state)?;
         for ((name, partition), next) in positions(&self.lines)? {
             let have = if existing.contains(&name) { topic(state, &name)?.lock().unwrap().next_offset(partition).unwrap_or(0) } else { 0 };
-            whole &= have == next;
+            whole &= have == next || trimmed(&format!("{name}/{partition}"), next);
         }
         if !whole {
             self.lines.clear();

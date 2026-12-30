@@ -24,13 +24,30 @@
 <tr><td><code>ApplyRetention(maxBytes)</code>, <code>ApplyRetentionByAge(nowMs, maxAge)</code></td><td>Run retention on demand. Return the number of segments removed.</td></tr>
 </table>
 <p>Deleting a segment also deletes its <code>.idx</code> file. Consumers that read below the new earliest offset start from the earliest remaining record.</p>
+<h2>Message log retention of a broker or server</h2>
+<p>The main log and every partition roll by size and by age, and keep records for a maximum number of days and/or a maximum size. A record older than the limit is no longer readable even if its segment is still on disk: each log has a logical start offset (saved in the file <code>start</code>). Offsets are never reused.</p>
+<table>
+<tr><th>.NET server (<code>Macbeth:Log:*</code>)</th><th>Rust server</th><th>Meaning</th><th>Default</th></tr>
+<tr><td><code>RetentionDays</code></td><td><code>--retention-days</code></td><td>Records older than this are removed. 0: no limit.</td><td>0</td></tr>
+<tr><td><code>RetentionMegabytes</code></td><td><code>--retention-megabytes</code></td><td>Size of the main log and of each partition, by whole segments. 0: no limit.</td><td>1024 (.NET), 0 (Rust)</td></tr>
+<tr><td><code>SegmentMegabytes</code></td><td><code>--segment-megabytes</code></td><td>A segment is rolled at this size.</td><td>64</td></tr>
+<tr><td><code>SegmentHours</code></td><td><code>--segment-hours</code></td><td>A segment is also rolled when its first record is this old. 0: by size only.</td><td>24</td></tr>
+<tr><td><code>RetentionCheckSeconds</code></td><td><code>--retention-check-seconds</code></td><td>How often retention runs.</td><td>600</td></tr>
+</table>
+<p>In code: <code>BrokerOptions.RetentionMaxAge</code>, <code>RetentionMaxBytes</code>, <code>LogOptions.SegmentMaxBytes</code> / <code>SegmentMaxAge</code>, and <code>broker.ApplyRetention()</code>.</p>
+<ul>
+<li>Retention applies also to messages nobody has consumed yet. On .NET, work queues read the main log: a message older than the limit leaves the queue and its lease is no longer valid. On Rust, work queues are stores of their own and retention does not touch them (use the queue TTL).</li>
+<li>Dead-letter logs are not trimmed.</li>
+<li>Records need timestamps that grow with offsets for the age limit to be exact.</li>
+<li>In a <a href="cluster.html">cluster</a> the leader decides where each log starts and every node follows; the files are deleted after the next snapshot, which is taken at once. Give all nodes the same settings.</li>
+</ul>
 <h2>Compaction by key</h2>
 <p>Rust: the server exposes it as <code>COMPACT</code> on the live log (see the Rust server page); the crate function <code>compact</code> works on a directory that no process has open.</p>
 <p><code>Compact()</code> keeps the latest record of each key and removes keys whose latest record is a tombstone (an empty payload). Records without a key are kept. Offsets are preserved. The log is read in batches, and only the keys are held in memory. The new log is built in a sibling directory and then swapped in.</p>
 <h2>Limits</h2>
 <ul>
 <li>Compaction is an offline operation: do not run it while consumers are reading the same log. Queue and stream positions are not rewritten.</li>
-<li>Rust (<code>macbeth-log</code>) has <code>retain_bytes</code>, <code>retain_age</code> and <code>compact(dir, segmentMaxBytes)</code> with the same rules. They are not yet exposed through the Rust server commands.</li>
+<li>Rust (<code>macbeth-log</code>) has <code>retain_bytes</code>, <code>retain_age</code> and <code>compact(dir, segmentMaxBytes)</code> with the same rules. The server runs them as described above and with the <code>RETAIN</code> command.</li>
 <li>The index is sparse: one entry every <code>IndexIntervalBytes</code> bytes (default 4096).</li>
 </ul>
 </main></body>

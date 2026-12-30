@@ -34,9 +34,18 @@ Macbeth__Cluster__Token=...
 <li>At a restart the node cuts its logs back to those lengths, loads the file and applies the entries that follow.</li>
 <li>A node that is behind the dropped part, or new and empty, receives from the leader the records it is missing, in chunks, then the state. The leader never stops serving while it sends.</li>
 <li>Records arriving this way reach the MQTT subscribers of that node, possibly more than once.</li>
-<li>The message logs themselves still grow: retention stays off in a cluster.</li>
+<li>The message logs are trimmed by <a href="storage-log.html">retention</a> (days and size): the leader decides, every node follows, and the files go after a snapshot.</li>
 <li>To replace a node, give it an empty data directory. A Rust node keeps its files beside the <code>--data</code> path (<code>data</code>, <code>data.raft</code>, <code>data.partitioned</code>, ...): remove all of them.</li>
 </ul>
+<h2>Adding and removing nodes</h2>
+<p>The list of nodes changes while the cluster runs, one node at a time. Run the commands on the leader.</p>
+<ol>
+<li>Start the new node with an empty data directory, the current members as its peers, the same token (and certificates), and <code>--cluster-join</code> (Rust) or <code>Macbeth__Cluster__Join=true</code> (.NET, <code>ClusterOptions.Join</code>). It has no vote yet.</li>
+<li>Admit it: <code>CLUSTER ADD n4 host:7004</code> (Rust line protocol), <code>POST /cluster/nodes</code> with <code>{"node":"n4","address":"host:7004"}</code> (.NET, admin API key) or <code>ClusterNode.AddNode("n4", "host:7004")</code>. The leader first sends it the data and only then gives it a vote, so the cluster does not wait for it. The call gives up after 60 seconds if the node has not caught up.</li>
+<li>To remove a node: <code>CLUSTER REMOVE n2</code>, <code>DELETE /cluster/nodes/n2</code> or <code>ClusterNode.RemoveNode("n2")</code>, then stop it. The leader can remove itself; the others elect a new one.</li>
+</ol>
+<p><code>CLUSTER MEMBERS</code> (Rust) and <code>GET /cluster</code> (.NET) list the voters. The list and the addresses of added nodes are kept in the replicated log and in snapshots, so restarted nodes remember them: their <code>--cluster-peer</code> flags need not be edited. To replace a dead machine, add the new node under a <b>new name</b> and remove the old one.</p>
+<p>Removing a node does not take its token or certificate away. A removed machine that you do not trust can still talk to the cluster: change the token and the certificates.</p>
 <h2>Using it</h2>
 <ul>
 <li>Write to the leader. A follower answers <code>ERR not leader n2</code> (Rust); the .NET broker throws <code>NotLeaderException</code> (HTTP 503 with <code>leader</code>). This includes taking messages from a queue, which changes its state.</li>
@@ -50,13 +59,14 @@ Macbeth__Cluster__Token=...
 <h2>Not replicated</h2>
 <ul>
 <li>MQTT retained messages and sessions, deduplication keys, presence: they stay on the node that has them. A last will sent to a follower is lost.</li>
-<li>Retention and compaction are off, so that offsets stay the same everywhere.</li>
+<li>Compaction by key is off.</li>
 </ul>
 <h2>Limits</h2>
 <ul>
 <li>A node needs an empty data directory when it first joins.</li>
-<li>The list of nodes is fixed; there is no online membership change.</li>
-<li>The message logs are never trimmed, so disk use grows with what was published. Recent messages are also held in the replicated log until the next snapshot.</li>
+<li>Members change one at a time, and a change needs a majority of the current ones: a cluster that has lost its majority for good cannot be repaired this way.</li>
+<li>A removed node is not told: stop it. A node restarted empty under its old name forgets how it voted; add a new name instead when the cluster is in use.</li>
+<li>Without retention settings disk use grows with what was published. Recent messages are also held in the replicated log until the next snapshot.</li>
 <li>Upgrade all nodes together: a node without snapshot support cannot read a shortened log or the new messages.</li>
 <li>One replicated log and one leader for everything: adding nodes adds safety, not speed. A command is at most 3 MB.</li>
 <li>After a crash a subscriber may get a few messages again.</li>
@@ -65,7 +75,8 @@ Macbeth__Cluster__Token=...
 <h2>Tested</h2>
 <ul>
 <li>A simulated network with lost, late and reordered messages, partitions and restarts (150 runs, both implementations, with and without compaction): never two leaders in a term, never two different committed entries at one position.</li>
-<li>Snapshots, on both implementations: a transfer cut half way leaves the node as before; a leader with outdated knowledge of a follower still sends it everything; a node deleted and restarted gets the whole state. Also one mixed cluster with a snapshot every 8 entries. A crash of the process in the middle of receiving a snapshot has not been tested directly.</li>
+<li>Membership, on both implementations: 150 simulated runs adding and removing voters under losses, partitions, crashes and snapshots; real servers adding nodes, removing stopped ones and the leader, and restarting; a mixed cluster admitting a Rust node and removing another.</li>
+<li>Snapshots, on both implementations: a transfer cut half way leaves the node as before; a leader with outdated knowledge of a follower still sends it everything; a node deleted and restarted gets the whole state, with or without a shortened log; retention trims all nodes alike (three .NET nodes by age, three Rust servers by size). Also one mixed cluster with a snapshot every 8 entries. A crash of the process in the middle of receiving a snapshot has not been tested directly.</li>
 <li>Three real Rust servers with mutual TLS; three .NET nodes with mutual TLS; one .NET node with two Rust servers. In the first two, queues, exchanges, partitioned topics, offsets, transactions and lease tokens are checked after the leader stops and after it returns; in the mixed one, partitioned topics and transactions.</li>
 <li>Not tested: machines on a real network, long runs, full disks, or an external checker such as Jepsen.</li>
 </ul>

@@ -28,6 +28,7 @@ mod exchanges;
 mod partitions;
 mod txn;
 mod cluster;
+mod retention;
 mod snapshot;
 mod metrics;
 mod services;
@@ -123,6 +124,8 @@ pub struct State {
     pub retained_file: std::path::PathBuf,
     /// File where MQTT persistent sessions are kept (subscriptions and queued messages). Empty means in memory only.
     pub sessions_file: std::path::PathBuf,
+    /// A kept MQTT session whose client stays away this long is forgotten; 0 keeps it.
+    pub session_expiry_ms: u64,
     /// Partitioned topics, opened on first use, and the directory that holds them. Empty means not enabled.
     pub partitioned: Mutex<HashMap<String, Arc<Mutex<PartitionedTopic>>>>,
     pub partitioned_dir: std::path::PathBuf,
@@ -132,13 +135,15 @@ pub struct State {
     listeners: Mutex<Vec<Listener>>,
     /// Set in cluster mode: the main log is then written only through the replicated log.
     pub cluster: std::sync::OnceLock<Arc<cluster::Cluster>>,
+    /// How the message logs roll and how long they keep records.
+    pub retention: retention::Retention,
 }
 
 type Listener = Box<dyn Fn(&str, &[u8], u8) + Send + Sync>;
 
 impl State {
     pub fn new(log: Log, groups: Groups) -> Self {
-        Self { log: Mutex::new(log), queues: Mutex::new(HashMap::new()), groups: Mutex::new(groups), queues_dir: std::path::PathBuf::new(), max_connections: DEFAULT_MAX_CONNECTIONS, max_sessions: 10_000, partitioned: Mutex::new(HashMap::new()), partitioned_dir: std::path::PathBuf::new(), exchanges: Mutex::new(exchanges::Exchanges::default()), fsync: true, durable: Mutex::new(0), line_token: None, line_tls: None, services: Mutex::new(services::Services::default()), dead_letter_topics: Mutex::new(HashMap::new()), retained_file: std::path::PathBuf::new(), sessions_file: std::path::PathBuf::new(), transactions: Mutex::new(txn::Coordinator::default()), listeners: Mutex::new(Vec::new()), cluster: std::sync::OnceLock::new() }
+        Self { log: Mutex::new(log), queues: Mutex::new(HashMap::new()), groups: Mutex::new(groups), queues_dir: std::path::PathBuf::new(), max_connections: DEFAULT_MAX_CONNECTIONS, max_sessions: 10_000, partitioned: Mutex::new(HashMap::new()), partitioned_dir: std::path::PathBuf::new(), exchanges: Mutex::new(exchanges::Exchanges::default()), fsync: true, durable: Mutex::new(0), line_token: None, line_tls: None, services: Mutex::new(services::Services::default()), dead_letter_topics: Mutex::new(HashMap::new()), retained_file: std::path::PathBuf::new(), sessions_file: std::path::PathBuf::new(), session_expiry_ms: 0, transactions: Mutex::new(txn::Coordinator::default()), listeners: Mutex::new(Vec::new()), cluster: std::sync::OnceLock::new(), retention: retention::Retention::default() }
     }
 
     /// Appends to the log, on disk when `fsync` is set, and returns the offset.
@@ -258,6 +263,8 @@ pub fn restore_queues(state: &State) -> io::Result<usize> {
         let mut delayed_at: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
         let mut attempts: std::collections::HashMap<u64, u32> = std::collections::HashMap::new();
         let mut max_offset: Option<u64> = None;
+        let (mut ttl, mut max_length) = (None, None);
+        let mut enqueued_at: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
         for line in text.lines() {
             let f: Vec<&str> = line.split(' ').collect();
             match f.as_slice() {
@@ -272,7 +279,11 @@ pub fn restore_queues(state: &State) -> io::Result<usize> {
                         state.dead_letter_topics.lock().unwrap().insert(name.clone(), dlx.to_string());
                     }
                 }
-                ["E", offset, prio, topic, b64] => {
+                ["O", t, n] => (ttl, max_length) = (t.parse::<u64>().ok(), n.parse::<usize>().ok()),
+                ["E", offset, prio, topic, b64, ref at @ ..] => {
+                    if let (Ok(offset), Some(Ok(at))) = (offset.parse::<u64>(), at.first().map(|a| a.parse::<u64>())) {
+                        enqueued_at.insert(offset, at);
+                    }
                     if let (Ok(offset), Ok(prio), Some(payload)) = (offset.parse::<u64>(), prio.parse::<u8>(), b64_decode(b64)) {
                         pending.insert(offset, (prio, topic.to_string(), payload));
                         max_offset = Some(max_offset.map_or(offset, |m| m.max(offset)));
@@ -322,7 +333,12 @@ pub fn restore_queues(state: &State) -> io::Result<usize> {
         if let Some(m) = max_offset {
             queue.ensure_next_offset(m + 1);
         }
+        queue.set_ttl(ttl);
+        queue.set_max_length(max_length);
         for (offset, (prio, topic, payload)) in pending {
+            if let Some(&at) = enqueued_at.get(&offset) {
+                queue.restore_enqueued_at(offset, at);
+            }
             match delayed_at.get(&offset) {
                 Some(&at) => queue.restore_delayed(offset, &topic, &payload, prio, at),
                 None => queue.enqueue_restored(offset, &topic, &payload, prio),
@@ -371,10 +387,12 @@ fn is_valid_queue_name(name: &str) -> bool {
 fn enqueue(state: &State, name: &str, topic: &str, payload: &[u8], priority: u8) -> io::Result<Option<u64>> {
     let mut queues = state.queues.lock().unwrap();
     let Some(queue) = queues.get_mut(name) else { return Ok(None) };
-    let offset = queue.enqueue_with_priority(now_ms(), topic, payload, priority);
+    let at = now_ms();
+    let offset = queue.enqueue_with_priority(at, topic, payload, priority);
     if let Some(path) = state.journal(name) {
-        journal_line(&path, &format!("E {offset} {priority} {topic} {}", b64_encode(payload)))?;
+        journal_line(&path, &format!("E {offset} {priority} {topic} {} {at}", b64_encode(payload)))?;
     }
+    persist_events(state, name, queue)?; // a full queue dead-letters its oldest
     Ok(Some(offset))
 }
 
@@ -429,8 +447,20 @@ fn handle(line: &str, state: &State, out: &mut impl Write) -> io::Result<()> {
             // The last field holds "<lease ms> [dead-letter topic]": split it here, the command split stops at four fields.
             let mut tail = parts.next().unwrap_or("").split_whitespace();
             let lease = tail.next().and_then(|s| s.parse::<u64>().ok());
-            let dlx = tail.next().map(str::to_owned);
-            let dlx_ok = dlx.as_deref().map_or(true, is_valid_topic_name);
+            // Then, in any order: a dead-letter topic, `ttl=<ms>`, `max=<messages>`.
+            let (mut dlx, mut ttl, mut max_length, mut dlx_ok) = (None, None, None, true);
+            for field in tail {
+                if let Some(value) = field.strip_prefix("ttl=") {
+                    ttl = value.parse::<u64>().ok().filter(|t| *t > 0);
+                    dlx_ok &= ttl.is_some();
+                } else if let Some(value) = field.strip_prefix("max=") {
+                    max_length = value.parse::<usize>().ok().filter(|n| *n > 0);
+                    dlx_ok &= max_length.is_some();
+                } else {
+                    dlx_ok &= dlx.is_none() && is_valid_topic_name(field);
+                    dlx = Some(field.to_owned());
+                }
+            }
             match (is_valid_queue_name(name), max, lease) {
                 (true, Some(max_deliveries), Some(lease_ms)) if dlx_ok => {
                     let mut queues = state.queues.lock().unwrap();
@@ -440,13 +470,19 @@ fn handle(line: &str, state: &State, out: &mut impl Write) -> io::Result<()> {
                         writeln!(out, "ERR a queue with the same name in different case exists")
                     } else {
                         match WorkQueue::new(QueueOptions { max_deliveries, lease_ms }) {
-                            Ok(q) => {
+                            Ok(mut q) => {
+                                q.set_ttl(ttl);
+                                q.set_max_length(max_length);
                                 if let Some(path) = state.journal(name) {
                                     let line = match &dlx {
                                         Some(t) => format!("Q {max_deliveries} {lease_ms} {t}"),
                                         None => format!("Q {max_deliveries} {lease_ms}"),
                                     };
                                     journal_line(&path, &line)?;
+                                    if ttl.is_some() || max_length.is_some() {
+                                        let field = |v: Option<u64>| v.map_or_else(|| "-".to_string(), |v| v.to_string());
+                                        journal_line(&path, &format!("O {} {}", field(ttl), field(max_length.map(|n| n as u64))))?;
+                                    }
                                 }
                                 if let Some(t) = dlx {
                                     state.dead_letter_topics.lock().unwrap().insert(name.to_string(), t);
@@ -458,7 +494,7 @@ fn handle(line: &str, state: &State, out: &mut impl Write) -> io::Result<()> {
                         }
                     }
                 }
-                _ => writeln!(out, "ERR usage: QCREATE <queue> <max deliveries> <lease ms> [dead-letter topic]"),
+                _ => writeln!(out, "ERR usage: QCREATE <queue> <max deliveries> <lease ms> [dead-letter topic] [ttl=<ms>] [max=<messages>]"),
             }
         }
         "QPUB" => {
@@ -650,8 +686,8 @@ fn handle(line: &str, state: &State, out: &mut impl Write) -> io::Result<()> {
                 return writeln!(out, "ERR bad group name");
             }
             let committed = state.groups.lock().unwrap().committed(group)?;
-            let next = state.log.lock().unwrap().next_offset();
-            writeln!(out, "LAG {}", (next - committed).max(0))
+            let log = state.log.lock().unwrap();
+            writeln!(out, "LAG {}", (log.next_offset() - committed.max(log.start_offset())).max(0))
         }
         "GROUPS" => {
             let names = state.groups.lock().unwrap().list()?;
@@ -870,7 +906,19 @@ fn replicated(
     };
     match command.as_str() {
         "PING" | "READ" | "QSTATS" | "GREAD" | "GLAG" | "GROUPS" | "PLAG" => return Ok(false),
-        "CLUSTER" => writeln!(out, "OK {}", cluster.status())?,
+        "CLUSTER" => match words.get(1..).unwrap_or_default() {
+            [] => writeln!(out, "OK {}", cluster.status())?,
+            [what] if what.eq_ignore_ascii_case("MEMBERS") => writeln!(out, "OK {}", cluster.members().join(","))?,
+            [what, node, address] if what.eq_ignore_ascii_case("ADD") => match cluster.add_node(node, address) {
+                Ok(()) => writeln!(out, "OK")?,
+                Err(e) => writeln!(out, "{}", e.reply())?,
+            },
+            [what, node] if what.eq_ignore_ascii_case("REMOVE") => match cluster.remove_node(node) {
+                Ok(()) => writeln!(out, "OK")?,
+                Err(e) => writeln!(out, "{}", e.reply())?,
+            },
+            _ => writeln!(out, "ERR usage: CLUSTER [MEMBERS | ADD <node> <host:port> | REMOVE <node>]")?,
+        },
         "PUB" => match (words.get(1), words.get(2).and_then(|p| b64_decode(p))) {
             (Some(topic), Some(payload)) if is_valid_topic_name(topic) => {
                 match cluster.publish(&Envelope::new(*topic, payload, now_ms() as i64), 2) {
@@ -1004,12 +1052,27 @@ fn main() -> io::Result<()> {
     }
     let groups_dir = format!("{data}.groups");
     let queues_dir = format!("{data}.queues");
-    let mut server = State::new(Log::open(&data, DEFAULT_SEGMENT_BYTES)?, Groups::open(&groups_dir)?)
+    let number = |name: &str, default: u64| -> io::Result<u64> {
+        value(name).map_or(Ok(default), |v| v.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("{name} takes a number"))))
+    };
+    let positive = |n: u64, unit: u64| (n > 0).then(|| n.saturating_mul(unit));
+    let retention = retention::Retention {
+        max_age_ms: positive(number("--retention-days", 0)?, 86_400_000).map(|ms| ms as i64),
+        max_bytes: positive(number("--retention-megabytes", 0)?, 1 << 20),
+        segment_bytes: positive(number("--segment-megabytes", 0)?, 1 << 20),
+        segment_age_ms: positive(number("--segment-hours", 24)?, 3_600_000).map(|ms| ms as i64),
+    };
+    let check_seconds = number("--retention-check-seconds", 600)?.max(1);
+    let mut log = Log::open(&data, retention.segment_bytes.unwrap_or(DEFAULT_SEGMENT_BYTES))?;
+    log.set_segment_max_age(retention.segment_age_ms);
+    let mut server = State::new(log, Groups::open(&groups_dir)?)
         .with_queues_dir(&queues_dir)
         .with_retained_file(format!("{data}.retained"))
         .with_sessions_file(format!("{data}.sessions"));
+    server.session_expiry_ms = value("--mqtt-session-expiry-hours").and_then(|v| v.parse::<u64>().ok()).map_or(0, |h| h.saturating_mul(3_600_000));
     // The replicated log is flushed; what is derived from it need not be.
     server.fsync = !flag("--no-fsync") && !clustered;
+    server.retention = retention;
     server.partitioned_dir = format!("{data}.partitioned").into();
     server.open_transactions(format!("{data}.transaction").into())?;
     server.exchanges = Mutex::new(exchanges::Exchanges::open(format!("{data}.exchanges").into())?);
@@ -1078,8 +1141,18 @@ fn main() -> io::Result<()> {
             Some(entries) => entries.parse().map_err(|_| bad("--cluster-snapshot-entries takes a number"))?,
             None => cluster::SNAPSHOT_EVERY,
         };
-        cluster::Cluster::start(&state, cluster::Config { id: id.clone(), peers, token, tls, snapshot_every }, std::path::Path::new(&format!("{data}.raft")), listener)?;
+        let join = flag("--cluster-join");
+        cluster::Cluster::start(&state, cluster::Config { id: id.clone(), peers, token, tls, snapshot_every, join }, std::path::Path::new(&format!("{data}.raft")), listener)?;
         println!("cluster node {id} listening on {listen}");
+    }
+    if retention.max_age_ms.is_some() || retention.max_bytes.is_some() {
+        let state = Arc::clone(&state);
+        thread::spawn(move || loop {
+            thread::sleep(std::time::Duration::from_secs(check_seconds));
+            if let Err(e) = state.apply_retention() {
+                eprintln!("retention: {e}");
+            }
+        });
     }
     let mqtt_port = arg("--mqtt-port", "1883");
     if mqtt_port != "0" {
@@ -1294,6 +1367,40 @@ mod tests {
             .map(|l| String::from_utf8(b64_decode(l.split(' ').nth(5).unwrap()).unwrap()).unwrap())
             .collect();
         assert_eq!(payloads, vec!["low1".to_string(), "low2".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_ttl_and_maximum_length_hold_across_a_restart() {
+        let dir = std::env::temp_dir().join(format!("macbeth-qlimit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let make_state = || {
+            State::new(Log::open(dir.join("data"), DEFAULT_SEGMENT_BYTES).unwrap(), Groups::open(dir.join("g")).unwrap())
+                .with_queues_dir(dir.join("data.queues"))
+        };
+        let ask = |state: &State, line: &str| {
+            let mut out = Vec::new();
+            handle(line, state, &mut out).unwrap();
+            String::from_utf8(out).unwrap().trim().to_string()
+        };
+        let publish = |state: &State, queue: &str, text: &str| assert!(ask(state, &format!("QPUB {queue} t/a {}", b64_encode(text.as_bytes()))).starts_with("OK "));
+        {
+            let state = make_state();
+            assert!(ask(&state, "QCREATE bad 5 30000 max=0").starts_with("ERR"));
+            assert!(ask(&state, "QCREATE bad 5 30000 ttl=x").starts_with("ERR"));
+            assert_eq!(ask(&state, "QCREATE short 5 30000 max=2"), "OK created");
+            assert_eq!(ask(&state, "QCREATE brief 5 30000 failed/brief ttl=300"), "OK created");
+            ["a", "b", "c"].iter().for_each(|t| publish(&state, "short", t));
+            publish(&state, "brief", "old");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let state = make_state();
+        restore_queues(&state).unwrap();
+        assert_eq!(ask(&state, "QDEQ brief 5"), "END", "the age counts from the publish, not from the restart");
+        publish(&state, "short", "d");
+        let leases = ask(&state, "QDEQ short 5");
+        let texts: Vec<_> = leases.lines().filter(|l| l.starts_with("L ")).map(|l| l.split(' ').nth(5).unwrap().to_string()).collect();
+        assert_eq!(texts, [b64_encode(b"c"), b64_encode(b"d")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -11,6 +11,9 @@ public sealed record PartitionLogOptions
     /// <summary>A segment is rolled once appending would exceed this size.</summary>
     public long SegmentMaxBytes { get; init; } = 64L * 1024 * 1024;
 
+    /// <summary>A segment is also rolled once its first record is this much older than the one being appended. Null: size only.</summary>
+    public TimeSpan? SegmentMaxAge { get; init; }
+
     /// <summary>Distance in bytes between sparse index entries.</summary>
     public int IndexIntervalBytes { get; init; } = 4096;
 

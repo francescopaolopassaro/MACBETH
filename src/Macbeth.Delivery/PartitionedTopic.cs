@@ -375,7 +375,7 @@ public sealed partial class PartitionedTopic : IDisposable
         lock (_gate)
         {
             _groups.TryGetValue(group, out var state);
-            return _partitions.Select((log, p) => Math.Max(0, log.NextOffset - (state?.Offsets[p] ?? 0))).Sum();
+            return _partitions.Select((log, p) => Math.Max(0, log.NextOffset - Math.Max(state?.Offsets[p] ?? 0, log.StartOffset))).Sum();
         }
     }
 
@@ -384,7 +384,7 @@ public sealed partial class PartitionedTopic : IDisposable
     {
         if (Owner?.Cluster is not null)
         {
-            return 0; // offsets must stay the same on every node
+            return 0; // in a cluster the broker trims all nodes together (MacbethBroker.ApplyRetention)
         }
 
         lock (_gate)
