@@ -50,7 +50,7 @@ public sealed class MqttPersistenceTests : IDisposable
     [Fact]
     public async Task A_session_whose_client_stays_away_expires_also_across_a_restart()
     {
-        var options = new MqttServerOptions { Port = 0, IpAddress = "127.0.0.1", SessionExpiry = TimeSpan.FromSeconds(1) };
+        var options = new MqttServerOptions { Port = 0, IpAddress = "127.0.0.1", SessionExpiry = TimeSpan.FromSeconds(5) };
         async Task<bool> ConnectAsync(MqttServer server, string id)
         {
             await using var client = new MqttClient();
@@ -67,13 +67,13 @@ public sealed class MqttPersistenceTests : IDisposable
             await connected.ConnectAsync("127.0.0.1", server.LocalPort, "stays", cleanSession: false);
             Assert.False(await ConnectAsync(server, "away"));
             Assert.True(await ConnectAsync(server, "away"));
-            await Task.Delay(1500);
+            await Task.Delay(8000);
             Assert.Single(Directory.GetFiles(Path.Combine(_root, "mqtt-sessions"), "*.session")); // only the connected one
             Assert.False(await ConnectAsync(server, "away"));
         }
 
         // The time away goes on while the server is stopped.
-        await Task.Delay(1200);
+        await Task.Delay(6000);
         await using var restarted = await StartAsync(broker, options);
         Assert.False(await ConnectAsync(restarted, "away"));
     }

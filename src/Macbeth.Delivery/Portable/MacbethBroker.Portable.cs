@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Macbeth.Core;
 using Macbeth.Core.Security;
+using Macbeth.Storage.Log;
 
 namespace Macbeth.Delivery;
 
@@ -11,20 +12,78 @@ namespace Macbeth.Delivery;
 /// The replicated commands are those of the Rust server, <c>RS &lt;time&gt; &lt;line of the line protocol&gt;</c> and
 /// <c>AQ &lt;time&gt; &lt;operation&gt;</c>, and they are applied with the rules of the Rust server: queues hold copies
 /// (<see cref="PortableQueue"/>), and the main log gets only plain publishes and dead-letter copies, so offsets are the
-/// same on every node. A queue rule is a binding to the exchange <c>http.direct</c>, <c>http.topic</c> or
-/// <c>http.fanout</c>. Parsing follows the Rust server, also where .NET would be more lenient.
+/// same on every node. A queue rule is a binding to the exchange <c>http.&lt;type&gt;</c>. Parsing follows the Rust
+/// server, also where .NET would be more lenient.
 /// </summary>
 public sealed partial class MacbethBroker
 {
     private const string LineGroups = "_line";
     private const long HeldLeaseMs = 315_360_000_000; // a lease kept by a connection, as in the Rust AMQP server
-    private static readonly string[] RuleExchanges = ["http.direct", "http.topic", "http.fanout"];
+    private static readonly string[] RuleExchanges = ["http.direct", "http.topic", "http.fanout", "http.headers", "http.words"];
     private static readonly string[] ExchangeKinds = ["direct", "topic", "fanout", "headers", "words"];
 
     private readonly Dictionary<string, PortableQueue> _portable = new(StringComparer.Ordinal);
     private List<MessageEnvelope> _toFeed = [];
 
-    internal bool Portable => _options.Portable;
+    /// <summary>False also while queues made without <see cref="BrokerOptions.Portable"/> wait to be converted.</summary>
+    internal bool Portable => _options.Portable && _queues.Count == _portable.Count;
+
+    internal bool PortableConfigured => _options.Portable;
+
+    /// <summary>
+    /// Turns the queues made before <see cref="BrokerOptions.Portable"/> was set into queues that Rust nodes can share.
+    /// Ask the leader, once, after every .NET node runs with Portable and before the first Rust node joins. Messages,
+    /// leases and dead letters are kept. Returns how many queues were converted.
+    /// </summary>
+    public int ConvertQueues()
+    {
+        var cluster = Cluster ?? throw new InvalidOperationException("Only the queues of a cluster are converted.");
+        if (!_options.Portable) throw new InvalidOperationException("Set Portable on every .NET node first.");
+        if (cluster.IsMixed) throw new InvalidOperationException("Some .NET node of this cluster lacks Portable: set it on every .NET node first.");
+        lock (_gate)
+        {
+            if (_queues.Keys.FirstOrDefault(name => !IsLineWord(name)) is { } bad)
+            {
+                throw new InvalidOperationException($"Queue '{bad}' has a space in its name, which the other implementation cannot say: empty and delete it first.");
+            }
+        }
+
+        return (int)cluster.Execute(string.Create(CultureInfo.InvariantCulture, $"CV {DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}"))!;
+    }
+
+    private int ApplyConversion(string[] f)
+    {
+        Replicating.Time = long.Parse(f[1], CultureInfo.InvariantCulture);
+        lock (_gate)
+        {
+            var native = _queues.Where(q => !_portable.ContainsKey(q.Key)).OrderBy(q => q.Key, StringComparer.Ordinal).ToList();
+            foreach (var (name, queue) in native)
+            {
+                IReadOnlyList<LogRecord> dead = [];
+                if (_deadLetterLogs.TryGetValue(name, out var log))
+                {
+                    var from = Math.Max(ReplayedUnlocked(name), log.EarliestOffset);
+                    dead = log.Read(from, (int)Math.Min(int.MaxValue, Math.Max(1, log.NextOffset - from)));
+                }
+
+                var core = queue.ToPortable(dead);
+                var rules = queue.Rules;
+                queue.Dispose();
+                // The files stay: a restart from an older snapshot converts them again.
+                if (_deadLetterLogs.Remove(name, out log)) log.Dispose();
+                _portable[name] = core;
+                _queues[name] = new QueueLeaseEngine(name, core, this);
+                foreach (var (exchange, kind, pattern) in Bindings(rules.Count == 0 ? null : rules))
+                {
+                    Declare(exchange, kind);
+                    BindHere(exchange, name, pattern);
+                }
+            }
+
+            SaveDefinitions();
+            return native.Count;
+        }
+    }
 
     internal object PortableGate => _gate;
 
@@ -46,7 +105,7 @@ public sealed partial class MacbethBroker
         object result = operation switch
         {
             "queue.create" => ProposeQueue(a[0]!, JsonSerializer.Deserialize<List<RoutingRule>>(a[1]!), JsonSerializer.Deserialize<QueueOptions>(a[2]!)!),
-            "queue.enqueue" => ProposeEnqueue(a[0]!, (int)Long(1), a[2]!, a[3]!),
+            "queue.enqueue" => ProposeEnqueue(a[0]!, (int)Long(1), a[2]!, a[3]!, a[5]),
             "queue.dequeue" => ProposeDequeue(a[0]!, (int)Long(1), a[2] is null ? null : (long)TimeSpan.FromTicks(Long(2)).TotalMilliseconds),
             "queue.ack" => IsLineWord(a[1]!) && Propose<bool>(IsLineQueueName(a[0]!) ? "RS" : "AQ", (IsLineQueueName(a[0]!) ? "QACK " : "ack ") + $"{a[0]} {a[1]}"),
             "queue.nack" => IsLineWord(a[1]!) && Run("RS", string.Create(CultureInfo.InvariantCulture,
@@ -63,7 +122,8 @@ public sealed partial class MacbethBroker
             "exchange.delete" => Run("AQ", $"xdelete {a[0]}"),
             "exchange.bind" => Run("AQ", $"xbind {a[0]} {a[1]} {B64(a[2]!)}"),
             "exchange.unbind" => Run("AQ", $"xunbind {a[0]} {a[1]} {B64(a[2]!)}"),
-            "exchange.publish" => ProposeExchangePublish(a[0]!, a[1]!, a[2]!, a.Length > 4 ? (int)Long(4) : 0),
+            "exchange.publish" => ProposeExchangePublish(a[0]!, a[1]!, a[2]!, a[3], a.Length > 4 ? (int)Long(4) : 0),
+            "retain" => Run("AQ", $"retain {a[2]} {B64(a[0]!)} {Optional(a[3])} {a[1]}"),
             "stream.create" => ProposeStream(a[0]!, JsonSerializer.Deserialize<List<RoutingRule>>(a[1]!) ?? []),
             "stream.commit" => Run("AQ", $"commit {a[0]} {a[1]} {a[2]}"),
             "acl.add" => Run("AQ", $"acl + {B64(a[0]!)} {a[1]} {B64(a[2]!)} {a[3]}") is not null,
@@ -73,54 +133,36 @@ public sealed partial class MacbethBroker
         return (T)result;
     }
 
+    private static string Optional(string? text) => text is null ? "-" : B64(text);
+
+    private static (string Exchange, string Kind, string Pattern) Binding(RoutingRule rule)
+    {
+        if (rule.Pattern.AsSpan().IndexOfAny('\n', '\r') >= 0) throw new ArgumentException("A rule has no line breaks.");
+        var kind = rule.Type.ToString().ToLowerInvariant();
+        return ("http." + kind, kind, rule.Type == ExchangeType.Fanout && rule.Pattern.Length == 0 ? "all" : rule.Pattern);
+    }
+
+    /// <summary>The bindings that stand for the rules of a queue: without rules it takes every publish.</summary>
+    private static List<(string Exchange, string Kind, string Pattern)> Bindings(IReadOnlyList<RoutingRule>? rules) =>
+        rules is not { Count: > 0 }
+            ? [("http.fanout", "fanout", "all")]
+            // A direct rule with no topic takes none (the line protocol makes it).
+            : rules.Where(r => r is not { Type: ExchangeType.Direct, Pattern: "" }).Select(Binding).ToList();
+
     private QueueLeaseEngine ProposeQueue(string name, List<RoutingRule>? rules, QueueOptions options)
     {
         if (GetQueue(name) is { } existing) return existing;
-
-        // Without rules a queue takes every publish; a direct rule with no topic takes none (the line protocol makes it).
-        var bindings = rules is not { Count: > 0 }
-            ? [("http.fanout", "fanout", "all")]
-            : rules.Where(r => r is not { Type: ExchangeType.Direct, Pattern: "" }).Select(r => r.Type switch
-            {
-                ExchangeType.Direct when IsLineWord(r.Pattern) => ("http.direct", "direct", r.Pattern),
-                ExchangeType.Topic when IsLineWord(r.Pattern) => ("http.topic", "topic", r.Pattern),
-                ExchangeType.Fanout => ("http.fanout", "fanout", "all"),
-                _ => throw new NotSupportedException("In a cluster that mixes .NET and Rust nodes a queue rule is direct, topic or fanout, without spaces."),
-            }).ToList();
-
+        if (!IsLineWord(name)) throw new ArgumentException("In a cluster that mixes .NET and Rust nodes a queue name has no spaces.", nameof(name));
         var ttl = options.MessageTtl is { } t ? ((long)t.TotalMilliseconds).ToString(CultureInfo.InvariantCulture) : "-";
         var length = options.MaxLength?.ToString(CultureInfo.InvariantCulture) ?? "-";
-        var lease = (long)options.DefaultLeaseDuration.TotalMilliseconds;
-        QueueLeaseEngine queue;
-        if (options.ClientData is { } data)
-        {
-            // The AMQP queues: the same command the Rust AMQP server uses.
-            queue = Propose<QueueLeaseEngine>("AQ", string.Create(CultureInfo.InvariantCulture,
-                $"create {name} {ttl} {length} {options.MaxDeliveries} {B64(data)}"));
-        }
-        else
-        {
-            if (!IsLineQueueName(name)) throw new ArgumentException("In a cluster that mixes .NET and Rust nodes a queue name is 1-64 letters, digits, '-', '_' or '.'.", nameof(name));
-            if (options.DeadLetterTopic is { } topic && (!IsLineWord(topic) || topic.Contains('='))) throw new ArgumentException("The dead-letter topic cannot hold spaces or '='.", nameof(options));
-            var extra = (options.DeadLetterTopic is null ? "" : " " + options.DeadLetterTopic)
-                + (ttl == "-" ? "" : " ttl=" + ttl) + (length == "-" ? "" : " max=" + length);
-            queue = Propose<QueueLeaseEngine>("RS", string.Create(CultureInfo.InvariantCulture, $"QCREATE {name} {options.MaxDeliveries} {lease}{extra}"));
-        }
-
-        foreach (var (exchange, kind, pattern) in bindings)
-        {
-            Propose<object>("AQ", $"xdeclare {exchange} {kind}");
-            Propose<object>("AQ", $"xbind {exchange} {name} {B64(pattern)}");
-        }
-
-        return queue;
+        var bound = string.Concat(Bindings(rules).Select(b => $" {b.Exchange}:{b.Kind}:{B64(b.Pattern)}"));
+        // One command: the queue is never there without its bindings.
+        return Propose<QueueLeaseEngine>("AQ", string.Create(CultureInfo.InvariantCulture,
+            $"queue {name} {ttl} {length} {options.MaxDeliveries} {(long)options.DefaultLeaseDuration.TotalMilliseconds} {Optional(options.DeadLetterTopic)} {Optional(options.ClientData)}{bound}"));
     }
 
-    private object ProposeEnqueue(string queue, int priority, string topic, string payload) =>
-        // The line protocol cannot say an empty payload or a topic with spaces: then the topic is the queue, as for AMQP.
-        payload.Length > 0 && topic != queue && IsLineWord(topic) && TopicMatcher.IsValidTopicName(topic) && IsLineQueueName(queue)
-            ? Propose<object>("RS", string.Create(CultureInfo.InvariantCulture, $"QPUB {queue} {topic} {payload} {priority}"))
-            : Propose<object>("AQ", string.Create(CultureInfo.InvariantCulture, $"enqueue {queue} {priority} {payload}"));
+    private object ProposeEnqueue(string queue, int priority, string topic, string payload, string? key) =>
+        Propose<object>("AQ", string.Create(CultureInfo.InvariantCulture, $"put {queue} {priority} {B64(topic)} {Optional(key)} {payload}"));
 
     private object ProposeDequeue(string queue, int max, long? leaseMs)
     {
@@ -143,26 +185,13 @@ public sealed partial class MacbethBroker
         return offsets.Count == 0 ? true : Propose<object>("AQ", $"drop {queue} {string.Join(',', offsets)}");
     }
 
-    private object ProposeExchangePublish(string exchange, string routingKey, string payload, int priority)
-    {
-        if (payload.Length > 0)
-        {
-            return Propose<object>("RS", string.Create(CultureInfo.InvariantCulture, $"XPUB {exchange} {routingKey} {payload} {priority}"));
-        }
-
-        // An empty payload cannot be said on the line protocol: one copy for each queue it goes to.
-        var queues = Exchanges.Route(exchange, routingKey).Where(q => GetQueue(q) is not null).Order(StringComparer.Ordinal).ToList();
-        foreach (var queue in queues) Propose<object>("AQ", string.Create(CultureInfo.InvariantCulture, $"enqueue {queue} {priority} "));
-        return queues.Count;
-    }
+    private object ProposeExchangePublish(string exchange, string routingKey, string payload, string? key, int priority) =>
+        Propose<object>("AQ", string.Create(CultureInfo.InvariantCulture, $"route {exchange} {B64(routingKey)} {priority} {Optional(key)} {payload}"));
 
     private StreamEngine ProposeStream(string name, List<RoutingRule> rules)
     {
         if (GetStream(name) is { } existing) return existing;
-        if (!IsLineWord(name) || rules.Any(r => r.Type is not (ExchangeType.Direct or ExchangeType.Topic or ExchangeType.Fanout)))
-        {
-            throw new NotSupportedException("In a cluster that mixes .NET and Rust nodes a stream rule is direct, topic or fanout, and the name has no spaces.");
-        }
+        if (!IsLineWord(name)) throw new ArgumentException("In a cluster that mixes .NET and Rust nodes a stream name has no spaces.", nameof(name));
 
         var words = string.Concat(rules.Select(r => $" {r.Type.ToString().ToLowerInvariant()} {B64(r.Pattern)}"));
         return Propose<StreamEngine>("AQ", $"stream {name}{words}");
@@ -323,6 +352,38 @@ public sealed partial class MacbethBroker
             case ["create", var name, var ttl, var length, var deliveries, var settings]:
                 return CreateHere(name, int.Parse(deliveries, CultureInfo.InvariantCulture), 30_000,
                     long.TryParse(ttl, out var t) ? t : null, int.TryParse(length, out var n) ? n : null, null, Utf8(settings));
+            case ["queue", var name, var ttl, var length, var deliveries, var lease, var deadLetter, var settings, .. var bound]:
+            {
+                var existing = _queues.ContainsKey(name);
+                var queue = CreateHere(name, int.Parse(deliveries, CultureInfo.InvariantCulture), long.Parse(lease, CultureInfo.InvariantCulture),
+                    long.TryParse(ttl, out var ms) ? ms : null, int.TryParse(length, out var max) ? max : null,
+                    deadLetter == "-" ? null : Utf8(deadLetter), settings == "-" ? null : Utf8(settings));
+                foreach (var binding in existing && PortableRules(name).Count > 0 ? [] : bound)
+                {
+                    var part = binding.Split(':');
+                    Declare(part[0], part[1]);
+                    BindHere(part[0], name, Utf8(part[2]));
+                }
+
+                return queue;
+            }
+
+            case ["put", var name, var priority, var topic, var key, var payload]:
+                return EnqueueHere(name, Utf8(topic), Bytes(payload), int.Parse(priority, CultureInfo.InvariantCulture), key == "-" ? null : Utf8(key)) is { } put
+                    ? (long)put : throw new KeyNotFoundException($"Queue '{name}' does not exist.");
+            case ["route", var exchange, var routingKey, var priority, var key, var payload]:
+            {
+                if (Exchanges.TypeOf(exchange) is null) throw new KeyNotFoundException($"Exchange '{exchange}' does not exist.");
+                var (to, bytes, kept) = (Utf8(routingKey), Bytes(payload), key == "-" ? null : Utf8(key));
+                var delivered = 0;
+                foreach (var name in Exchanges.Route(exchange, to).Order(StringComparer.Ordinal))
+                {
+                    if (EnqueueHere(name, to, bytes, int.Parse(priority, CultureInfo.InvariantCulture), kept) is not null) delivered++;
+                }
+
+                return delivered;
+            }
+
             case ["delete", var name]:
             {
                 var existed = _portable.Remove(name);
@@ -358,9 +419,7 @@ public sealed partial class MacbethBroker
                 return Exchanges.Unbind(exchange, destination, Utf8(pattern), _log.NextOffset);
             case ["retain", var at, var topic, var key, var payload]:
             {
-                var message = new MessageEnvelope(Utf8(topic), Bytes(payload), long.Parse(at, CultureInfo.InvariantCulture), key == "-" ? null : Utf8(key));
-                _retained.Set(message);
-                _retained.Save(message.Topic);
+                Retained(new MessageEnvelope(Utf8(topic), Bytes(payload), long.Parse(at, CultureInfo.InvariantCulture), key == "-" ? null : Utf8(key)));
                 return true;
             }
 
@@ -407,10 +466,10 @@ public sealed partial class MacbethBroker
         return _queues[name] = new QueueLeaseEngine(name, core, this);
     }
 
-    private ulong? EnqueueHere(string name, string topic, byte[] payload, int priority)
+    private ulong? EnqueueHere(string name, string topic, byte[] payload, int priority, string? key = null)
     {
         if (!_portable.TryGetValue(name, out var queue)) return null;
-        var offset = queue.Enqueue(Replicating.Now, topic, payload, priority);
+        var offset = queue.Enqueue(Replicating.Now, topic, payload, priority, key);
         PublishDead(queue); // a full queue dead-letters its oldest
         return offset;
     }
@@ -428,7 +487,7 @@ public sealed partial class MacbethBroker
         var held = queue.Dequeue(Replicating.Now, max, leaseMs);
         PublishDead(queue);
         return held.Select(h => new Lease(h.Token, (long)h.Message.Offset,
-            new MessageEnvelope(h.Message.Topic, h.Message.Payload, Replicating.Now), h.ExpiresAtMs, h.Attempt)).ToList();
+            new MessageEnvelope(h.Message.Topic, h.Message.Payload, h.Message.BornMs, h.Message.Key), h.ExpiresAtMs, h.Attempt)).ToList();
     }
 
     /// <summary>A copy of each new dead letter goes to the dead-letter topic of its queue.</summary>
@@ -437,7 +496,7 @@ public sealed partial class MacbethBroker
         foreach (var message in queue.TakeDied())
         {
             if (queue.DeadLetterTopic is not { } topic) continue;
-            var copy = new MessageEnvelope(topic, message.Payload, Replicating.Now);
+            var copy = new MessageEnvelope(topic, message.Payload, Replicating.Now, message.Key);
             _log.AppendBuffered(copy);
             RaisePublished(copy);
             _toFeed.Add(copy);
@@ -452,7 +511,7 @@ public sealed partial class MacbethBroker
             var queues = RuleExchanges.Where(x => Exchanges.TypeOf(x) is not null)
                 .SelectMany(x => Exchanges.Route(x, envelope.Topic))
                 .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
-            foreach (var queue in queues) EnqueueHere(queue, envelope.Topic, envelope.Payload.ToArray(), 0);
+            foreach (var queue in queues) EnqueueHere(queue, envelope.Topic, envelope.Payload.ToArray(), 0, envelope.Key);
         }
     }
 
@@ -505,11 +564,7 @@ public sealed partial class MacbethBroker
             lines.Add($"ST {name}" + string.Concat(stream.Rules.Select(r => $" {r.Type.ToString().ToLowerInvariant()} {B64(r.Pattern)}")));
         }
 
-        foreach (var message in _retained.Messages.OrderBy(m => m.Topic, StringComparer.Ordinal))
-        {
-            lines.Add(string.Create(CultureInfo.InvariantCulture,
-                $"RM {message.TimestampMs} {B64(message.Topic)} {(message.Key is null ? "-" : B64(message.Key))} {Convert.ToBase64String(message.Payload.Span)}"));
-        }
+        ExportRetained(lines);
 
         // The Rust server keeps the offsets of streams with those of the line protocol, as s~stream~group.
         foreach (var (name, stream) in _streams.OrderBy(s => s.Key, StringComparer.Ordinal))
@@ -522,15 +577,31 @@ public sealed partial class MacbethBroker
         }
     }
 
+    private void Retained(MessageEnvelope message)
+    {
+        _retained.Set(message);
+        _retained.Save(message.Topic);
+    }
+
+    /// <summary>The retained messages, as lines both implementations read.</summary>
+    private void ExportRetained(List<string> lines)
+    {
+        foreach (var message in _retained.Messages.OrderBy(m => m.Topic, StringComparer.Ordinal))
+        {
+            lines.Add(string.Create(CultureInfo.InvariantCulture,
+                $"RM {message.TimestampMs} {B64(message.Topic)} {(message.Key is null ? "-" : B64(message.Key))} {Convert.ToBase64String(message.Payload.Span)}"));
+        }
+    }
+
+    private void ClearRetained()
+    {
+        foreach (var message in _retained.Messages.ToList()) Retained(message with { Payload = ReadOnlyMemory<byte>.Empty });
+    }
+
     private void ClearPortable()
     {
         _portable.Clear();
         _toFeed = [];
-        foreach (var message in _retained.Messages.ToList())
-        {
-            _retained.Set(message with { Payload = ReadOnlyMemory<byte>.Empty });
-            _retained.Save(message.Topic);
-        }
     }
 
     private void LoadPortableLine(string[] f)
@@ -549,7 +620,7 @@ public sealed partial class MacbethBroker
                 Exchanges.Declare(f[1], Enum.Parse<ExchangeType>(f[2], ignoreCase: true));
                 break;
             case "RB":
-                Exchanges.Bind(f[1], f[2], f[3], 0);
+                Exchanges.Bind(f[1], f[2], string.Join(' ', f[3..]), 0);
                 break;
             case "ST":
                 PutStream(f[1], f[2..]);

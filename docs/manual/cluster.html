@@ -70,9 +70,28 @@ Macbeth__Cluster__PartitionGroups=3                         # .NET (ClusterOptio
 <li>Members are added and removed as usual; every group follows. Removing a node needs at least 3 members.</li>
 <li>Each group keeps its data beside the main one (<code>groups/g0</code> under the .NET data directory; <code>data.group0*</code> for Rust). .NET and Rust nodes can be mixed.</li>
 </ul>
+<h2>Mixed .NET and Rust clusters</h2>
+<p>Partitioned topics, transactions and plain messages mean the same on both implementations. Queues do not by default, so a cluster that has Rust servers and needs queues, exchanges or streams takes one setting on <b>every .NET node</b>: <code>Macbeth:Cluster:Portable=true</code> (in code, <code>BrokerOptions.Portable</code>). Rust servers need none. From 0.2.0.</p>
+<p>A portable .NET node applies the same replicated commands as a Rust server, with the same queue rules: queues hold their own copy of each message (topic, payload, key, time, priority), so leases, lease tokens, order, dead letters, retained messages, ACL changes and snapshots are the same whoever leads. The .NET API, the line protocol and AMQP work as usual.</p>
+<h3>A cluster that already has queues</h3>
+<p>Queues made without the setting are converted once, keeping messages, leases, delayed retries and dead letters:</p>
+<ol>
+<li>Upgrade every .NET node to 0.2.0 and restart it with <code>Portable=true</code>. Until the conversion the queues work as before.</li>
+<li>Ask the leader: <code>POST /cluster/queues/convert</code> (admin) or <code>broker.ConvertQueues()</code>.</li>
+<li>Only now add the Rust servers (<code>--cluster-join</code>, then add the node).</li>
+</ol>
+<p>Back up the data directories first: there is no way back. A queue name with a space stops the conversion (empty and delete that queue first). Do not add a Rust node before the conversion.</p>
+<ul>
+<li>Queue names have no spaces. Offsets are numbered per queue.</li>
+<li>Queues are kept in memory and rebuilt from the replicated log and snapshots.</li>
+<li>Without the setting, a mixed cluster refuses queue, exchange and stream commands.</li>
+<li>Upgrade all nodes together: 0.1.0 nodes cannot read what 0.2.0 writes.</li>
+</ul>
+<h2>Election time</h2>
+<p>A node starts an election after 600 to 1200 ms without a leader. On slow or heavily loaded machines that happens although nothing is wrong: raise it with <code>--cluster-election-ms</code> (Rust) or <code>Macbeth:Cluster:ElectionMs</code> (.NET, <code>ClusterOptions.ElectionTimeout</code>), 150 to 60000, the same on every node. A real failure is then noticed later.</p>
 <h2>Not replicated</h2>
 <ul>
-<li>MQTT retained messages and sessions, deduplication keys, presence: they stay on the node that has them. A last will sent to a follower is lost.</li>
+<li>MQTT sessions, deduplication keys, presence: they stay on the node that has them. A last will sent to a follower is lost. Retained messages are replicated, except in a mixed cluster whose .NET nodes are not portable.</li>
 <li>Compaction by key is off.</li>
 </ul>
 <h2>Limits</h2>
@@ -94,6 +113,7 @@ Macbeth__Cluster__PartitionGroups=3                         # .NET (ClusterOptio
 <li>Membership, on both implementations: 150 simulated runs adding and removing voters under losses, partitions, crashes and snapshots; real servers adding nodes, removing stopped ones and the leader, and restarting; a mixed cluster admitting a Rust node and removing another.</li>
 <li>Snapshots, on both implementations: a transfer cut half way leaves the node as before; a leader with outdated knowledge of a follower still sends it everything; a node deleted and restarted gets the whole state, with or without a shortened log; retention trims all nodes alike (three .NET nodes by age, three Rust servers by size). Also one mixed cluster with a snapshot every 8 entries. A crash of the process in the middle of receiving a snapshot has not been tested directly.</li>
 <li>Three real Rust servers with mutual TLS; three .NET nodes with mutual TLS; one .NET node with two Rust servers. In the first two, queues, exchanges, partitioned topics, offsets, transactions and lease tokens are checked after the leader stops and after it returns; in the mixed one, partitioned topics and transactions.</li>
+<li>One portable .NET node with two Rust servers: queues, leases taken on one implementation and confirmed on the other, priorities, dead letters and dead-letter topic, exchanges, stream offsets, the line protocol and AMQP on the .NET node, AMQP consumed on a Rust server, and a wiped node of each kind rebuilt from a snapshot of the other. Also TTL, delayed retries, headers and words rules, keys, ACL changes and retained messages; and a three-node .NET cluster whose queues are converted before a Rust server joins.</li>
 <li>Not tested: machines on a real network, long runs, full disks, or an external checker such as Jepsen.</li>
 </ul>
 <h2>Performance</h2>

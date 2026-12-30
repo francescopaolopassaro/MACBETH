@@ -99,12 +99,15 @@ pub fn decode_stream(words: &[&str]) -> Option<(String, Vec<Rule>)> {
 
 /// As `RoutingRule` in .NET: without rules everything is taken.
 fn takes(rules: &[Rule], topic: &str) -> bool {
-    rules.is_empty()
+    // What a .NET node put straight into a queue before it became portable is not part of any stream.
+    !topic.starts_with("$q/") && (rules.is_empty()
         || rules.iter().any(|r| match r.kind.as_str() {
             "fanout" => true,
             "direct" => r.pattern == topic,
+            "headers" => crate::exchanges::headers_match(&r.pattern, topic),
+            "words" => crate::exchanges::words_match(&r.pattern, topic),
             _ => matches(&r.pattern, topic),
-        })
+        }))
 }
 
 /// The group of a stream in the offsets of the log. `~` is not allowed in a name of the line protocol, so its

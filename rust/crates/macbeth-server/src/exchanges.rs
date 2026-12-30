@@ -27,6 +27,11 @@ pub struct Exchanges {
 }
 
 impl Exchanges {
+    /// The exchanges and their types, by name.
+    pub(crate) fn kinds(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.kinds.iter().map(|(name, kind)| (name.as_str(), kind.as_str()))
+    }
+
     pub fn open(file: PathBuf) -> io::Result<Self> {
         let mut exchanges = Self { file, ..Self::default() };
         let text = match std::fs::read_to_string(&exchanges.file) {
@@ -39,8 +44,8 @@ impl Exchanges {
                 ["X", name, kind] => {
                     exchanges.kinds.insert(name.into(), kind.into());
                 }
-                ["B", exchange, queue, pattern] => {
-                    exchanges.bindings.insert((exchange.into(), queue.into(), pattern.into()));
+                ["B", exchange, queue, ref pattern @ ..] if !pattern.is_empty() => {
+                    exchanges.bindings.insert((exchange.into(), queue.into(), pattern.join(" ")));
                 }
                 _ => {}
             }
@@ -79,8 +84,8 @@ impl Exchanges {
             ["RX", name, kind] => {
                 self.kinds.insert(name.into(), kind.into());
             }
-            ["RB", exchange, queue, pattern] => {
-                self.bindings.insert((exchange.into(), queue.into(), pattern.into()));
+            ["RB", exchange, queue, ref pattern @ ..] if !pattern.is_empty() => {
+                self.bindings.insert((exchange.into(), queue.into(), pattern.join(" ")));
             }
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad snapshot")),
         }
@@ -115,7 +120,8 @@ impl Exchanges {
             Some("words") => !pattern.chars().any(|c| c.is_whitespace() || c.is_control()),
             Some(_) => true,
         };
-        if !valid {
+        // A line break would cut the line that keeps the binding.
+        if !valid || pattern.contains(['\n', '\r']) {
             return Ok(Err("bad pattern"));
         }
         if self.bindings.len() >= MAX_BINDINGS {
@@ -205,7 +211,7 @@ fn is_headers_pattern(pattern: &str) -> bool {
     }
 }
 
-fn headers_match(pattern: &str, headers: &str) -> bool {
+pub(crate) fn headers_match(pattern: &str, headers: &str) -> bool {
     let present: BTreeSet<&str> = headers.split(',').collect();
     let mut parts = pattern.split(',');
     match parts.next() {
@@ -217,7 +223,7 @@ fn headers_match(pattern: &str, headers: &str) -> bool {
 
 /// The AMQP topic exchange: words separated by dots, `*` for one word, `#` for any number.
 /// Linear in the two lengths: no pattern can make it slow.
-fn words_match(pattern: &str, key: &str) -> bool {
+pub(crate) fn words_match(pattern: &str, key: &str) -> bool {
     let words: Vec<&str> = key.split('.').collect();
     // reached[i]: the pattern so far matches the first i words.
     let mut reached = vec![false; words.len() + 1];
@@ -297,7 +303,7 @@ pub fn handle(line: &str, state: &State, out: &mut impl Write) -> io::Result<()>
             let Some(queues) = state.exchanges.lock().unwrap().route(exchange, routing_key) else { return writeln!(out, "ERR no such exchange") };
             let mut delivered = 0;
             for queue in queues {
-                if enqueue(state, &queue, routing_key, &payload, priority)?.is_some() {
+                if enqueue(state, &queue, routing_key, &payload, priority, None)?.is_some() {
                     delivered += 1;
                 }
             }

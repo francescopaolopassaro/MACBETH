@@ -56,6 +56,7 @@ public sealed class AmqpClusterTests : IAsyncLifetime
         var others = Enumerable.Range(0, 3).Where(o => o != i).ToList();
         var node = ClusterNode.Start(broker, new ClusterOptions
         {
+            ElectionTimeout = TimeSpan.FromSeconds(3),
             NodeId = "n" + i,
             Listen = "127.0.0.1:" + (raft + i),
             Peers = others.ToDictionary(o => "n" + o, o => "127.0.0.1:" + (raft + o)),
@@ -80,7 +81,7 @@ public sealed class AmqpClusterTests : IAsyncLifetime
         var others = Enumerable.Range(0, 3).Where(o => o != i).ToList();
         var peers = string.Join(' ', others.Select(o => $"--cluster-peer n{o}=127.0.0.1:{raft + o} --amqp-peer n{o}=127.0.0.1:{amqp + o}"));
         var start = new ProcessStartInfo(RustExe,
-            $"--data \"{Path.Combine(_root, "r" + i)}\" --port {amqp + 100 + i} --mqtt-port 0 --amqp-port {amqp + i} --cluster-id n{i} --cluster-listen 127.0.0.1:{raft + i} --cluster-snapshot-entries 20 {peers}")
+            $"--data \"{Path.Combine(_root, "r" + i)}\" --port {amqp + 100 + i} --mqtt-port 0 --amqp-port {amqp + i} --cluster-id n{i} --cluster-listen 127.0.0.1:{raft + i} --cluster-snapshot-entries 20 --cluster-election-ms 3000 {peers}")
         { UseShellExecute = false, CreateNoWindow = true };
         start.Environment["MACBETH_CLUSTER_TOKEN"] = Token;
         var process = Process.Start(start)!;
@@ -239,14 +240,30 @@ public sealed class AmqpClusterTests : IAsyncLifetime
     /// <summary>The node that leads, from the servers' own status.</summary>
     private async Task<int> LeaderAsync(string kind, int raft, int amqp)
     {
-        if (kind == "net") return Enumerable.Range(0, 3).First(i => _nodes[i] is { Role: RaftRole.Leader });
-        for (var i = 0; i < 3; i++)
+        // There is none while an election runs.
+        for (var clock = Stopwatch.StartNew(); clock.Elapsed < TimeSpan.FromSeconds(30); await Task.Delay(100))
         {
-            using var client = new System.Net.Sockets.TcpClient();
-            await client.ConnectAsync("127.0.0.1", amqp + 100 + i);
-            using var reader = new StreamReader(client.GetStream());
-            await client.GetStream().WriteAsync("CLUSTER\n"u8.ToArray());
-            if ((await reader.ReadLineAsync())!.Contains(" leader ", StringComparison.OrdinalIgnoreCase)) return i;
+            for (var i = 0; i < 3; i++)
+            {
+                if (kind == "net")
+                {
+                    if (_nodes[i] is { Role: RaftRole.Leader }) return i;
+                    continue;
+                }
+
+                try
+                {
+                    using var client = new System.Net.Sockets.TcpClient();
+                    await client.ConnectAsync("127.0.0.1", amqp + 100 + i);
+                    using var reader = new StreamReader(client.GetStream());
+                    await client.GetStream().WriteAsync("CLUSTER\n"u8.ToArray());
+                    if ((await reader.ReadLineAsync())!.Contains(" leader ", StringComparison.OrdinalIgnoreCase)) return i;
+                }
+                catch (System.Net.Sockets.SocketException)
+                {
+                    // that node is stopped
+                }
+            }
         }
 
         throw new InvalidOperationException("no leader");

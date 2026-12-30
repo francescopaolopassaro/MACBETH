@@ -116,7 +116,12 @@ public sealed partial class MacbethBroker
                     .Select(group => string.Create(CultureInfo.InvariantCulture, $"NG {name} {group} {stream.GetCommitted(group)}")));
             }
 
-            if (!Portable) Exchanges.Export(lines);
+            if (!Portable)
+            {
+                Exchanges.Export(lines);
+                lines.Add("NH"); // the retained messages follow: what a node holds of its own is replaced
+                ExportRetained(lines);
+            }
         }
 
         ExportAcl(lines);
@@ -134,7 +139,12 @@ public sealed partial class MacbethBroker
             foreach (var queue in _queues.Values) queue.Dispose();
             _queues.Clear();
             _streams.Clear();
-            if (Portable) ClearPortable();
+            if (PortableConfigured)
+            {
+                ClearPortable();
+                // A portable snapshot holds all the retained messages. One of .NET says so with NH, below.
+                if (!lines.Any(l => l.StartsWith('N'))) ClearRetained();
+            }
             _transactionProducers.Clear();
             Exchanges.Clear();
             var streams = Path.Combine(_dataDirectory, "streams");
@@ -153,6 +163,12 @@ public sealed partial class MacbethBroker
                     break;
                 case "LS":
                     break; // applied at the end
+                case "NH":
+                    lock (_gate) ClearRetained();
+                    break;
+                case "RM" when !PortableConfigured:
+                    lock (_gate) ApplyShared(["retain", f[1], f[2], f[3], f[4]]);
+                    break;
                 case "MB":
                     break; // the voters: the cluster node reads it
                 case "AC":
@@ -174,7 +190,8 @@ public sealed partial class MacbethBroker
                 default:
                     lock (_gate)
                     {
-                        if (Portable && f[0] != "X") LoadPortableLine(f);
+                        // Lines of .NET alone start with N: a portable node reads them too, until its queues are converted.
+                        if (PortableConfigured && f[0] != "X" && (f[0] == "RM" || !f[0].StartsWith('N'))) LoadPortableLine(f);
                         else LoadOwnLine(f);
                     }
 

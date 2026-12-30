@@ -497,6 +497,7 @@ impl Broker {
             subs.retain(|s| !Arc::ptr_eq(&s.conn, &old));
             let _ = old.socket.shutdown(std::net::Shutdown::Both);
         }
+        self.state.mqtt_connected.store(live.len(), Ordering::Relaxed);
         self.expire_sessions();
         let mut sessions = self.sessions.lock().unwrap();
         if conn.clean_session {
@@ -582,6 +583,7 @@ impl Broker {
             return;
         }
         live.remove(&conn.id);
+        self.state.mqtt_connected.store(live.len(), Ordering::Relaxed);
         let mine: Vec<(String, u8)> = subs.iter().filter(|s| Arc::ptr_eq(&s.conn, conn)).map(|s| (s.filter.clone(), s.qos)).collect();
         subs.retain(|s| !Arc::ptr_eq(&s.conn, conn));
         let mut sessions = self.sessions.lock().unwrap();

@@ -29,7 +29,7 @@ Macbeth__Amqp__Peers__n1=host1:5672</pre>
 <li>Exclusive and auto-delete queues are removed at the change of leader.</li>
 <li>A message is at most 1 MiB (8 MiB on a single node).</li>
 <li>Every queue of the cluster is served by the one leader: queues are not spread over the nodes, and no throughput has been measured. A consumer costs one entry of the replicated log for each batch it takes.</li>
-<li>All nodes must be of the same implementation (a mixed .NET and Rust cluster cannot replicate queues).</li>
+<li>In a mixed .NET and Rust cluster every .NET node needs <code>Macbeth:Cluster:Portable=true</code> (see <a href="cluster.html">cluster</a>).</li>
 </ul>
 <h2>What works</h2>
 <table>

@@ -31,7 +31,8 @@ Exchanges, group commit, partitioned topics with consumer groups and idempotent 
 | Accounts, secrets and tenant state in Redis, shared between the two (tried with a stand-in, not a real Redis) | yes | yes |
 | PostgreSQL as the other choice of database, setup wizard (`--setup`) with a shared file | yes | yes |
 | ACL changes kept and replicated; lockout after wrong passwords | yes | yes |
-| Cluster that mixes the two, for queues, exchanges, streams and retained messages | no | no |
+| Cluster that mixes the two, for queues, exchanges, streams and AMQP (.NET nodes with `Portable`) | yes | yes |
+| Retained messages replicated (also from a .NET node) | yes | yes |
 
 ## Also open
 
@@ -41,6 +42,7 @@ Exchanges, group commit, partitioned topics with consumer groups and idempotent 
 - A cluster test across real machines, long runs, disk-full and an external consistency checker.
 - Measurements against RabbitMQ and Kafka on the same machine (needs Docker), consume side and long runs, before any claim of being faster.
 - Group commit on a single node for partitioned topics, queue journals, MQTT sessions and transactions.
-- Mixed .NET/Rust clusters cannot replicate queues (their queue models differ).
+- Mixed clusters: queues are kept in memory; offsets are numbered per queue; the conversion of existing .NET queues cannot be undone and has one test.
+- Cluster tests need a longer election time when the whole suite runs at once.
 - Deferred by decision: Terraform, Docker, Kubernetes on a real cluster, Arduino, Raspberry.
-- NuGet and crates.io: 0.1.0 published on 2026-12-30. A new version needs explicit authorization and a version number.
+- NuGet, crates.io and Docker Hub: 0.2.0. A new version needs explicit authorization and a version number. No arm64 images.

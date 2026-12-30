@@ -2,10 +2,12 @@ using System.Diagnostics;
 using System.Net.Sockets;
 using System.Text;
 using Macbeth.Core;
+using Macbeth.Core.Security;
 using Macbeth.Delivery;
 using Macbeth.Delivery.Replication;
 using Macbeth.Protocol.Amqp;
 using Macbeth.Protocol.Line;
+using Macbeth.Protocol.Mqtt;
 using RabbitMQ.Client;
 using ExchangeType = Macbeth.Delivery.ExchangeType;
 using Macbeth.Sdk;
@@ -37,7 +39,7 @@ public sealed class MixedClusterTests : IAsyncLifetime
 
     private void StartDotnet()
     {
-        _broker = new MacbethBroker(Path.Combine(_root, "dotnet"), new BrokerOptions { Replicated = true, Portable = true });
+        _broker = new MacbethBroker(Path.Combine(_root, "dotnet"), new BrokerOptions { Replicated = true, Portable = true, Acl = new TopicAcl() });
         _node = ClusterNode.Start(_broker, new ClusterOptions
         {
             NodeId = "n0",
@@ -45,6 +47,7 @@ public sealed class MixedClusterTests : IAsyncLifetime
             Peers = new Dictionary<string, string> { ["n1"] = "127.0.0.1:" + Raft[1], ["n2"] = "127.0.0.1:" + Raft[2] },
             Token = Token,
             SnapshotEntries = 8,
+            ElectionTimeout = TimeSpan.FromSeconds(3),
         });
     }
 
@@ -58,7 +61,7 @@ public sealed class MixedClusterTests : IAsyncLifetime
     private async Task StartRustAsync(int i)
     {
         var peers = string.Join(' ', new[] { 0, 1, 2 }.Where(o => o != i).Select(o => $"--cluster-peer n{o}=127.0.0.1:{Raft[o]}"));
-        var start = new ProcessStartInfo(_exe, $"--data \"{Path.Combine(_root, "r" + i)}\" --port {Line[i]} --mqtt-port 0 --amqp-port {19920 + i} --cluster-id n{i} --cluster-listen 127.0.0.1:{Raft[i]} --cluster-snapshot-entries 8 {peers}")
+        var start = new ProcessStartInfo(_exe, $"--data \"{Path.Combine(_root, "r" + i)}\" --port {Line[i]} --mqtt-port {19930 + i} --amqp-port {19920 + i} --cluster-id n{i} --cluster-listen 127.0.0.1:{Raft[i]} --cluster-snapshot-entries 8 --cluster-election-ms 3000 {peers}")
         { UseShellExecute = false, CreateNoWindow = true };
         start.Environment["MACBETH_CLUSTER_TOKEN"] = Token;
         _servers[i] = Process.Start(start)!;
@@ -192,8 +195,24 @@ public sealed class MixedClusterTests : IAsyncLifetime
         // Before any Rust node is asked anything: what comes next must be behind the copy on every node.
         _broker.GetQueue("losses")!.EnqueueWithPriority(Message("direct", "later"), 0);
 
+        // Headers and words rules, a long name, the key, a time to live, a delayed retry, ACL and a retained message.
+        var longName = "colours-" + new string('x', 80);
+        _broker.CreateQueue(longName, [new RoutingRule(ExchangeType.Headers, "any,color=red")]);
+        _broker.CreateQueue("words", [new RoutingRule(ExchangeType.Words, "it.*")]);
+        _broker.Publish(new MessageEnvelope("color=red", Bytes("red"), 1234, "key 1"));
+        _broker.Publish(Message("it.sport", "word"));
+        _broker.CreateQueue("brief", [new RoutingRule(ExchangeType.Topic, "brief")], new QueueOptions { MessageTtl = TimeSpan.FromSeconds(2) });
+        _broker.Publish(Message("brief", "too old soon"));
+        _broker.CreateQueue("retry", [new RoutingRule(ExchangeType.Topic, "retry")], new QueueOptions { MaxDeliveries = 5 });
+        _broker.Publish(Message("retry", "again later"));
+        var retried = Assert.Single(_broker.GetQueue("retry")!.Dequeue(1));
+        Assert.True(_broker.GetQueue("retry")!.Nack(retried.Token, TimeSpan.FromSeconds(3)));
+        _broker.AddAclRule(new AclRule("eve", AclAction.Publish, "secret/#", Allow: false));
+        _broker.Publish(Message("state/net", "kept by .net"), retain: true);
+
         foreach (var i in new[] { 1, 2 })
         {
+            await WaitAsync("the delayed retry on a Rust node", async () => await _clients[i]!.QueueStatsAsync("retry") is { Delayed: 1, Ready: 0 });
             await WaitAsync("the queue on a Rust node", async () => await _clients[i]!.QueueStatsAsync("net") is { Ready: 2, Leased: 1 });
             await WaitAsync("the exchange on a Rust node", async () => await _clients[i]!.QueueStatsAsync("bound") is { Ready: 1 });
         }
@@ -201,6 +220,20 @@ public sealed class MixedClusterTests : IAsyncLifetime
         // ---- a Rust server takes over: the lease and the order are the same ----
         var leader = await LeadWithAsync(dotnet: false);
         var rust = _clients[leader]!;
+        var word = Assert.Single(await rust.QueueDequeueAsync("words"));
+        Assert.Equal("word", Encoding.UTF8.GetString(word.Payload));
+        Assert.True(await rust.QueueAckAsync("words", word.Token));
+        await WaitAsync("the time to live and the retry delay", async () => await rust.QueueStatsAsync("retry") is { Delayed: 1 } && await Task.Delay(4000).ContinueWith(_ => true));
+        Assert.Empty(await rust.QueueDequeueAsync("brief"));
+        Assert.Equal(1, (await rust.QueueStatsAsync("brief")).Dead);
+        var again = Assert.Single(await rust.QueueDequeueAsync("retry"));
+        Assert.Equal("again later", Encoding.UTF8.GetString(again.Payload));
+        Assert.True(await rust.QueueAckAsync("retry", again.Token));
+        await using (var mqtt = new MqttClient())
+        {
+            await mqtt.ConnectAsync("127.0.0.1", 19930 + leader, "sensor");
+            await mqtt.PublishAsync("state/rust", Bytes("kept by rust"), qos: 1, retain: true);
+        }
         Assert.Equal(["old", "later"], (await rust.QueueDequeueAsync("losses", 2)).Select(l => Encoding.UTF8.GetString(l.Payload)));
         Assert.True(await rust.QueueAckAsync("net", first.Token));
         var second = Assert.Single(await rust.QueueDequeueAsync("net"));
@@ -244,10 +277,17 @@ public sealed class MixedClusterTests : IAsyncLifetime
         for (var i = 0; i < 20; i++) await _clients[leader]!.PublishAsync("fill", Bytes("g" + i));
         Wipe("dotnet");
         StartDotnet();
-        await WaitAsync("the wiped .NET node", () => Task.FromResult(Has("net", 2, 0) && Has("bound", 0, 2) && _broker!.GetStream("audit")?.GetCommitted("billing") == 2));
+        await WaitAsync("the wiped .NET node", () => Task.FromResult(Has("net", 2, 0) && Has("bound", 0, 2) && _broker!.GetStream("audit")?.GetCommitted("billing") == 2
+            && !_broker!.Acl!.IsAllowed("eve", AclAction.Publish, "secret/x") && _broker!.GetRetained("state/+").Count == 2));
+        // All of this comes from the Rust leader's snapshot.
+        Assert.False(_broker!.Acl!.IsAllowed("eve", AclAction.Publish, "secret/x"));
+        Assert.Equal(["kept by .net", "kept by rust"], _broker.GetRetained("state/+").OrderBy(m => m.Topic, StringComparer.Ordinal).Select(Text));
+        Assert.Equal(1, _broker.DeadLetterCount("brief"));
         await LeadWithAsync(dotnet: true);
         Assert.Equal(["two", "three"], _broker!.GetQueue("net")!.Dequeue(10).Select(l => Text(l.Message)));
         Assert.Equal(1, _broker.PublishToExchange("ex", "a/d", Bytes("after")));
+        var red = Assert.Single(_broker.GetQueue(longName)!.Dequeue(1));
+        Assert.Equal(("red", "key 1", 1234L, "color=red"), (Text(red.Message), red.Message.Key, red.Message.TimestampMs, red.Message.Topic));
 
         // ---- the line protocol of the .NET node ----
         await using (var server = new LineServer(_broker, new LineServerOptions { Port = 19919 }))
@@ -291,6 +331,101 @@ public sealed class MixedClusterTests : IAsyncLifetime
             await using var connection = await ConnectAmqpAsync(19920);
             await using var channel = await ChannelAsync(connection);
             Assert.Equal(["from rust"], await DrainAsync(channel, "mq"));
+        }
+    }
+
+    [Fact]
+    public async Task Queues_of_a_dotnet_cluster_are_converted_and_then_a_rust_node_joins()
+    {
+        if (!File.Exists(_exe)) return;
+        int[] raft = [19941, 19942, 19943, 19944];
+        var brokers = new MacbethBroker?[3];
+        var nodes = new ClusterNode?[3];
+        void Start(int i, bool portable)
+        {
+            brokers[i] = new MacbethBroker(Path.Combine(_root, "c" + i), new BrokerOptions { Replicated = true, Portable = portable });
+            nodes[i] = ClusterNode.Start(brokers[i]!, new ClusterOptions
+            {
+                NodeId = "n" + i,
+                Listen = "127.0.0.1:" + raft[i],
+                Peers = Enumerable.Range(0, 3).Where(o => o != i).ToDictionary(o => "n" + o, o => "127.0.0.1:" + raft[o]),
+                Token = Token,
+                SnapshotEntries = 8,
+                ElectionTimeout = TimeSpan.FromSeconds(3),
+            });
+        }
+
+        void StopAll()
+        {
+            for (var i = 0; i < 3; i++)
+            {
+                nodes[i]?.Dispose();
+                brokers[i]?.Dispose();
+            }
+        }
+
+        async Task<MacbethBroker> LeaderAsync()
+        {
+            var leader = -1;
+            await WaitAsync("a .NET leader", () => Task.FromResult((leader = Array.FindIndex(nodes, n => n!.Role == RaftRole.Leader)) >= 0));
+            return brokers[leader]!;
+        }
+
+        try
+        {
+            for (var i = 0; i < 3; i++) Start(i, portable: false);
+            var broker = await LeaderAsync();
+            var jobs = broker.CreateQueue("jobs", [new RoutingRule(ExchangeType.Topic, "job/#")], new QueueOptions { MaxDeliveries = 2 });
+            broker.DeclareExchange("ex", ExchangeType.Fanout);
+            broker.CreateQueue("bound", [new RoutingRule(ExchangeType.Direct, "")]);
+            broker.Bind("ex", "bound", "all");
+            for (var m = 1; m <= 5; m++) broker.Publish(new MessageEnvelope("job/x", Bytes("m" + m), 100 + m, "k" + m));
+            broker.PublishToExchange("ex", "any", Bytes("through"));
+            var held = jobs.Dequeue(3);
+            Assert.True(jobs.Ack(held[0].Token));
+            Assert.True(jobs.Reject(held[1].Token)); // m2 is dead, m3 stays leased
+            StopAll();
+
+            // The same data, now with Portable: queues are as before until they are converted.
+            for (var i = 0; i < 3; i++) Start(i, portable: true);
+            broker = await LeaderAsync();
+            broker.Publish(new MessageEnvelope("job/x", Bytes("m6"), 106));
+            var converted = 0;
+            await WaitAsync("the conversion", () =>
+            {
+                broker = brokers[Array.FindIndex(nodes, n => n!.Role == RaftRole.Leader)]!;
+                converted = broker.ConvertQueues();
+                return Task.FromResult(true);
+            });
+            Assert.Equal(2, converted);
+            jobs = broker.GetQueue("jobs")!;
+            Assert.Equal((3, 1), (jobs.Stats().Ready, jobs.Stats().InFlight));
+            Assert.Equal(1, broker.DeadLetterCount("jobs"));
+            Assert.True(jobs.Ack(held[2].Token)); // the lease taken before the conversion still works
+            var next = Assert.Single(jobs.Dequeue(1));
+            Assert.Equal(("m4", "k4", 104L), (Text(next.Message), next.Message.Key, next.Message.TimestampMs));
+            broker.Publish(Message("job/x", "m7"));
+            Assert.Equal(3, jobs.Stats().Ready);
+            Assert.Equal(1, broker.PublishToExchange("ex", "any", Bytes("after")));
+
+            // Now a Rust server can join and is given the queues.
+            var peers = string.Join(' ', Enumerable.Range(0, 3).Select(o => $"--cluster-peer n{o}=127.0.0.1:{raft[o]}"));
+            var start = new ProcessStartInfo(_exe, $"--data \"{Path.Combine(_root, "r1")}\" --port {Line[1]} --mqtt-port 0 --cluster-id n3 --cluster-listen 127.0.0.1:{raft[3]} --cluster-snapshot-entries 8 --cluster-election-ms 3000 --cluster-join {peers}")
+            { UseShellExecute = false, CreateNoWindow = true };
+            start.Environment["MACBETH_CLUSTER_TOKEN"] = Token;
+            _servers[1] = Process.Start(start)!;
+            await WaitAsync("the Rust server", async () =>
+            {
+                try { _clients[1] ??= await MacbethRustClient.ConnectAsync("127.0.0.1", Line[1]); return true; }
+                catch (SocketException) { return false; }
+            });
+            nodes[Array.FindIndex(nodes, n => n!.Role == RaftRole.Leader)]!.AddNode("n3", "127.0.0.1:" + raft[3]);
+            await WaitAsync("the queues on the Rust node", async () => await _clients[1]!.QueueStatsAsync("jobs") is { Ready: 3, Leased: 1, Dead: 1 });
+            await WaitAsync("the exchange queue on the Rust node", async () => await _clients[1]!.QueueStatsAsync("bound") is { Ready: 2 });
+        }
+        finally
+        {
+            StopAll();
         }
     }
 

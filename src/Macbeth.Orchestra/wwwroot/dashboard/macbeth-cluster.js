@@ -9,6 +9,18 @@
   function setStatus(text, isError) {
     const el = $("status");
     el.textContent = text;
+    // The long output of a command that failed is folded away under one line that says what happened.
+    const failed = /^(kubectl|oc) failed/.exec(text);
+    if (failed) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      const output = document.createElement("pre");
+      summary.textContent = `No cluster answers from this server: ${failed[1]} failed. Show its output`;
+      output.textContent = text;
+      output.className = "logs";
+      details.append(summary, output);
+      el.replaceChildren(details);
+    }
     el.className = "status" + (isError ? " error" : "");
   }
 
@@ -30,6 +42,7 @@
         throw new Error("You must change the default password first.");
       }
       if (response.status === 401) {
+        $("loginBox").hidden = false;
         throw new Error("Log in to continue.");
       }
       const message = body && body.detail ? body.detail : body && body.error ? body.error : response.status + " " + response.statusText;
@@ -83,6 +96,7 @@
       });
       state.token = session.token;
       sessionStorage.setItem("macbeth.token", session.token);
+      $("loginBox").hidden = true;
       $("password").value = "";
       if (session.mustChangePassword) {
         $("changeBox").hidden = false;
@@ -195,5 +209,9 @@
     setStatus("Log stream stopped.");
   });
 
-  if (state.token) refresh();
+  // Who has logged in on the administration pages is logged in here too.
+  if (state.token) {
+    $("loginBox").hidden = true;
+    refresh();
+  }
 })();

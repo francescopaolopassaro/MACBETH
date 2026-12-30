@@ -302,7 +302,7 @@ public sealed partial class MacbethBroker : IDisposable
         }
 
         // Cluster mode: the leader replicates it (a follower throws NotLeaderException); it is appended and
-        // announced when committed. Retained messages stay on the node that got them.
+        // announced when committed. A retained message is then given to every node too.
         var cluster = Cluster;
         long offset = cluster?.Publish(envelope) ?? 0;
         lock (_gate)
@@ -313,19 +313,21 @@ public sealed partial class MacbethBroker : IDisposable
                 offset = _log.AppendBuffered(envelope);
             }
 
-            if (retain)
+            if (retain && cluster is null)
             {
                 _retained.Set(envelope);
             }
         }
 
-        if (retain)
+        if (retain && cluster is null)
         {
             _retained.Save(envelope.Topic);
         }
 
         if (cluster is not null)
         {
+            // Not in a mixed cluster without Portable: there is no command both implementations would take.
+            if (retain && !cluster.IsMixed) Replicate<object>("retain", Arguments(envelope));
             return offset;
         }
 
@@ -380,7 +382,7 @@ public sealed partial class MacbethBroker : IDisposable
         }
     }
 
-    private static MessageEnvelope DeadEnvelope(PortableQueue.Message message) => new(message.Topic, message.Payload, 0);
+    private static MessageEnvelope DeadEnvelope(PortableQueue.Message message) => new(message.Topic, message.Payload, message.BornMs, message.Key);
 
     /// <summary>Retained messages whose topic matches <paramref name="filter"/>.</summary>
     public IReadOnlyList<MessageEnvelope> GetRetained(string filter)

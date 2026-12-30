@@ -43,6 +43,12 @@ public sealed record ClusterOptions
     /// </summary>
     public long SnapshotEntries { get; init; } = 10_000;
 
+    /// <summary>
+    /// Shortest wait without a leader before an election (the longest is twice this). Longer on slow or busy
+    /// machines: fewer elections for nothing, a slower failover. 150 ms to 60 s.
+    /// </summary>
+    public TimeSpan ElectionTimeout { get; init; } = TimeSpan.FromMilliseconds(600);
+
     public long SnapshotLogBytes { get; init; } = 256 * 1024 * 1024;
 
     /// <summary>This node is being added to a running cluster: it has no vote until the leader admits it.</summary>
@@ -91,6 +97,7 @@ public sealed class ClusterNode : IDisposable
     private List<string> _snapshotLines = []; // the state lines of that snapshot, sent to nodes that need it
     private MacbethBroker.SnapshotInstall? _installing;
     private bool _trimmed;
+    private bool _converted;
     private long _delivered; // entries up to here were applied by an earlier run: their messages were announced then
     private long _saved; // _delivered is saved from time to time, not at every commit: that would slow every publish down
     private long _savedAt;
@@ -127,7 +134,8 @@ public sealed class ClusterNode : IDisposable
             throw new InvalidDataException("The replicated log starts after the snapshot: the data directory is damaged.");
         }
 
-        _raft = new RaftNode(options.NodeId, options.Peers.Keys, _storage, 0);
+        var election = Math.Clamp((long)options.ElectionTimeout.TotalMilliseconds, 150, 60_000);
+        _raft = new RaftNode(options.NodeId, options.Peers.Keys, _storage, 0, new RaftTiming(election, election * 2, Math.Max(20, election / 6)));
         if (options.Join) _raft.Join();
         _raft.SetBaseConfig(Configuration(_snapshotLines));
         if (_snapshot.Index > 0)
@@ -495,7 +503,7 @@ public sealed class ClusterNode : IDisposable
         get { lock (_gate) return _raft.Term; }
     }
 
-    private string Implementation => _broker.Portable ? "dotnet-portable" : "dotnet";
+    private string Implementation => _broker.PortableConfigured ? "dotnet-portable" : "dotnet";
 
     /// <summary>True when some node of the cluster applies other commands: queues and streams would not mean the same on it.</summary>
     internal bool IsMixed => !_foreign.IsEmpty && Members.Any(_foreign.ContainsKey);
@@ -619,7 +627,8 @@ public sealed class ClusterNode : IDisposable
             _broker.Reclaim(); // no restart can need what is before the starts saved just now
             // A few entries stay, for followers just behind.
             _storage.Compact(applied - Math.Min(_options.SnapshotEntries / 4, 1000));
-            if (_storage.SizeBytes > _options.SnapshotLogBytes) _storage.Compact(applied);
+            if (_converted || _storage.SizeBytes > _options.SnapshotLogBytes) _storage.Compact(applied);
+            _converted = false;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -704,7 +713,8 @@ public sealed class ClusterNode : IDisposable
         {
             var f = data.Split(' ');
             outcome = new Outcome(false, f[0] is "0" or "1" or "2" ? _broker.ApplyReplicated(Decode(f)) : _broker.ApplyCommand(f));
-            _trimmed |= f[0] == "LT"; // a snapshot follows, so that the files can go
+            _trimmed |= f[0] is "LT" or "CV"; // a snapshot follows, so that the files can go
+            _converted |= f[0] == "CV"; // and no node is sent what was written before
         }
         catch (Exception ex) when (ex is ArgumentException or KeyNotFoundException or InvalidOperationException or NotSupportedException)
         {
@@ -952,7 +962,7 @@ public sealed class ClusterNode : IDisposable
             }
 
             // A portable .NET node and a Rust node apply the same commands.
-            if (_broker.Portable ? implementation is "rust" or "dotnet-portable" : implementation == "dotnet") _foreign.TryRemove(from, out _);
+            if (_broker.PortableConfigured ? implementation is "rust" or "dotnet-portable" : implementation == "dotnet") _foreign.TryRemove(from, out _);
             else _foreign[from] = true;
             limit = MaxLine;
             cancel = _stop.Token;

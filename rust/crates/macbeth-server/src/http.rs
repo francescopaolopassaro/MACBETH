@@ -17,7 +17,8 @@ use std::time::Duration;
 const MAX_HEAD: u64 = 16 * 1024;
 const MAX_BODY: usize = 2 * 1024 * 1024;
 /// Exchanges behind the routing rules of queues created over HTTP.
-pub(crate) const RULES: [(&str, &str); 3] = [("http.direct", "direct"), ("http.topic", "topic"), ("http.fanout", "fanout")];
+pub(crate) const RULES: [(&str, &str); 5] =
+    [("http.direct", "direct"), ("http.topic", "topic"), ("http.fanout", "fanout"), ("http.headers", "headers"), ("http.words", "words")];
 
 pub struct Keys {
     pub admin: Option<String>,
@@ -53,21 +54,21 @@ impl Request {
 
 pub(crate) struct Reply {
     status: u16,
-    body: String,
+    body: Vec<u8>,
     /// The content type, when it is not JSON.
     kind: Option<&'static str>,
 }
 
 pub(crate) fn ok(body: String) -> Reply {
-    Reply { status: 200, body, kind: None }
+    Reply { status: 200, body: body.into_bytes(), kind: None }
 }
 
 pub(crate) fn status(status: u16, body: String) -> Reply {
-    Reply { status, body, kind: None }
+    Reply { status, body: body.into_bytes(), kind: None }
 }
 
 pub(crate) fn error(status: u16, message: &str) -> Reply {
-    Reply { status, body: format!("{{\"error\":{}}}", quote(message)), kind: None }
+    Reply { status, body: format!("{{\"error\":{}}}", quote(message)).into_bytes(), kind: None }
 }
 
 fn percent_decode(text: &str, plus: bool) -> String {
@@ -284,7 +285,7 @@ fn create_queue(state: &State, request: &Request) -> Result<Reply, Reply> {
         Some(Json::List(rules)) => {
             for rule in rules {
                 let kind = exchange_kind(field(rule, "type")?)?;
-                let Some(exchange) = RULES.iter().find(|r| r.1 == kind) else { return Err(error(400, "rules are Direct, Topic or Fanout")) };
+                let Some(exchange) = RULES.iter().find(|r| r.1 == kind) else { return Err(error(400, "rules are Direct, Topic, Fanout, Headers or Words")) };
                 let pattern = if kind == "fanout" { "all" } else { word(field(rule, "pattern")?)? };
                 bindings.push((*exchange, pattern.to_string()));
             }
@@ -361,10 +362,12 @@ fn queues(state: &State, request: &Request, rest: &[&str]) -> Result<Reply, Repl
                 .iter()
                 .filter_map(|l| match l.split(' ').collect::<Vec<_>>()[..] {
                     ["L", token, offset, attempt, topic, data] => Some(format!(
-                        "{{\"token\":{},\"offset\":{offset},\"topic\":{},\"payload\":{},\"key\":null,\"attempt\":{attempt},\"expiresAtMs\":{expires}}}",
+                        "{{\"token\":{},\"offset\":{offset},\"topic\":{},\"payload\":{},\"key\":{},\"attempt\":{attempt},\"expiresAtMs\":{expires}}}",
                         quote(token),
                         quote(topic),
-                        text(data)
+                        text(data),
+                        // The line protocol has no field for it: asked to the queue of this node.
+                        state.queues.lock().unwrap().get(name).and_then(|q| q.lease_key(token)).map_or_else(|| "null".to_string(), quote)
                     )),
                     _ => None,
                 })
@@ -408,6 +411,18 @@ fn queues(state: &State, request: &Request, rest: &[&str]) -> Result<Reply, Repl
 
 fn exchanges(state: &State, request: &Request, rest: &[&str]) -> Result<Reply, Reply> {
     match (request.method.as_str(), rest) {
+        ("GET", []) => {
+            let exchanges = state.exchanges.lock().unwrap();
+            let all: Vec<String> = exchanges
+                .kinds()
+                .filter(|(name, _)| !name.starts_with("http."))
+                .map(|(name, kind)| {
+                    let kind = kind.get(..1).map_or_else(String::new, str::to_ascii_uppercase) + kind.get(1..).unwrap_or("");
+                    format!("{{\"name\":{},\"type\":{}}}", quote(name), quote(&kind))
+                })
+                .collect();
+            Ok(ok(format!("[{}]", all.join(","))))
+        }
         ("POST", []) => {
             let json = body(request)?;
             let name = word(field(&json, "name")?)?;
@@ -724,7 +739,7 @@ fn route(state: &State, keys: &Keys, request: &Request) -> Result<Reply, Reply> 
     // As in the .NET server, the pages are open and the account calls check for themselves.
     if request.method == "GET" {
         if let Some((kind, text)) = crate::web::file(&path) {
-            return Ok(Reply { status: 200, body: text.to_string(), kind: Some(kind) });
+            return Ok(Reply { status: 200, body: text.to_vec(), kind: Some(kind) });
         }
         if path.first() == Some(&"dashboard") {
             return Err(error(404, "not found"));
@@ -739,6 +754,7 @@ fn route(state: &State, keys: &Keys, request: &Request) -> Result<Reply, Reply> 
         ["api", "v1", "messages"] if request.method == "POST" => publish(state, request),
         ["api", "v1", "transactions"] if request.method == "POST" => transaction(state, request),
         ["api", "v1", "metrics"] if request.method == "GET" => Ok(ok(crate::metrics::render(state).map_err(|e| error(500, &e.to_string()))?)),
+        ["api", "v1", "metrics", "history"] if request.method == "GET" => Ok(ok(crate::history::json(state))),
         ["api", "v1", "queues", rest @ ..] => queues(state, request, rest),
         ["api", "v1", "exchanges", rest @ ..] => exchanges(state, request, rest),
         ["api", "v1", "partitioned", rest @ ..] => partitioned(state, request, rest),
@@ -806,7 +822,7 @@ fn connection(stream: TcpStream, state: &State, keys: &Keys, tls: Option<Arc<rus
             reason(reply.status),
             reply.body.len()
         );
-        writer.write_all(format!("{head}{}", reply.body).as_bytes())?;
+        writer.write_all(&[head.as_bytes(), &reply.body].concat())?;
         writer.flush()?;
         if request.close {
             break;

@@ -25,7 +25,7 @@ public sealed class AuthTests : IDisposable
         }
     }
 
-    private static async Task<WebApplication> StartAsync(MacbethBroker broker)
+    private static async Task<WebApplication> StartAsync(MacbethBroker broker, string? initialPassword = null)
     {
         var secrets = new InMemorySecretStore();
         var builder = WebApplication.CreateBuilder();
@@ -45,7 +45,7 @@ public sealed class AuthTests : IDisposable
         });
         app.MapMacbethAuth();
         app.MapMacbethOrchestra();
-        await app.Services.GetRequiredService<LocalUserService>().EnsureDefaultAdminAsync();
+        await app.Services.GetRequiredService<LocalUserService>().EnsureDefaultAdminAsync(initialPassword: initialPassword);
         await app.StartAsync();
         return app;
     }
@@ -62,6 +62,20 @@ public sealed class AuthTests : IDisposable
 
         Assert.Equal(HttpStatusCode.Forbidden, (await http.PostAsync("/api/v1/auth/login", Json("{\"username\":\"admin\",\"password\":\"admin\"}"))).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await http.PostAsync("/api/v1/auth/login", Json("{\"username\":\"admin\",\"password\":\"wrong\"}"))).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_chosen_initial_password_replaces_admin_and_works_from_another_machine()
+    {
+        using var broker = new MacbethBroker(_root);
+        await using var app = await StartAsync(broker, "a-first-password-1234");
+        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.First()) };
+        http.DefaultRequestHeaders.Add("X-Test-Remote", "1");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await http.PostAsync("/api/v1/auth/login", Json("{\"username\":\"admin\",\"password\":\"admin\"}"))).StatusCode);
+        var login = await http.PostAsync("/api/v1/auth/login", Json("{\"username\":\"admin\",\"password\":\"a-first-password-1234\"}"));
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        Assert.Contains("\"mustChangePassword\":true", await login.Content.ReadAsStringAsync());
     }
 
     [Fact]

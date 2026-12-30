@@ -200,6 +200,10 @@ public sealed partial class MacbethBroker
                 return ApplyOperation(a[0]!, a[2..]);
             }
 
+            case "CV" when PortableConfigured:
+                return ApplyConversion(f);
+            case "CV":
+                throw new InvalidDataException("The queues of this cluster were converted: set Portable on every .NET node.");
             case "RS" or "AQ" when Portable:
                 return ApplyPortable(f);
             case "RS" or "AQ":
@@ -257,6 +261,10 @@ public sealed partial class MacbethBroker
                 return ChangeAcl(new AclChange(false, a[0]!, Enum.Parse<Macbeth.Core.Security.AclAction>(a[1]!), a[2]!, false));
             case "stream.create":
                 return CreateStream(a[0]!, JsonSerializer.Deserialize<List<RoutingRule>>(a[1]!));
+            case "retain":
+                // a: topic, payload, time, key, delivery QoS
+                lock (_gate) Retained(new MessageEnvelope(a[0]!, Convert.FromBase64String(a[1]!), Long(2), a[3]) { DeliveryQos = byte.Parse(a[4]!, CultureInfo.InvariantCulture) });
+                return true;
             case "stream.commit":
                 Stream().Commit(a[1]!, Long(2));
                 return true;

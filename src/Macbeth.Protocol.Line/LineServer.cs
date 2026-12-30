@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -19,6 +19,9 @@ public sealed record LineServerOptions
 
     /// <summary>A client must send <c>AUTH token</c> first. At least 16 characters.</summary>
     public string? Token { get; init; }
+
+    /// <summary>Time a client has for the TLS handshake and for <c>AUTH</c>.</summary>
+    public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
     /// <summary>TLS for every connection.</summary>
     public X509Certificate2? Certificate { get; init; }
@@ -103,7 +106,7 @@ public sealed partial class LineServer : IAsyncDisposable
         {
             var guarded = _options.Token is not null || _options.Certificate is not null;
             using var handshake = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-            if (guarded) handshake.CancelAfter(TimeSpan.FromSeconds(10));
+            if (guarded) handshake.CancelAfter(_options.HandshakeTimeout);
             Stream stream = client.GetStream();
             if (_options.Certificate is { } certificate)
             {

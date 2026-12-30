@@ -70,7 +70,7 @@ int queues = broker.PublishToExchange("events", "alarm/fire", "now"u8.ToArray())
 
 - Delivery is at least once: a consumer can get a message again, so make handlers idempotent.
 - In a cluster, queues have one leader; spreading queue leaders over the nodes is not implemented.
-- A cluster that mixes .NET and Rust nodes does not replicate queues, exchanges or streams.
+- A cluster that mixes .NET and Rust nodes replicates queues, exchanges and streams only with `BrokerOptions.Portable` on the .NET nodes; queues made before are converted once with `ConvertQueues()`.
 
 ## Related packages
 
@@ -81,7 +81,7 @@ int queues = broker.PublishToExchange("events", "alarm/fire", "now"u8.ToArray())
 
 ## Project status
 
-Version 0.1.0 is an early release. The behaviour described here is covered by the automated tests of the repository.
+Version 0.2.0 is an early release. The behaviour described here is covered by the automated tests of the repository.
 Performance has been measured only on one development machine, and Kafka and RabbitMQ have **not** been measured
 against it. Read the [roadmap](https://github.com/francescopaolopassaro/MACBETH/blob/main/docs/ROADMAP.md) before relying on MACBETH in production.
 

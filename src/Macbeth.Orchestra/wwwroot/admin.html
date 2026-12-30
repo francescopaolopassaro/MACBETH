@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MACBETH - Administration</title>
+  <link rel="icon" type="image/png" href="/dashboard/macbeth-favicon.png">
+  <link rel="stylesheet" href="/dashboard/macbeth-dashboard-widgets.css">
+  <link rel="stylesheet" href="/dashboard/macbeth-dashboard-modern-charts.css">
+  <link rel="stylesheet" href="/dashboard/macbeth-admin.css">
+</head>
+<body>
+  <!-- MACBETH administration. Vanilla HTML, CSS and JavaScript; talks only to /api/v1 on the same origin. -->
+  <div class="login" id="loginPage">
+    <div class="login-card">
+      <div class="carousel">
+        <div class="slides" id="slides">
+          <div class="slide" style="background: linear-gradient(180deg, #1c4e9b, #0f1a2e)"><svg viewBox="0 0 600 600" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+            <circle cx="480" cy="150" r="110" fill="#fff" opacity=".04"/><rect x="60" y="210" width="110" height="80" rx="12" fill="#fff" opacity="1"/><rect x="78" y="232" width="60" height="10" rx="5" fill="#1c4e9b" opacity="1"/><rect x="78" y="256" width="74" height="8" rx="4" fill="#c9d6ea" opacity="1"/><path d="M178,250 H238" fill="none" stroke="#7ba3d6" stroke-width="4" stroke-linecap="round" stroke-dasharray="2 11"/><circle cx="282" cy="250" r="42" fill="#0a9ee8"/><path d="M262,238 h40 l-10,-10 M302,262 h-40 l10,10" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M320,230 L380,170" fill="none" stroke="#7ba3d6" stroke-width="4" stroke-linecap="round" stroke-dasharray="2 11"/><path d="M326,250 H380" fill="none" stroke="#7ba3d6" stroke-width="4" stroke-linecap="round" stroke-dasharray="2 11"/><path d="M320,270 L380,330" fill="none" stroke="#7ba3d6" stroke-width="4" stroke-linecap="round" stroke-dasharray="2 11"/><rect x="388" y="145" width="160" height="52" rx="12" fill="#fff" opacity="0.96"/><rect x="400" y="158" width="26" height="26" rx="6" fill="#1c4e9b" opacity="1"/><rect x="434" y="158" width="26" height="26" rx="6" fill="#1c4e9b" opacity="1"/><rect x="468" y="158" width="26" height="26" rx="6" fill="#1c4e9b" opacity="1"/><rect x="502" y="158" width="26" height="26" rx="6" fill="#1c4e9b" opacity="1"/><rect x="388" y="225" width="160" height="52" rx="12" fill="#fff" opacity="0.96"/><rect x="400" y="238" width="26" height="26" rx="6" fill="#00b894" opacity="1"/><rect x="434" y="238" width="26" height="26" rx="6" fill="#00b894" opacity="1"/><rect x="468" y="238" width="26" height="26" rx="6" fill="#00b894" opacity="1"/><rect x="388" y="305" width="160" height="52" rx="12" fill="#fff" opacity="0.96"/><rect x="400" y="318" width="26" height="26" rx="6" fill="#f2a600" opacity="1"/><rect x="434" y="318" width="26" height="26" rx="6" fill="#f2a600" opacity="1"/>
+          </svg></div>
+          <div class="slide" style="background: linear-gradient(180deg, #0f1a3a, #1c4e9b)"><svg viewBox="0 0 600 600" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+            <rect x="70" y="150" width="460" height="50" rx="12" fill="#fff" opacity="0.08"/><rect x="78" y="158" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="128" y="158" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="178" y="158" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="228" y="158" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="278" y="158" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="328" y="158" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="378" y="158" width="42" height="34" rx="6" fill="#fff" opacity="0.95"/><rect x="428" y="158" width="42" height="34" rx="6" fill="#fff" opacity="0.95"/><rect x="478" y="158" width="42" height="34" rx="6" fill="#fff" opacity="0.95"/><path d="M372,212 l-9,12 h18z" fill="#ffb938"/><rect x="70" y="220" width="460" height="50" rx="12" fill="#fff" opacity="0.08"/><rect x="78" y="228" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="128" y="228" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="178" y="228" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="228" y="228" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="278" y="228" width="42" height="34" rx="6" fill="#fff" opacity="0.95"/><rect x="328" y="228" width="42" height="34" rx="6" fill="#fff" opacity="0.95"/><rect x="378" y="228" width="42" height="34" rx="6" fill="#fff" opacity="0.95"/><path d="M272,282 l-9,12 h18z" fill="#ffb938"/><rect x="70" y="290" width="460" height="50" rx="12" fill="#fff" opacity="0.08"/><rect x="78" y="298" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="128" y="298" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="178" y="298" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="228" y="298" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="278" y="298" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="328" y="298" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="378" y="298" width="42" height="34" rx="6" fill="#7ba3d6" opacity="0.95"/><rect x="428" y="298" width="42" height="34" rx="6" fill="#fff" opacity="0.95"/><path d="M422,352 l-9,12 h18z" fill="#ffb938"/>
+          </svg></div>
+          <div class="slide" style="background: linear-gradient(180deg, #2a4a7a, #0f1a2e)"><svg viewBox="0 0 600 600" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+            <path d="M300,190 L180,350" fill="none" stroke="#7ba3d6" stroke-width="4" stroke-linecap="round" stroke-dasharray="2 11"/><path d="M300,190 L420,350" fill="none" stroke="#7ba3d6" stroke-width="4" stroke-linecap="round" stroke-dasharray="2 11"/><path d="M200,375 H400" fill="none" stroke="#3a5a8a" stroke-width="4" stroke-linecap="round" stroke-dasharray="2 11"/><circle cx="300" cy="180" r="58" fill="#fff"/><rect x="272" y="156" width="56" height="12" rx="4" fill="#1c4e9b" opacity="1"/><circle cx="318" cy="162" r="3" fill="#ffb938"/><rect x="272" y="174" width="56" height="12" rx="4" fill="#1c4e9b" opacity="1"/><circle cx="318" cy="180" r="3" fill="#ffb938"/><rect x="272" y="192" width="56" height="12" rx="4" fill="#1c4e9b" opacity="1"/><circle cx="318" cy="198" r="3" fill="#ffb938"/><circle cx="344" cy="140" r="14" fill="#ffb938"/><circle cx="175" cy="370" r="58" fill="#fff"/><rect x="147" y="346" width="56" height="12" rx="4" fill="#1c4e9b" opacity="1"/><circle cx="193" cy="352" r="3" fill="#00b894"/><rect x="147" y="364" width="56" height="12" rx="4" fill="#1c4e9b" opacity="1"/><circle cx="193" cy="370" r="3" fill="#00b894"/><rect x="147" y="382" width="56" height="12" rx="4" fill="#1c4e9b" opacity="1"/><circle cx="193" cy="388" r="3" fill="#00b894"/><circle cx="219" cy="330" r="14" fill="#00b894"/><circle cx="425" cy="370" r="58" fill="#fff"/><rect x="397" y="346" width="56" height="12" rx="4" fill="#1c4e9b" opacity="1"/><circle cx="443" cy="352" r="3" fill="#00b894"/><rect x="397" y="364" width="56" height="12" rx="4" fill="#1c4e9b" opacity="1"/><circle cx="443" cy="370" r="3" fill="#00b894"/><rect x="397" y="382" width="56" height="12" rx="4" fill="#1c4e9b" opacity="1"/><circle cx="443" cy="388" r="3" fill="#00b894"/><circle cx="469" cy="330" r="14" fill="#00b894"/>
+          </svg></div>
+          <div class="slide" style="background: linear-gradient(180deg, #0a1428, #1c4e9b)"><svg viewBox="0 0 600 600" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+            <circle cx="300" cy="260" r="160" fill="#fff" opacity=".04"/><path d="M300,120 L420,165 V265 C420,340 368,392 300,420 C232,392 180,340 180,265 V165 Z" fill="#fff"/><rect x="262" y="250" width="76" height="62" rx="12" fill="#1c4e9b" opacity="1"/><path d="M276,250 v-20 a24,24 0 0 1 48,0 v20" fill="none" stroke="#1c4e9b" stroke-width="11"/><circle cx="300" cy="280" r="8" fill="#fff"/><circle cx="420" cy="140" r="30" fill="#2E7D32"/><path d="M407,141 l9,9 l17,-19" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg></div>
+        </div>
+        <div class="shade"></div>
+        <img class="login-logo" src="/dashboard/macbeth-logo-light.png" alt="MACBETH - MQTT and Cloud Broker for Event Transport Handling">
+        <div class="caption" aria-live="off"><h2 id="slideTitle"></h2><p id="slideText"></p></div>
+        <div class="dots" id="dots"></div>
+      </div>
+      <div class="login-form">
+        <h1 id="loginTitle">Sign in</h1>
+        <p class="hint" id="loginHint">Administer the broker: queues, exchanges, streams, access rules.</p>
+        <p id="loginStatus" class="status" role="status"></p>
+        <form id="loginForm">
+          <label>User <input id="user" autocomplete="username" value="admin" required></label>
+          <label>Password
+            <span class="secret"><input id="password" type="password" autocomplete="current-password" required><button type="button" id="reveal" aria-label="Show the password">Show</button></span>
+          </label>
+          <button type="submit">Log in</button>
+        </form>
+        <form id="changeForm" hidden>
+          <label>Current password <input id="currentPassword" type="password" autocomplete="current-password" required></label>
+          <label>New password (12+ characters) <input id="newPassword" type="password" autocomplete="new-password" minlength="12" required></label>
+          <button type="submit">Change password</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="shell" id="app" hidden>
+    <aside class="rail" id="rail" aria-label="Sections"></aside>
+    <nav class="menu" id="menu" aria-label="Pages"></nav>
+    <div class="main">
+      <header class="topbar">
+        <div class="crumbs" id="crumbs"></div>
+        <div class="spacer"></div>
+        <div class="seg" id="range" role="group" aria-label="Time range"></div>
+        <button class="icon-button" id="pause" type="button">Pause</button>
+        <button class="icon-button" id="refresh" type="button">Refresh</button>
+        <span class="who" id="who"></span>
+        <button class="icon-button" id="logout" type="button">Log out</button>
+      </header>
+      <div class="content">
+        <p id="status" class="status" role="status"></p>
+        <div id="view"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/dashboard/macbeth-dashboard-widgets.js"></script>
+  <script src="/dashboard/macbeth-dashboard-modern-charts.js"></script>
+  <script src="/dashboard/macbeth-admin.js"></script>
+</body>
+</html>

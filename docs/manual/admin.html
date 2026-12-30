@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Administration pages - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Administration pages</h1>
+<p>Both servers serve the same web pages. The .NET server has them with its HTTP port; <code>macbeth-server</code> with <code>--http-port</code>. Open <code>/admin.html</code>.</p>
+<p><img src="../media/macbeth-ui.gif" alt="A tour of the administration pages" style="max-width:100%"></p>
+<h2>Sign in</h2>
+<p>The account is <code>admin</code>. Its first password must be changed at once, to at least 12 characters. <code>admin</code>/<code>admin</code> is accepted only from the server's own machine: to reach a new server from elsewhere, set <code>MACBETH_ADMIN_PASSWORD</code> (12 characters or more) before the first start. See <a href="login-and-users.html">login and users</a>.</p>
+<h2>Pages</h2>
+<table>
+<tr><th>Page</th><th>What it does</th></tr>
+<tr><td>Overview</td><td>messages per second, records, ready, leased and dead messages, MQTT clients, queues, processor and memory of the server, lag of the consumer groups</td></tr>
+<tr><td>Queues</td><td>counts and trend of each queue, dead letters and their replay, new queues</td></tr>
+<tr><td>Exchanges</td><td>exchanges, bindings, declare, bind, unbind</td></tr>
+<tr><td>Streams</td><td>streams, consumer groups and their lag, new streams</td></tr>
+<tr><td>Partitioned topics</td><td>list and create</td></tr>
+<tr><td>Publish, Retained messages</td><td>send a message; read the retained ones by topic filter</td></tr>
+<tr><td>Access rules</td><td>MQTT topic permissions</td></tr>
+<tr><td>Accounts and secrets</td><td>names of the stored secrets; save and delete (values are never shown)</td></tr>
+<tr><td>Kubernetes (<code>/cluster.html</code>)</td><td><a href="platform.html">nodes, pods, logs, manifests</a>; needs <code>kubectl</code> or <code>oc</code> where the server runs</td></tr>
+</table>
+<h2>Charts</h2>
+<p>They read <code>GET /api/v1/metrics/history</code>: one sample every five seconds, at most one hour, kept in memory. History starts again with the server and each node of a cluster has its own. For long-term monitoring use <a href="monitoring.html">Prometheus</a>. The time range can be 5 minutes, 15 minutes or 1 hour, and the pages update every five seconds; <em>Pause</em> stops that.</p>
+<h2>Built with</h2>
+<p>Plain HTML, CSS and JavaScript with no external resources: the widgets of <code>dashboard/macbeth-dashboard-*</code>. The files are in <code>src/Macbeth.Orchestra/wwwroot</code>, with a copy in <code>rust/crates/macbeth-server/web</code> that a test keeps equal.</p>
+<h2>In Docker</h2>
+<p>The server images carry their own Redis (on loopback inside the container, data under <code>/data/redis</code>) and run the setup on the first start. A generated first password and the admin API key are printed in <code>docker logs</code>; the password is also in <code>/data/initial-admin-password</code>. To use your own Redis set <code>ConnectionStrings__redis</code> (.NET) or <code>MACBETH_REDIS</code> (Rust) to <code>host:port[,password=...]</code> from the first start: the choice is saved in <code>/data</code>. <code>MACBETH_EMBEDDED_REDIS=false</code> alone keeps accounts and secrets in memory.</p>
+<h2>Limits</h2>
+<p class="note">No accounts other than <code>admin</code> can be made from the pages. Partitioned topics are listed without their detail. Checked in Chrome only, in English.</p>
+</main></body>
+</html>

@@ -1,0 +1,27 @@
+# MACBETH server, Rust implementation, with the `macbeth` command. Build from the repository root:
+#   docker build -f docker/Dockerfile.rust -t digitalsolutionsdotit/macbeth-server-rust:0.2.0 .
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY rust/ .
+RUN cargo build --release --locked -p macbeth-server -p macbeth-cli
+
+FROM debian:bookworm-slim
+# Redis of the container's own, for accounts, secrets and state (see docker/entrypoint.sh).
+RUN apt-get update && apt-get install -y --no-install-recommends redis-server redis-tools && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/macbeth-server /src/target/release/macbeth /usr/local/bin/
+COPY docker/entrypoint.sh /usr/local/bin/macbeth-entrypoint
+RUN sed -i 's/\r$//' /usr/local/bin/macbeth-entrypoint && chmod 0755 /usr/local/bin/macbeth-entrypoint \
+    && useradd --system --uid 10001 --no-create-home macbeth && mkdir -p /data && chown macbeth /data
+ENV MACBETH_KIND=rust
+LABEL org.opencontainers.image.title="MACBETH server (Rust)" \
+      org.opencontainers.image.url="https://macbeth.digitalsolutions.it/" \
+      org.opencontainers.image.source="https://github.com/francescopaolopassaro/MACBETH" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="0.2.0"
+VOLUME ["/data"]
+EXPOSE 1884 1883 5672 8080
+USER macbeth
+# Ports: 1884 line protocol, 8080 HTTP API and administration pages; MQTT and AMQP are off until asked for.
+# Arguments given to `docker run` replace the CMD below, and win over the defaults of the entry point.
+ENTRYPOINT ["macbeth-entrypoint"]
+CMD ["--mqtt-port", "0"]

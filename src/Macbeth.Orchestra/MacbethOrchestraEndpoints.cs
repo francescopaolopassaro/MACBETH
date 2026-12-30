@@ -8,6 +8,8 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 
 namespace Macbeth.Orchestra;
 
@@ -55,6 +57,17 @@ public static class MacbethOrchestraEndpoints
         })));
 
         api.MapGet("/metrics", ([FromServices] MacbethBroker broker, IServiceProvider services) => Results.Text(BuildMetrics(broker, services.GetService<MqttServer>()), "text/plain; version=0.0.4"));
+
+        // The last hour, for the charts. Sampling starts with the server.
+        var history = new Lazy<MetricsHistory>(() => new MetricsHistory(
+            app.ServiceProvider.GetRequiredService<MacbethBroker>(), app.ServiceProvider.GetService<MqttServer>()));
+        if (app is Microsoft.AspNetCore.Builder.WebApplication web)
+        {
+            web.Lifetime.ApplicationStarted.Register(() => _ = history.Value);
+            web.Lifetime.ApplicationStopping.Register(() => { if (history.IsValueCreated) history.Value.Dispose(); });
+        }
+
+        api.MapGet("/metrics/history", () => Results.Ok(history.Value.Samples));
 
         // ---- messages ----
         api.MapPost("/messages", ([FromServices] MacbethBroker broker, PublishRequest request) => Safe(() =>

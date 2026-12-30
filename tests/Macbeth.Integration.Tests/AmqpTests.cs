@@ -395,6 +395,28 @@ public sealed class AmqpTests : IAsyncLifetime
     [Theory]
     [InlineData("net")]
     [InlineData("rust")]
+    public async Task The_exclusive_queues_are_gone_when_closing_the_connection_returns(string kind)
+    {
+        var hash = PasswordHasher.Hash("s3cret-password");
+        if (await StartAsync(kind, hash) is not { } server) return;
+        var watcher = await ConnectAsync(server.Port, "app", "s3cret-password");
+        for (var round = 0; round < 20; round++)
+        {
+            var connection = await ConnectAsync(server.Port, "app", "s3cret-password");
+            var channel = await ChannelAsync(connection);
+            var names = new List<string>();
+            for (var i = 0; i < 5; i++) names.Add((await channel.QueueDeclareAsync()).QueueName);
+            await connection.CloseAsync();
+
+            var look = await ChannelAsync(watcher);
+            var gone = await Assert.ThrowsAsync<OperationInterruptedException>(() => look.QueueDeclarePassiveAsync(names[^1]));
+            Assert.Equal(404, gone.ShutdownReason!.ReplyCode);
+        }
+    }
+
+    [Theory]
+    [InlineData("net")]
+    [InlineData("rust")]
     public async Task Temporary_queues_go_with_their_connection_and_the_rest_survives_a_restart(string kind)
     {
         var hash = PasswordHasher.Hash("s3cret-password");

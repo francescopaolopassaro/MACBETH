@@ -232,7 +232,7 @@ public sealed class LineProtocolTests : IDisposable
         using var authority = X509CertificateLoader.LoadCertificateFromFile(RustMqttInteropTests.FixturePath("ca.pem"));
         using var broker = new MacbethBroker(Path.Combine(_root, "tls"));
         const string token = "line-tls-token-0123456789";
-        await using var server = new LineServer(broker, new LineServerOptions { Port = 0, Certificate = serverCertificate, ClientAuthority = authority, Token = token });
+        await using var server = new LineServer(broker, new LineServerOptions { Port = 0, Certificate = serverCertificate, ClientAuthority = authority, Token = token, HandshakeTimeout = TimeSpan.FromMinutes(2) });
         server.Start();
 
         async Task<string?> AskAsync(X509Certificate2? mine, params string[] lines)

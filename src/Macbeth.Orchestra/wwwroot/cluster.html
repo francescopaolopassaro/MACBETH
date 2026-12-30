@@ -4,16 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MACBETH Orchestra - Cluster</title>
-  <link rel="stylesheet" href="/dashboard/macbeth-cluster.css">
+  <link rel="icon" type="image/png" href="/dashboard/macbeth-favicon.png">
+  <link rel="stylesheet" href="/dashboard/macbeth-admin.css">
 </head>
 <body>
   <!-- MACBETH Orchestra cluster view. Vanilla HTML, CSS and JavaScript; no external libraries. -->
-  <header class="top">
-    <h1>MACBETH <span>Orchestra</span></h1>
-    <nav><a href="/cluster.html" aria-current="page">Cluster</a></nav>
-  </header>
-
-  <main>
+  <div class="shell">
+    <aside class="rail"><img class="logo" src="/dashboard/macbeth-mark-light.png" alt="MACBETH"></aside>
+    <nav class="menu" aria-label="Pages">
+      <img class="brand" src="/dashboard/macbeth-wordmark-light.png" alt="MACBETH">
+      <a href="/admin.html">Administration</a>
+      <a href="/cluster.html" class="active" aria-current="page">Kubernetes</a>
+    </nav>
+    <div class="main">
+      <header class="topbar"><div class="crumbs"><span>Platform</span><span>Kubernetes</span></div></header>
+  <div class="content">
     <section class="panel" aria-labelledby="connect-title">
       <h2 id="connect-title">Connection</h2>
       <div id="loginBox" class="row">
@@ -68,7 +73,9 @@
       <textarea id="manifest" rows="8" spellcheck="false" placeholder="apiVersion: v1&#10;kind: Pod&#10;..."></textarea>
       <button id="apply" type="button">Apply</button>
     </section>
-  </main>
+  </div>
+    </div>
+  </div>
 
   <script src="/dashboard/macbeth-cluster.js"></script>
 </body>

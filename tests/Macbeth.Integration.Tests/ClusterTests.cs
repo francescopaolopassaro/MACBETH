@@ -1,4 +1,4 @@
-﻿using Macbeth.Core.Security;
+using Macbeth.Core.Security;
 using System.Diagnostics;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
@@ -744,7 +744,7 @@ public sealed class ClusterTests : IDisposable
         Process Server(int i)
         {
             var peers = string.Join(' ', new[] { 0, 1, 2 }.Where(o => o != i).Select(o => $"--cluster-peer n{o}=127.0.0.1:{raft[o]}"));
-            var start = new ProcessStartInfo(exe, $"--data \"{Path.Combine(_root, "r" + i)}\" --port {line[i]} --mqtt-port 0 --cluster-id n{i} --cluster-listen 127.0.0.1:{raft[i]} --cluster-snapshot-entries 8 --cluster-partition-groups 3 {peers}")
+            var start = new ProcessStartInfo(exe, $"--data \"{Path.Combine(_root, "r" + i)}\" --port {line[i]} --mqtt-port 0 --cluster-id n{i} --cluster-listen 127.0.0.1:{raft[i]} --cluster-snapshot-entries 8 --cluster-partition-groups 3 --cluster-election-ms 3000 {peers}")
             { UseShellExecute = false, CreateNoWindow = true };
             start.Environment["MACBETH_CLUSTER_TOKEN"] = Token;
             return Process.Start(start)!;
@@ -774,6 +774,7 @@ public sealed class ClusterTests : IDisposable
         using var broker = new MacbethBroker(Path.Combine(_root, "dotnet"), new BrokerOptions { Replicated = true });
         ClusterNode Open() => ClusterNode.Start(broker, new ClusterOptions
         {
+            ElectionTimeout = TimeSpan.FromSeconds(3),
             NodeId = "n0",
             Listen = "127.0.0.1:" + raft[0],
             Peers = new Dictionary<string, string> { ["n1"] = "127.0.0.1:" + raft[1], ["n2"] = "127.0.0.1:" + raft[2] },

@@ -12,10 +12,10 @@ namespace Macbeth.Aspire.Hosting;
 public static class MacbethBuilderExtensions
 {
     /// <summary>Default container image name, matching the local build of <c>docker/Dockerfile.server</c>.</summary>
-    public const string DefaultImage = "macbeth/server";
+    public const string DefaultImage = "digitalsolutionsdotit/macbeth-server";
 
     /// <summary>Default container image tag.</summary>
-    public const string DefaultTag = "latest";
+    public const string DefaultTag = "0.2.0";
 
     /// <summary>
     /// Adds MACBETH to the AppHost in one line, without a server, an image or Docker: the broker runs inside the
@@ -77,7 +77,7 @@ public static class MacbethBuilderExtensions
 
     /// <summary>
     /// Adds the MACBETH .NET server as a Docker container. In the repository the image is built from
-    /// <c>docker/Dockerfile.server</c>; elsewhere the image <c>macbeth/server:latest</c> must exist.
+    /// <c>docker/Dockerfile.server</c>; elsewhere the published image <c>digitalsolutionsdotit/macbeth-server</c> is pulled.
     /// The HTTP API key and the MQTT password are generated at each start; data is kept in a Docker volume.
     /// </summary>
     /// <param name="builder">The distributed application builder.</param>

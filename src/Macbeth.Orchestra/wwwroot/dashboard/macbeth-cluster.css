@@ -25,3 +25,6 @@ th { color:var(--muted); font-weight:500; font-size:12px; }
 .badge.ok { background:rgba(62,207,142,.15); color:var(--ok); } .badge.bad { background:rgba(255,107,107,.15); color:var(--bad); }
 .muted { color:var(--muted); }
 .logs { background:#0c111b; border:1px solid var(--line); border-radius:8px; padding:10px; height:260px; overflow:auto; white-space:pre-wrap; font:12px/1.5 ui-monospace, Consolas, monospace; color:#cfe0ff; margin:12px 0 0; }
+
+/* A class that sets display must not show what is marked hidden. */
+[hidden] { display: none !important; }

@@ -13,6 +13,7 @@ public static class MacbethUiEndpoints
 {
     public static IEndpointRouteBuilder MapMacbethUi(this IEndpointRouteBuilder app)
     {
+        app.MapGet("/admin.html", () => Serve("admin.html"));
         app.MapGet("/cluster.html", () => Serve("cluster.html"));
         app.MapGet("/dashboard/{file}", (string file) => Serve("dashboard/" + file));
         return app;
@@ -38,6 +39,7 @@ public static class MacbethUiEndpoints
         ".html" => "text/html; charset=utf-8",
         ".css" => "text/css; charset=utf-8",
         ".js" => "application/javascript; charset=utf-8",
+        ".png" => "image/png",
         _ => "application/octet-stream",
     };
 }

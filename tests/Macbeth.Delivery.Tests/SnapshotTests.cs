@@ -64,7 +64,7 @@ public sealed class SnapshotTests : IDisposable
         Assert.True(to.Log.NextOffset > 1);
         install.Abort();
         Assert.Equal(1, to.Log.NextOffset);
-        Assert.Equal(["H 1"], to.ExportState());
+        Assert.Equal(["H 1", "NH"], to.ExportState());
 
         install = new MacbethBroker.SnapshotInstall(to, meta.Index);
         Assert.True(Transfer(from, meta, lines, install, 100));

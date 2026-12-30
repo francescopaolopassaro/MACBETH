@@ -21,15 +21,20 @@ public sealed class LocalUserService(ISecretStore secrets)
 
     private static string SecretName(string user) => "orchestra.user." + user;
 
-    /// <summary>Creates the default admin account when no such user exists yet. Idempotent.</summary>
-    public async Task EnsureDefaultAdminAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Creates the default admin account when no such user exists yet. Idempotent. With <paramref name="initialPassword"/>
+    /// (12 characters or more) the account starts with it instead of "admin", which only works on the server itself; either
+    /// must be changed at the first login.
+    /// </summary>
+    public async Task EnsureDefaultAdminAsync(CancellationToken cancellationToken = default, string? initialPassword = null)
     {
+        if (initialPassword is { Length: > 0 and < 12 }) throw new ArgumentException("The initial password has at least 12 characters.", nameof(initialPassword));
         if (await secrets.GetAsync(SecretName(DefaultUser), cancellationToken) is not null)
         {
             return;
         }
 
-        var record = new UserRecord(PasswordHasher.Hash(DefaultPassword), MustChangePassword: true, Role: nameof(ApiRole.Admin));
+        var record = new UserRecord(PasswordHasher.Hash(string.IsNullOrEmpty(initialPassword) ? DefaultPassword : initialPassword), MustChangePassword: true, Role: nameof(ApiRole.Admin));
         await secrets.SetAsync(SecretName(DefaultUser), JsonSerializer.Serialize(record), cancellationToken);
     }
 

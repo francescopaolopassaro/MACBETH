@@ -6,6 +6,8 @@ Minimal API endpoints you map into an ASP.NET Core application.
 
 Part of [MACBETH](https://macbeth.digitalsolutions.it/) (*MQTT And Cloud Broker for Event Transport Handling*): a messaging platform with queues, streams, partitioned topics, exchanges, MQTT, AMQP 0-9-1 and clustering, written in .NET and Rust.
 
+Includes the administration pages (`MapMacbethUi()`, then open `/admin.html`): dashboard and configuration of queues, exchanges, streams, access rules and secrets. See the [manual](https://github.com/francescopaolopassaro/MACBETH/blob/main/docs/manual/admin.html).
+
 ## Install
 
 ```bash
@@ -48,7 +50,7 @@ The endpoints need services registered in the application; the complete wiring i
 
 ## Project status
 
-Version 0.1.0 is an early release. The behaviour described here is covered by the automated tests of the repository.
+Version 0.2.0 is an early release. The behaviour described here is covered by the automated tests of the repository.
 Performance has been measured only on one development machine, and Kafka and RabbitMQ have **not** been measured
 against it. Read the [roadmap](https://github.com/francescopaolopassaro/MACBETH/blob/main/docs/ROADMAP.md) before relying on MACBETH in production.
 

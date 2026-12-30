@@ -478,7 +478,7 @@ impl Client {
             let payload = b64_decode(parts[5]).ok_or_else(|| ClientError::Server(line.clone()))?;
             leases.push(Lease {
                 token: parts[1].to_string(),
-                message: Message { offset, topic: parts[4].to_string(), payload, priority: 0 },
+                message: Message { offset, topic: parts[4].to_string(), payload, priority: 0, key: None, born_ms: 0 },
                 attempt,
                 expires_at_ms: 0,
             });

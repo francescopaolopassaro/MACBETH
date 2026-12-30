@@ -4,6 +4,8 @@
 
 Part of [MACBETH](https://macbeth.digitalsolutions.it/) (*MQTT And Cloud Broker for Event Transport Handling*): a messaging platform with queues, streams, partitioned topics, exchanges, MQTT, AMQP 0-9-1 and clustering, written in .NET and Rust.
 
+With `--http-port` it also serves the administration pages at `/admin.html`: dashboard and configuration of queues, exchanges, streams, access rules and secrets.
+
 ## Install
 
 ```bash
@@ -33,11 +35,11 @@ To listen on a network address use `--bind` together with authentication: `--tok
 ## Limits
 
 - In a cluster there is one leader for all queues.
-- A cluster that mixes .NET and Rust nodes does not replicate queues, exchanges or streams.
+- A cluster that mixes .NET and Rust nodes replicates queues, exchanges and streams only when the .NET nodes are `Portable` (from 0.2.0).
 
 ## Project status
 
-Version 0.1.0 is an early release. The behaviour described here is covered by the automated tests of the repository.
+Version 0.2.0 is an early release. The behaviour described here is covered by the automated tests of the repository.
 Performance has been measured only on one development machine, and Kafka and RabbitMQ have **not** been measured
 against it. Read the [roadmap](https://github.com/francescopaolopassaro/MACBETH/blob/main/docs/ROADMAP.md) before relying on MACBETH in production.
 

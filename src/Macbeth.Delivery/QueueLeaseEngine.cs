@@ -816,6 +816,66 @@ public sealed class QueueLeaseEngine : IDisposable
         }
     }
 
+    // ---- conversion to a portable queue ----
+
+    /// <summary>
+    /// The same queue in the form both implementations share: every message keeps its state, its lease token and its
+    /// attempts. <paramref name="dead"/> are the dead letters not put back yet. Called while applying the same log entry
+    /// on every node.
+    /// </summary>
+    internal PortableQueue ToPortable(IReadOnlyList<LogRecord> dead)
+    {
+        lock (_gate)
+        {
+            ScanUnlocked(toTheEnd: true);
+            var queue = new PortableQueue(Options.MaxDeliveries, (long)Options.DefaultLeaseDuration.TotalMilliseconds)
+            {
+                TtlMs = Options.MessageTtl is { } ttl ? (long)ttl.TotalMilliseconds : null,
+                MaxLength = Options.MaxLength,
+                DeadLetterTopic = Options.DeadLetterTopic is { Length: > 0 } topic ? topic : null,
+                ClientData = Options.ClientData,
+            };
+
+            PortableQueue.Message? Copy(long offset, int priority)
+            {
+                if (ReadRecordUnlocked(offset) is not { } record) return null; // removed by retention
+                var envelope = Presented(record);
+                return new PortableQueue.Message((ulong)offset, envelope.Topic, envelope.Payload.ToArray(), priority, envelope.Key, envelope.TimestampMs);
+            }
+
+            foreach (var (offset, priority) in _ready.InOrder())
+            {
+                if (Copy(offset, priority) is { } message) queue.RestoreReady(message, _attempts.GetValueOrDefault(offset));
+            }
+
+            foreach (var (offset, at) in _delayed.OrderBy(d => d.Value).ThenBy(d => d.Key))
+            {
+                if (Copy(offset, _priorities.GetValueOrDefault(offset)) is { } message) queue.RestoreDelayed(message, at, _attempts.GetValueOrDefault(offset));
+            }
+
+            foreach (var lease in _inFlight.Values.OrderBy(l => l.Offset))
+            {
+                if (Copy(lease.Offset, _priorities.GetValueOrDefault(lease.Offset)) is { } message)
+                {
+                    queue.RestoreLeased(message, lease.Token, lease.Attempt, lease.ExpiresAtMs);
+                }
+            }
+
+            // Dead letters get numbers of their own, after those of the main log.
+            var next = (ulong)_log.NextOffset;
+            foreach (var record in dead)
+            {
+                var envelope = record.Envelope;
+                queue.RestoreDead(new PortableQueue.Message(next++, envelope.Topic, envelope.Payload.ToArray(),
+                    _deadPriorities.GetValueOrDefault(record.Offset), envelope.Key, envelope.TimestampMs));
+            }
+
+            // Tokens made from now on cannot be taken for those given out before.
+            queue.Continue(next, 1UL << 40);
+            return queue;
+        }
+    }
+
     // ---- snapshots of a replica ----
 
     internal void Export(List<string> lines)

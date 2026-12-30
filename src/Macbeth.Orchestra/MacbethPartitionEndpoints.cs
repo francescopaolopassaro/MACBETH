@@ -44,6 +44,9 @@ public static class MacbethPartitionEndpoints
                 return Results.Ok(new { request.Name });
             }));
 
+        api.MapGet("/exchanges", ([FromServices] MacbethBroker broker) =>
+            MacbethOrchestraEndpoints.Safe(() => Results.Ok(broker.Exchanges.List().Select(e => new { name = e.Name, type = e.Type }))));
+
         api.MapPost("/exchanges/{name}/bindings", ([FromServices] MacbethBroker broker, string name, BindingRequest request) =>
             MacbethOrchestraEndpoints.Safe(() =>
             {

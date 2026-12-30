@@ -82,6 +82,12 @@ public sealed class ExchangeRegistry
         lock (_gate) return _exchanges.TryGetValue(name, out var type) ? type : null;
     }
 
+    /// <summary>The exchanges, by name.</summary>
+    public IReadOnlyList<(string Name, ExchangeType Type)> List()
+    {
+        lock (_gate) return _exchanges.OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => (e.Key, e.Value)).ToList();
+    }
+
     /// <summary>The bindings that exist now.</summary>
     public IReadOnlyList<ExchangeBinding> Bindings(string exchange)
     {

@@ -12,6 +12,10 @@ pub struct Message {
     pub payload: Vec<u8>,
     /// 0 to 9; a higher value is delivered first. Equal priorities keep their arrival order.
     pub priority: u8,
+    /// The key it was published with.
+    pub key: Option<String>,
+    /// When it was enqueued, in milliseconds; 0 when not known.
+    pub born_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,11 +151,17 @@ impl WorkQueue {
 
     /// Enqueue with a priority from 0 (lowest) to 9 (highest). Values above 9 are clamped.
     pub fn enqueue_with_priority(&mut self, now_ms: u64, topic: &str, payload: &[u8], priority: u8) -> u64 {
+        self.enqueue_keyed(now_ms, topic, payload, priority, None)
+    }
+
+    /// Enqueue a message that keeps the key it was published with.
+    pub fn enqueue_keyed(&mut self, now_ms: u64, topic: &str, payload: &[u8], priority: u8, key: Option<&str>) -> u64 {
         let offset = self.next_offset;
         self.next_offset += 1;
         self.enqueued_at.insert(offset, now_ms);
         let priority = priority.min(9);
-        self.ready.push_back(Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority });
+        let key = key.map(str::to_string);
+        self.ready.push_back(Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority, key, born_ms: now_ms });
         self.trim();
         offset
     }
@@ -176,20 +186,33 @@ impl WorkQueue {
     /// Restores a delayed message from a journal: it becomes ready at `visible_at_ms`.
     pub fn restore_delayed(&mut self, offset: u64, topic: &str, payload: &[u8], priority: u8, visible_at_ms: u64) {
         self.ensure_next_offset(offset + 1);
-        let message = Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority: priority.min(9) };
+        let message = Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority: priority.min(9), key: None, born_ms: 0 };
         self.delayed.push((visible_at_ms, message, 0));
     }
 
     /// Restores a dead message from a journal (it stays dead, it is not delivered).
     pub fn restore_dead(&mut self, offset: u64, topic: &str, payload: &[u8], priority: u8) {
         self.ensure_next_offset(offset + 1);
-        self.dead.push(Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority: priority.min(9) });
+        self.dead.push(Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority: priority.min(9), key: None, born_ms: 0 });
     }
 
     /// Restores a message with a known offset (used when replaying a durable journal). Ready at once.
     pub fn enqueue_restored(&mut self, offset: u64, topic: &str, payload: &[u8], priority: u8) {
         self.ensure_next_offset(offset + 1);
-        self.ready.push_back(Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority: priority.min(9) });
+        self.ready.push_back(Message { offset, topic: topic.to_string(), payload: payload.to_vec(), priority: priority.min(9), key: None, born_ms: 0 });
+    }
+
+    /// Restores the key of a message that is ready, delayed or dead (from a journal).
+    pub fn restore_key(&mut self, offset: u64, key: &str) {
+        let delayed = self.delayed.iter_mut().map(|d| &mut d.1);
+        if let Some(message) = self.ready.iter_mut().chain(delayed).chain(self.dead.iter_mut()).find(|m| m.offset == offset) {
+            message.key = Some(key.to_string());
+        }
+    }
+
+    /// The key of the message behind a lease token.
+    pub fn lease_key(&self, token: &str) -> Option<&str> {
+        self.leased.get(token).and_then(|l| l.message.key.as_deref())
     }
 
     /// Makes sure the next offset assigned is at least `next`, so that offsets are never reused after a restore.
@@ -586,6 +609,17 @@ mod tests {
         assert_eq!(leases[0].message.payload, b"fresh");
         assert_eq!(q.dead_letters().len(), 1);
         assert_eq!(q.dead_letters()[0].payload, b"old");
+    }
+
+    #[test]
+    fn the_key_and_the_time_stay_with_the_message_until_the_dead_letters() {
+        let mut q = queue(1);
+        q.enqueue_keyed(77, "t", b"x", 0, Some("k1"));
+        let lease = q.dequeue(100, 1).remove(0);
+        assert_eq!((lease.message.key.as_deref(), lease.message.born_ms), (Some("k1"), 77));
+        assert_eq!(q.lease_key(&lease.token), Some("k1"));
+        assert!(q.reject(&lease.token));
+        assert_eq!(q.dead_letters()[0].key.as_deref(), Some("k1"));
     }
 
     #[test]

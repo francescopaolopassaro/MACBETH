@@ -103,6 +103,8 @@ public sealed class HttpParityTests : IDisposable
         await Send(get, "queues/none/stats");
 
         await Send(post, "exchanges", new { name = "events", type = "Fanout" });
+        await Send(post, "exchanges", new { name = "by-topic", type = "Topic" });
+        await Send(get, "exchanges");
         await Send(post, "exchanges/events/bindings", new { queue = "orders", pattern = "x" });
         await Send(get, "exchanges/events/bindings");
         await Send(post, "exchanges/events/messages", new { routingKey = "a/b", payload = "3" });
@@ -449,6 +451,34 @@ public sealed class HttpParityTests : IDisposable
             var expected = await ScenarioAsync(net);
             var actual = await ScenarioAsync(rust);
             Assert.Equal(string.Join('\n', expected), string.Join('\n', actual));
+
+            // The last samples, which the charts of the administration pages show.
+            var lagged = new List<string>();
+            foreach (var http in new[] { net, rust })
+            {
+                (await http.PostAsJsonAsync("/api/v1/queues", new { name = "charted", rules = new[] { new { type = "Direct", pattern = "charted" } } })).EnsureSuccessStatusCode();
+                for (var i = 0; i < 3; i++) (await http.PostAsJsonAsync("/api/v1/messages", new { topic = "charted", payload = "c" })).EnsureSuccessStatusCode();
+                var sample = default(JsonElement);
+                for (var attempt = 0; ; attempt++)
+                {
+                    var history = await http.GetFromJsonAsync<JsonElement>("/api/v1/metrics/history");
+                    sample = history[history.GetArrayLength() - 1];
+                    if (sample.GetProperty("queues").TryGetProperty("charted", out var q) && q.GetProperty("ready").GetInt32() == 3) break;
+                    Assert.True(attempt < 60, "no sample shows the three messages: " + sample);
+                    await Task.Delay(200);
+                }
+
+                Assert.Equal(["delayed", "dead", "leased", "ready"], sample.GetProperty("queues").GetProperty("charted").EnumerateObject().Select(m => m.Name).OrderBy(n => n is "delayed" ? 0 : n is "dead" ? 1 : n is "leased" ? 2 : 3));
+                Assert.True(sample.GetProperty("timeMs").GetInt64() > 0);
+                Assert.True(sample.GetProperty("messages").GetInt64() >= 3);
+                Assert.True(sample.GetProperty("memoryBytes").GetInt64() > 1_000_000);
+                Assert.InRange(sample.GetProperty("cpuPercent").GetDouble(), 0, 100);
+                Assert.Equal(0, sample.GetProperty("mqttSessions").GetInt32());
+                lagged.Add(string.Join(',', sample.GetProperty("lag").EnumerateObject().Select(m => m.Name).Order(StringComparer.Ordinal)));
+            }
+
+            Assert.Contains("orders-log / g", lagged[0]);
+            Assert.Equal(lagged[0], lagged[1]);
 
             // Keys: none, wrong, and one that may only read.
             foreach (var (http, readerKey) in new[] { (net, reader), (rust, rustReader) })

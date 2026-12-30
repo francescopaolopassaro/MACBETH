@@ -431,6 +431,65 @@ pub(crate) fn apply(state: &State, operation: &str) -> io::Result<String> {
             queues.insert(name.to_string(), queue);
             "OK".to_string()
         }
+        // The three below are what a portable .NET node proposes, beside the operations above.
+        // A queue and the bindings of its rules in one entry: no moment with one and not the other.
+        ["queue", name, ttl, max_length, deliveries, lease, dead_letter, settings, ref bindings @ ..] => {
+            let text = |part: &str| if part == "-" { Ok(None) } else { string(part).map(Some) };
+            {
+                let mut queues = state.queues.lock().unwrap();
+                if !queues.contains_key(name) {
+                    if queues.keys().any(|q| q.eq_ignore_ascii_case(name)) {
+                        return Ok("CASE".to_string());
+                    }
+                    let options = QueueOptions { max_deliveries: number(deliveries)? as u32, lease_ms: number(lease)? };
+                    let Ok(mut queue) = WorkQueue::new(options) else { return Ok("BAD".to_string()) };
+                    queue.set_ttl(ttl.parse().ok());
+                    queue.set_max_length(max_length.parse().ok());
+                    queue.set_client_data(text(settings)?);
+                    journal(name, format!("Q {} {}", options.max_deliveries, options.lease_ms))?;
+                    if let Some(topic) = text(dead_letter)? {
+                        journal(name, format!("Q {} {} {topic}", options.max_deliveries, options.lease_ms))?;
+                        state.dead_letter_topics.lock().unwrap().insert(name.to_string(), topic);
+                    }
+                    if ttl != "-" || max_length != "-" {
+                        journal(name, format!("O {ttl} {max_length}"))?;
+                    }
+                    if settings != "-" {
+                        journal(name, format!("D {settings}"))?;
+                    }
+                    queues.insert(name.to_string(), queue);
+                }
+            }
+            let mut exchanges = state.exchanges.lock().unwrap();
+            for binding in bindings {
+                let [exchange, kind, pattern] = binding.split(':').collect::<Vec<_>>()[..] else { return Ok("BAD".to_string()) };
+                exchanges.declare(exchange, kind)?;
+                if let Err(why) = exchanges.bind(exchange, name, &string(pattern)?)? {
+                    return Ok(format!("ERR {why}"));
+                }
+            }
+            "OK".to_string()
+        }
+        ["put", name, priority, topic, key, payload] => {
+            let key = if key == "-" { None } else { Some(string(key)?) };
+            match enqueue(state, name, &string(topic)?, &bytes(payload)?, number(priority)? as u8, key.as_deref())? {
+                Some(offset) => format!("OK {offset}"),
+                None => "GONE".to_string(),
+            }
+        }
+        ["route", exchange, routing_key, priority, key, payload] => {
+            let routing_key = string(routing_key)?;
+            let key = if key == "-" { None } else { Some(string(key)?) };
+            let (payload, priority) = (bytes(payload)?, number(priority)? as u8);
+            let Some(queues) = state.exchanges.lock().unwrap().route(exchange, &routing_key) else { return Ok("GONE".to_string()) };
+            let mut delivered = 0;
+            for queue in queues {
+                if enqueue(state, &queue, &routing_key, &payload, priority, key.as_deref())?.is_some() {
+                    delivered += 1;
+                }
+            }
+            format!("OK {delivered}")
+        }
         ["delete", name] => {
             let existed = state.queues.lock().unwrap().remove(name).is_some();
             if let Some(path) = state.journal(name) {
@@ -445,7 +504,7 @@ pub(crate) fn apply(state: &State, operation: &str) -> io::Result<String> {
         }
         ["enqueue", name, priority, payload] => {
             // The topic is the queue itself: any routing key is allowed, also one that no topic name could hold.
-            enqueue(state, name, name, &bytes(payload)?, number(priority)? as u8)?;
+            enqueue(state, name, name, &bytes(payload)?, number(priority)? as u8, None)?;
             "OK".to_string()
         }
         ["lease", name, max] => {
@@ -862,7 +921,9 @@ impl Connection {
                 };
                 busy = true;
                 if !self.handle(frame) {
-                    return self.flush(writer);
+                    // What the last frame answers is sent after `release`: a client told that the connection
+                    // is closed finds its exclusive queues gone.
+                    return Ok(());
                 }
             }
             if !self.closing {

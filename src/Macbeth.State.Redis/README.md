@@ -45,7 +45,7 @@ var limit = await state.TryAcquireAsync("tenant-1", "device-1", limit: 100, wind
 
 ## Project status
 
-Version 0.1.0 is an early release. The behaviour described here is covered by the automated tests of the repository.
+Version 0.2.0 is an early release. The behaviour described here is covered by the automated tests of the repository.
 Performance has been measured only on one development machine, and Kafka and RabbitMQ have **not** been measured
 against it. Read the [roadmap](https://github.com/francescopaolopassaro/MACBETH/blob/main/docs/ROADMAP.md) before relying on MACBETH in production.
 

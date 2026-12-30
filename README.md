@@ -18,6 +18,14 @@ MACBETH is **not** a wrapper or bridge around Kafka, RabbitMQ or Redis. The stor
 
 This README is the **project's second memory**: it records the goals, the architecture, the decisions taken, the current status and the open work. Keep it up to date when a decision changes or a milestone is reached. Every new contributor should start here.
 
+## The administration pages
+
+Both servers serve them at `/admin.html`: sign in, change the first password, then watch and configure the broker.
+
+![MACBETH administration: sign-in, overview, queues, exchanges, streams, partitioned topics, publish, retained messages, access rules, secrets and Kubernetes](docs/media/macbeth-ui.gif)
+
+Recorded on a local test server with demo data. The charts show the last hour of one node and start again when it restarts. Manual: [docs/manual/admin.html](docs/manual/admin.html).
+
 ## Why "MACBETH"?
 
 **MACBETH** (*MQTT And Cloud Broker for Event Transport Handling*) takes its name from **Giuseppe Verdi's** iconic opera, itself adapted from **William Shakespeare's** timeless tragedy.
@@ -44,7 +52,75 @@ Just like a Verdi opera is structured into acts, scenes, and cues, MACBETH maps 
 
 ---
 
+## Installation
+
+### .NET (NuGet)
+
+```bash
+dotnet add package Macbeth.Delivery          # the broker as a library
+dotnet add package Macbeth.Core
+dotnet add package Macbeth.Storage.Log
+dotnet add package Macbeth.Protocol.Mqtt     # MQTT server and client
+dotnet add package Macbeth.Protocol.Amqp     # AMQP 0-9-1 for RabbitMQ clients
+dotnet add package Macbeth.Protocol.Line     # line protocol shared with the Rust server
+dotnet add package Macbeth.Orchestra
+dotnet add package Macbeth.State.Redis
+dotnet add package Macbeth.State.Postgres
+dotnet add package Macbeth.Sdk               # client SDK for services
+dotnet add package Macbeth.Services
+dotnet add package Macbeth.Iot
+dotnet add package Macbeth.Aspire.Hosting    # AppHost
+dotnet add package Macbeth.Aspire.Client     # applications
+```
+
+### Rust (crates.io)
+
+```bash
+cargo install macbeth-server    # the server
+cargo install macbeth-cli       # the `macbeth` command
+cargo add macbeth-client        # in your project; --features tls for TLS
+cargo add macbeth-core
+cargo add macbeth-log
+```
+
+### Server images (Docker Hub)
+
+| Image | Server |
+|---|---|
+| [`digitalsolutionsdotit/macbeth-server`](https://hub.docker.com/r/digitalsolutionsdotit/macbeth-server) | .NET: MQTT, HTTP API and admin panel; AMQP, line protocol and cluster by setting |
+| [`digitalsolutionsdotit/macbeth-server-rust`](https://hub.docker.com/r/digitalsolutionsdotit/macbeth-server-rust) | Rust: line protocol; MQTT, AMQP, HTTP API and cluster by option; the `macbeth` command |
+
+Tags `0.2.0` and `latest`, `linux/amd64` only. Both images **carry their own Redis**, already configured: it listens inside the container only and keeps accounts, secrets and tenant state under `/data/redis`. The [administration pages](#the-administration-pages) are on port 8080.
+
+```bash
+# .NET: pages and HTTP API on 8080, MQTT on 1883 with a user
+docker run -d --name macbeth -p 8080:8080 -p 1883:1883 -v macbeth-data:/data \
+  -e Macbeth__Mqtt__Username=app -e Macbeth__Mqtt__Password='<a long password>' \
+  digitalsolutionsdotit/macbeth-server:0.2.0
+
+# Rust: pages and HTTP API on 8080, the line protocol on 1884
+docker run -d --name macbeth-rust -p 8080:8080 -p 1884:1884 -v macbeth-rust-data:/data \
+  digitalsolutionsdotit/macbeth-server-rust:0.2.0
+
+docker logs macbeth          # first password of `admin`, and the admin API key (shown once)
+```
+
+Then open `http://localhost:8080/admin.html`, sign in as `admin` with the password from the log, and choose a new one.
+
+| Setting | Effect |
+|---|---|
+| `MACBETH_ADMIN_PASSWORD` | the first password of `admin` (12 characters or more) in place of a generated one; still changed at the first login |
+| `MACBETH_TOKEN` | Rust: the token of the line protocol (otherwise generated and printed once) |
+| `MACBETH_EMBEDDED_REDIS=false` | do not start the Redis of the container |
+| `ConnectionStrings__redis` (.NET), `MACBETH_REDIS` (Rust) | use your own Redis (`host:port[,password=...]`); set it from the first start, because the choice is saved in `/data` |
+
+Without an MQTT user the .NET server listens for MQTT inside the container only. Traffic in these examples is not encrypted: configure TLS before using an untrusted network, and publish port 8080 only where administrators are.
+
+---
+
 ## Table of contents
+
+- [Installation: NuGet, crates.io, Docker](#installation)
 
 1. [Goals and non-goals](#1-goals-and-non-goals)
 2. [Engineering principles](#2-engineering-principles)
@@ -217,11 +293,11 @@ Developer SDK (done): `Macbeth.Sdk` connects a service in a few lines: `await us
 
 Orchestra login (done, both servers): the default account is `admin` / `admin`. The first login reports `mustChangePassword`, and the API answers 423 to every other call until the password is changed. The new password needs at least 12 characters and cannot be the default or the user name. The default password is accepted only from the server's own machine. Sessions last 8 hours and are kept in memory. Users are stored as encrypted secrets: the changed password survives a restart when a database is configured ([PostgreSQL or Redis](docs/manual/databases.html), chosen with the setup wizard of either server), and is lost in memory mode. After 5 wrong passwords for a user from one address (100 from one address) both servers answer 429 for 15 minutes.
 
-Dashboard theme: dark only (decided). The cluster page and the existing KPI widgets are not yet wired to the login; that is pending.
+Administration pages (both servers): `/admin.html` with sign-in, KPI and charts built on the dashboard library (section 8), and pages for queues, exchanges, streams, partitioned topics, publishing, retained messages, access rules, secrets; `/cluster.html` shares the login. `GET /api/v1/metrics/history` gives the last hour, one sample every five seconds. See [docs/manual/admin.html](docs/manual/admin.html).
 
 Multi-pod logs (done): `GET /api/v1/platform/logs` streams the logs of every pod and container matching a label selector, as server-sent events, and the cluster page has a log panel. Attribution: the behaviour was studied from the MIT-licensed Lens extension `andrea-falco/lens-multi-pod-logs`; the implementation is MACBETH's own. Not yet run against a live cluster.
 
-Rust parity (rule: updated at every step). Tests from the last run: .NET 235 of 235 (storage 15, delivery 85, integration 131, Aspire 4; the Docker one returns without running; the 3 PostgreSQL ones ran against PostgreSQL 17 and return without running when `MACBETH_TEST_POSTGRES` is not set), Rust 142 of 142 (core 50, log 15, server 69 unit + 8 interop; the `macbeth` command is tested from .NET). With partition groups the partitions have their own leaders, spread over the nodes ([cluster](docs/manual/cluster.html); the speed-up has not been measured). Cluster members can be added and removed while it runs; queues have a TTL, a length limit and a dead-letter topic; retained messages survive a restart; abandoned MQTT sessions can expire. Message logs roll by size and age and keep a maximum of days and/or size, also in a cluster ([settings](docs/manual/storage-log.html)). On both: [a replicated cluster with automatic failover](docs/manual/cluster.html) for messages, queues, exchanges, partitioned topics, consumer offsets and transactions (Raft with snapshots: the replicated log is shortened, and a lagging or empty node gets the state from the leader; .NET and Rust nodes can be mixed for everything except queues and streams), [transactions](docs/manual/transactions.html), MQTT persistent sessions and QoS 2, partitioned topics with sticky consumer groups, idempotent producers and added partitions ([manual](docs/manual/partitions.html)), direct, topic, fanout and headers [exchanges](docs/manual/exchanges.html), long polling, [Prometheus metrics](docs/manual/monitoring.html), group commit ([measurements](docs/manual/performance.html), 32 publishers on one development machine: single node about 9,200 (.NET) and 7,700 (Rust) durable messages per second, three-node cluster about 7,100 and 7,900; Kafka and RabbitMQ have not been measured). `macbeth-server` offers:
+Rust parity (rule: updated at every step). Tests from the last run: .NET 240 of 240 (storage 15, delivery 85, integration 136, Aspire 4; the Docker one returns without running; the 3 PostgreSQL ones ran against PostgreSQL 17 and return without running when `MACBETH_TEST_POSTGRES` is not set), Rust 147 of 147 (core 51, log 15, server 73 unit + 8 interop; the `macbeth` command is tested from .NET). Under full load some cluster and TLS tests fail now and then (an election during the test, a time-out) and pass when repeated. With partition groups the partitions have their own leaders, spread over the nodes ([cluster](docs/manual/cluster.html); the speed-up has not been measured). Cluster members can be added and removed while it runs; queues have a TTL, a length limit and a dead-letter topic; retained messages survive a restart; abandoned MQTT sessions can expire. Message logs roll by size and age and keep a maximum of days and/or size, also in a cluster ([settings](docs/manual/storage-log.html)). On both: [a replicated cluster with automatic failover](docs/manual/cluster.html) for messages, queues, exchanges, partitioned topics, consumer offsets and transactions (Raft with snapshots: the replicated log is shortened, and a lagging or empty node gets the state from the leader; a .NET and a Rust node can be mixed: with `Macbeth:Cluster:Portable=true` on the .NET nodes also for queues, exchanges, streams and AMQP), [transactions](docs/manual/transactions.html), MQTT persistent sessions and QoS 2, partitioned topics with sticky consumer groups, idempotent producers and added partitions ([manual](docs/manual/partitions.html)), direct, topic, fanout and headers [exchanges](docs/manual/exchanges.html), long polling, [Prometheus metrics](docs/manual/monitoring.html), group commit ([measurements](docs/manual/performance.html), 32 publishers on one development machine: single node about 9,200 (.NET) and 7,700 (Rust) durable messages per second, three-node cluster about 7,100 and 7,900; Kafka and RabbitMQ have not been measured). `macbeth-server` offers:
 
 - **Line protocol** (port 1884): append and read by offset or time, bulk publish with progress, work queues (priority, delayed retries, dead letters and dead-letter topic, durable through a journal), consumer groups, retention, compaction, deduplication keys, presence, per-connection rate limit. Token authentication (`--token-file` or `MACBETH_TOKEN`) and TLS / mutual TLS (`--tls-cert`, `--tls-key`, `--client-ca`).
 - The .NET server serves the same line protocol (`Macbeth:Line:Port`); a test sends the same lines to both and compares the replies. See docs/manual/line-protocol.html.
@@ -237,10 +313,10 @@ What is missing to replace RabbitMQ or Kafka is listed in [docs/ROADMAP.md](docs
 Validation status (this machine):
 - `docker/docker-compose.yml`: `docker compose config` passes.
 - `k8s/macbeth.yaml`: YAML parses into 8 resources. Schema validation against a cluster was not run (no cluster here).
-- Docker images: not built, because the Docker daemon is not running on this machine.
+- Docker images: `linux/amd64`, run on Docker 28.5 (first login, password change, restart with the data kept, MQTT, API key, line protocol); not run on Kubernetes or arm64.
 - Terraform under `deploy/cloud/`: not validated, because Terraform is not installed here.
 
-Published on 2026-12-30: version 0.1.0 of the 14 libraries on [NuGet](https://www.nuget.org/packages?q=Macbeth) and of the 5 crates on [crates.io](https://crates.io/crates/macbeth-server) (section 18).
+Version 0.2.0 of the 14 libraries is on [NuGet](https://www.nuget.org/packages?q=Macbeth), of the 5 crates on [crates.io](https://crates.io/crates/macbeth-server), and the two server images are on Docker Hub ([Installation](#installation)).
 
 Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra.
 
@@ -259,7 +335,7 @@ Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra.
 | `Macbeth.Samples.Client` | Scaffold | Console template only. |
 | `Macbeth.Aspire.Hosting` | Done (first version) | `AddMacbethServer` creates a container resource with `mqtt` (1883) and `http` (8080) endpoints. Not yet exercised in an AppHost. |
 | `Macbeth.Aspire.Client` | Done (first version) | `AddMacbethClient` binds options from a connection string and adds a TCP health check. Does not connect to the broker yet. |
-| Docker images and compose | Written, not built | `docker/` has Dockerfile.server, Dockerfile.client and docker-compose.yml. Images not built: no Docker daemon was available. |
+| Docker images and compose | Done (amd64) | Server images with Redis on board (`docker/entrypoint.sh`), published on Docker Hub. The sample client image has not been built. |
 | Rust libraries (MIT) | In progress | `macbeth-core`, `macbeth-log`, `macbeth-client`, `macbeth-server`. See section 9. |
 | Integration tests | Done | 51 tests, end to end, including the Rust server interop. |
 
@@ -300,7 +376,7 @@ Pending: Kubernetes, OpenShift and Docker node and pod management in Orchestra.
 - [ ] Dockerfiles and docker-compose (server, sample client, Redis).
 
 ### Milestone 6: Client packages and Rust
-- [x] Publish the modular .NET packages to NuGet (0.1.0).
+- [x] Publish the modular .NET packages to NuGet (0.2.0), the crates and the server images.
 - [ ] Rust crates under the MIT license (section 9).
 
 ### Milestone 7: Aspire end to end
@@ -349,7 +425,7 @@ builder.Build().Run();
 What `AddMacbethServer` does:
 
 - Creates a `MacbethServerResource`, which is a container resource.
-- Uses the image `macbeth/server:latest`, built from `docker/Dockerfile.server` (not yet built, see section 12).
+- Builds `docker/Dockerfile.server` when run from the repository, otherwise pulls `digitalsolutionsdotit/macbeth-server:0.2.0`.
 - Exposes endpoint `mqtt` (scheme `mqtt`, container port 1883) and endpoint `http` (container port 8080).
 - Parameters `mqttPort` and `httpPort` set host ports; when omitted, Aspire chooses them.
 
@@ -387,7 +463,7 @@ The client publishes and subscribes through `Macbeth.Sdk` and the MQTT adapter; 
 
 ### 7.3 Aspire work still open
 
-- `AddMacbethServer` needs the `macbeth/server` image, which has not been built or run.
+- The image has been run with `docker run`; an AppHost using it has not been run.
 - Health check of the resources (`WithHttpHealthCheck`).
 
 ## 8. Dashboard UI library (vanilla JS / CSS)
@@ -406,7 +482,7 @@ Each file starts with a comment identifying it as a MACBETH library.
 Known points:
 
 - The JavaScript global namespace is `MacbethDashboard` (for example `root.MacbethDashboard.mount(...)`), and the container is `MacbethDashboardContainer`. The rename is done in all files; no third-party names remain in the code.
-- The files are not yet referenced by any page in this repository.
+- `admin.html` uses the widgets and modern charts; the container and the data views are not used by any page yet. The labels the pages do not set (errors, data views) are in Italian.
 - The JSON schema used by the original widgets (`kpi-response.schema.json`) was intentionally **not** copied. Decide whether MACBETH will adopt it before copying it.
 
 ---
@@ -484,8 +560,8 @@ foreach (var record in log.Read(fromOffset: 0, maxCount: 100))
 | Project | What it covers | Status |
 |---|---|---|
 | `Macbeth.Storage.Tests` | CRC-32C check value, append and read order, reopen, torn-tail recovery, segment roll, timestamp lookup, rejection of wildcard topics, persistent index, retention, compaction, truncation | 15 passing |
-| `Macbeth.Delivery.Tests` | MQTT wildcard matching, filter validation, topic name validation, queues, streams, partitions, exchanges, transactions, Raft, snapshots, retention, retained messages, queue limits | 84 passing |
-| `Macbeth.Integration.Tests` | End-to-end through the server and AppHost, AMQP with the RabbitMQ client, line protocol, HTTP on both servers, the `macbeth` command | 114 passing |
+| `Macbeth.Delivery.Tests` | MQTT wildcard matching, filter validation, topic name validation, queues, streams, partitions, exchanges, transactions, Raft, snapshots, retention, retained messages, queue limits | 85 passing |
+| `Macbeth.Integration.Tests` | End-to-end through the server and AppHost, AMQP with the RabbitMQ client, line protocol, HTTP on both servers, the `macbeth` command | 136 passing |
 | `Macbeth.Aspire.Tests` | Aspire hosting modes (the Docker one returns without running) | 4 passing |
 
 Run all tests with `dotnet test MACBETH.sln`.
@@ -500,11 +576,14 @@ Testing rules:
 
 ## 12. Docker
 
-Files in `docker/`:
+The server images are on Docker Hub (see [Installation](#installation)). Files in `docker/`:
 
-- `Dockerfile.server`: multi-stage build of `Macbeth.Server`, image `macbeth/server`. Not yet built: the Docker daemon was not running on the development machine.
-- `Dockerfile.client`: image for `Macbeth.Samples.Client`.
-- `docker-compose.yml`: MACBETH server, sample client, Redis, with the MQTT and HTTP ports exposed.
+- `Dockerfile.server`: the .NET server (`digitalsolutionsdotit/macbeth-server`).
+- `Dockerfile.rust`: the Rust server and the `macbeth` command (`digitalsolutionsdotit/macbeth-server-rust`).
+- `Dockerfile.client`: image for `Macbeth.Samples.Client` (not published).
+- `entrypoint.sh`: starts the Redis of the image, runs the setup on the first start, makes the first password.
+- `test-images.py`: smoke test of the two images on a local Docker.
+- `docker-compose.yml`: MACBETH server (with its Redis) and the sample client, with the MQTT and HTTP ports exposed.
 
 For local end-to-end testing without compose, the Aspire AppHost (section 7) is the preferred path.
 
@@ -594,7 +673,7 @@ Areas where we especially need help: **storage durability and crash testing**, *
 
 ## 18. Packages
 
-Version 0.1.0 is on NuGet.org. Each package has its own README (`src/<package>/README.md`, its examples were compiled against the packages), the MIT license expression and symbol packages (`.snupkg`). Install with `dotnet add package Macbeth.Delivery`.
+Version 0.2.0 is on NuGet.org. Each package has its own README (`src/<package>/README.md`, its examples were compiled against the packages), the MIT license expression and symbol packages (`.snupkg`). Install with `dotnet add package Macbeth.Delivery`.
 
 | Package | Purpose |
 |---|---|
@@ -613,6 +692,6 @@ Version 0.1.0 is on NuGet.org. Each package has its own README (`src/<package>/R
 | `Macbeth.Protocol.Amqp` | AMQP 0-9-1 server for RabbitMQ clients |
 | `Macbeth.Sdk` | Client SDK for services |
 
-Rust, version 0.1.0 on crates.io (MIT): `macbeth-core`, `macbeth-log`, `macbeth-client` (`cargo add`), `macbeth-server` and `macbeth-cli` (`cargo install`).
+Rust, version 0.2.0 on crates.io (MIT): `macbeth-core`, `macbeth-log`, `macbeth-client` (`cargo add`), `macbeth-server` and `macbeth-cli` (`cargo install`).
 
 Logo: `docs/logo.jpeg` (square, used as NuGet package icon), `docs/logo-black.jpeg` (light backgrounds) and `docs/logo-white.jpeg` (dark backgrounds, selected automatically in the README header).

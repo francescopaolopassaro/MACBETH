@@ -87,6 +87,8 @@ pub struct Config {
     pub tls: Option<Tls>,
     /// Entries applied between two snapshots.
     pub snapshot_every: u64,
+    /// Shortest wait without a leader before an election, in milliseconds; the longest is twice this.
+    pub election_ms: u64,
     /// This node is being added to a running cluster: it has no vote until the leader admits it.
     pub join: bool,
     /// One server state and Raft directory for each partition group (see `group_state`); empty keeps every partition
@@ -118,6 +120,7 @@ struct Node {
     token: String,
     tls: Option<Arc<Tls>>,
     snapshot_every: u64,
+    election_ms: u64,
     join: bool,
     groups: usize,
 }
@@ -327,6 +330,7 @@ impl Cluster {
             token: config.token,
             tls: config.tls.map(Arc::new),
             snapshot_every: config.snapshot_every,
+            election_ms: config.election_ms,
             join: config.join,
             groups: config.groups.len(),
         };
@@ -398,7 +402,9 @@ impl Cluster {
         }
         let marker = dir.join("raft.applied");
         let delivered = std::fs::read_to_string(&marker).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0).max(meta.index);
-        let mut raft = Raft::new(&node.id, &peers, storage, Timing::default(), seed, 0);
+        let election = node.election_ms;
+        let timing = Timing { election_min_ms: election, election_max_ms: election * 2, heartbeat_ms: (election / 6).max(20) };
+        let mut raft = Raft::new(&node.id, &peers, storage, timing, seed, 0);
         if node.join {
             raft.join();
         }

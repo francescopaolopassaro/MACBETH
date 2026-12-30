@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Smoke test of the two server images on a local Docker: `python docker/test-images.py [tag]`.
+
+First login and forced password change, data kept over a restart, with the Redis of the image and with an external one.
+It creates and removes containers, volumes and a network whose names begin with `mbtest`; ports 28080 must be free.
+"""
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+TAG = sys.argv[1] if len(sys.argv) > 1 else "0.2.0"
+IMAGES = {"net": "digitalsolutionsdotit/macbeth-server", "rust": "digitalsolutionsdotit/macbeth-server-rust"}
+BASE = "http://127.0.0.1:28080/api/v1"
+NEW_PASSWORD = "image-test-password-1234"
+
+
+def docker(*args, check=True):
+    result = subprocess.run(["docker", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if check and result.returncode:
+        raise SystemExit(f"docker {' '.join(args[:3])}: {result.stderr[-600:]}")
+    return result.stdout + result.stderr
+
+
+def call(method, path, body=None, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    request = urllib.request.Request(BASE + path, method=method, headers=headers,
+                                     data=None if body is None else json.dumps(body).encode())
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+    except OSError as error:
+        return 0, str(error).encode()
+
+
+def wait():
+    for _ in range(100):
+        if call("GET", "/health")[0] == 200:
+            return
+        time.sleep(0.3)
+    raise SystemExit("the server did not start:\n" + docker("logs", "mbtest-server")[-2000:])
+
+
+def login(password):
+    status, body = call("POST", "/auth/login", {"username": "admin", "password": password})
+    return status, json.loads(body) if status == 200 else {}
+
+
+def expect(what, actual, wanted):
+    if actual != wanted:
+        raise SystemExit(f"FAILED {what}: {actual!r}, expected {wanted!r}")
+    print("  ok", what)
+
+
+def clean():
+    docker("rm", "-f", "mbtest-server", "mbtest-redis", check=False)
+    docker("volume", "rm", "mbtest-data", check=False)
+    docker("network", "rm", "mbtest", check=False)
+
+
+try:
+    for kind, image in IMAGES.items():
+        for external in (False, True):
+            print(kind, "with an external Redis" if external else "with its own Redis")
+            clean()
+            docker("network", "create", "mbtest")
+            environment = []
+            if external:
+                docker("run", "-d", "--name", "mbtest-redis", "--network", "mbtest", "redis:7-alpine")
+                name = "ConnectionStrings__redis" if kind == "net" else "MACBETH_REDIS"
+                environment = ["-e", name + "=mbtest-redis:6379"]
+            docker("run", "-d", "--name", "mbtest-server", "--network", "mbtest", "-p", "127.0.0.1:28080:8080",
+                   "-v", "mbtest-data:/data", *environment, f"{image}:{TAG}")
+            wait()
+            first = re.search(r"first password of the user 'admin'.*?: (\S+)", docker("logs", "mbtest-server")).group(1)
+            expect("admin/admin is refused from outside", login("admin")[0], 401)
+            status, session = login(first)
+            expect("the generated password works", (status, session.get("mustChangePassword")), (200, True))
+            token = session["token"]
+            expect("nothing before the change", call("GET", "/queues", token=token)[0], 423)
+            body = {"currentPassword": first, "newPassword": NEW_PASSWORD}
+            expect("password change", call("POST", "/auth/password", body, token)[0], 204)
+            expect("new queue", call("POST", "/queues", {"name": "kept"}, token)[0], 201)
+            if external:
+                expect("the account is in the external Redis",
+                       docker("exec", "mbtest-redis", "redis-cli", "dbsize").strip() != "0", True)
+            docker("restart", "mbtest-server")
+            wait()
+            status, session = login(NEW_PASSWORD)
+            expect("the password is kept over a restart", status, 200)
+            expect("the queue too", call("GET", "/queues/kept/stats", token=session.get("token"))[0], 200)
+    print("all passed")
+finally:
+    clean()

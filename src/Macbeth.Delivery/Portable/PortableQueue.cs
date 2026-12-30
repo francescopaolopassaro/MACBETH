@@ -7,7 +7,7 @@ namespace Macbeth.Delivery;
 /// </summary>
 internal sealed class PortableQueue(int maxDeliveries, long leaseMs)
 {
-    internal sealed record Message(ulong Offset, string Topic, byte[] Payload, int Priority);
+    internal sealed record Message(ulong Offset, string Topic, byte[] Payload, int Priority, string? Key = null, long BornMs = 0);
 
     internal sealed record Held(string Token, Message Message, int Attempt, long ExpiresAtMs);
 
@@ -73,11 +73,11 @@ internal sealed class PortableQueue(int maxDeliveries, long leaseMs)
         }
     }
 
-    public ulong Enqueue(long now, string topic, byte[] payload, int priority)
+    public ulong Enqueue(long now, string topic, byte[] payload, int priority, string? key = null)
     {
         var offset = _nextOffset++;
         _enqueuedAt[offset] = now;
-        _ready.Add(new Message(offset, topic, payload, Math.Min(priority, 9)));
+        _ready.Add(new Message(offset, topic, payload, Math.Min(priority, 9), key, now));
         Trim();
         return offset;
     }
@@ -215,6 +215,36 @@ internal sealed class PortableQueue(int maxDeliveries, long leaseMs)
         _delayed.Any(d => d.VisibleAtMs <= now) || _leased.Values.Any(l => l.ExpiresAtMs <= now) || _ready.Count > MaxLength
         || (TtlMs is { } ttl && _ready.Any(m => _enqueuedAt.TryGetValue(m.Offset, out var at) && now - at > ttl));
 
+    // ---- taking over a queue made without Portable ----
+
+    private void Track(Message m, int attempts)
+    {
+        if (attempts > 0) _attempts[m.Offset] = attempts;
+        _enqueuedAt[m.Offset] = m.BornMs;
+    }
+
+    public void RestoreReady(Message m, int attempts)
+    {
+        Track(m, attempts);
+        _ready.Add(m);
+    }
+
+    public void RestoreDelayed(Message m, long visibleAtMs, int attempts)
+    {
+        Track(m, attempts);
+        _delayed.Add((visibleAtMs, m, attempts));
+    }
+
+    public void RestoreLeased(Message m, string token, int attempt, long expiresAtMs)
+    {
+        Track(m, attempt);
+        _leased[token] = new Held(token, m, attempt, expiresAtMs);
+    }
+
+    public void RestoreDead(Message m) => _dead.Add(m);
+
+    public void Continue(ulong nextOffset, ulong tokenSequence) => (_nextOffset, _tokenSequence) = (nextOffset, tokenSequence);
+
     // ---- snapshot lines, the format of the Rust server ----
 
     private static string Base64(string text) => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(text));
@@ -222,9 +252,11 @@ internal sealed class PortableQueue(int maxDeliveries, long leaseMs)
     private static string Text(string base64) => System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(base64));
 
     private static string Fields(Message m) =>
-        FormattableString.Invariant($"{m.Offset} {m.Priority} {Base64(m.Topic)} {Convert.ToBase64String(m.Payload)}");
+        FormattableString.Invariant($"{m.Offset} {m.Priority} {Base64(m.Topic)} {Convert.ToBase64String(m.Payload)} {m.BornMs} {(m.Key is null ? "-" : Base64(m.Key))}");
 
-    private static Message Read(string[] f, int i) => new(Number<ulong>(f[i]), Text(f[i + 2]), Convert.FromBase64String(f[i + 3]), Number<int>(f[i + 1]));
+    // Snapshots of version 0.1.0 end after the payload.
+    private static Message Read(string[] f, int i) => new(Number<ulong>(f[i]), Text(f[i + 2]), Convert.FromBase64String(f[i + 3]), Number<int>(f[i + 1]),
+        f.Length > i + 5 && f[i + 5] != "-" ? Text(f[i + 5]) : null, f.Length > i + 4 ? Number<long>(f[i + 4]) : 0);
 
     private static T Number<T>(string text) where T : System.Numerics.INumber<T> => T.Parse(text, System.Globalization.CultureInfo.InvariantCulture);
 

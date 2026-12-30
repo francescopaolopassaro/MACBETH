@@ -271,6 +271,13 @@ fn hash_password(password: &str) -> io::Result<String> {
 impl Accounts {
     /// `master_key` is that of the data: without one, a key of this run (only for a store in memory).
     pub fn open(store: Store, master_key: Option<&str>) -> io::Result<Self> {
+        let initial = std::env::var("MACBETH_ADMIN_PASSWORD").ok().filter(|p| !p.is_empty());
+        Self::open_with(store, master_key, initial.as_deref())
+    }
+
+    /// `initial` (MACBETH_ADMIN_PASSWORD): a new administrator starts with it instead of "admin", which only works on
+    /// the server itself.
+    fn open_with(store: Store, master_key: Option<&str>, initial: Option<&str>) -> io::Result<Self> {
         let bytes = match master_key {
             Some(text) => b64_decode(text.trim()).filter(|k| k.len() == 32).ok_or_else(|| failed("the master key is 32 bytes in base64"))?,
             None if matches!(store, Store::Memory(_)) => random::<32>()?.to_vec(),
@@ -279,7 +286,10 @@ impl Accounts {
         let key = cipher(&bytes)?;
         let accounts = Accounts { store, key, sessions: Mutex::default(), failures: Mutex::default(), hashing: Mutex::default() };
         if accounts.user(DEFAULT_USER)?.is_none() {
-            let user = User { hash: hash_password(DEFAULT_PASSWORD)?, must_change: true, role: "Admin".to_string() };
+            if initial.is_some_and(|p| p.len() < MINIMUM_PASSWORD) {
+                return Err(failed("MACBETH_ADMIN_PASSWORD has at least 12 characters"));
+            }
+            let user = User { hash: hash_password(initial.unwrap_or(DEFAULT_PASSWORD))?, must_change: true, role: "Admin".to_string() };
             accounts.save(DEFAULT_USER, &user)?;
         }
         Ok(accounts)
@@ -404,6 +414,16 @@ impl Accounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chosen_initial_password_replaces_admin_and_must_still_be_changed() {
+        let accounts = Accounts::open_with(Store::Memory(Mutex::default()), None, Some("a-first-password-1234")).unwrap();
+        let user = accounts.user(DEFAULT_USER).unwrap().unwrap();
+        assert!(macbeth_core::password::verify("a-first-password-1234", &user.hash));
+        assert!(!macbeth_core::password::verify(DEFAULT_PASSWORD, &user.hash));
+        assert!(user.must_change);
+        assert!(Accounts::open_with(Store::Memory(Mutex::default()), None, Some("short")).is_err());
+    }
 
     #[test]
     fn secrets_come_back_only_with_the_same_key() {

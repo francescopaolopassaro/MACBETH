@@ -33,6 +33,7 @@ mod pg;
 mod setup;
 mod platform;
 mod web;
+mod history;
 mod json;
 mod exchanges;
 mod partitions;
@@ -155,13 +156,17 @@ pub struct State {
     pub acl_changes: Mutex<acl_changes::Changes>,
     /// How the message logs roll and how long they keep records.
     pub retention: retention::Retention,
+    /// The samples behind the charts of the administration pages.
+    pub history: Mutex<std::collections::VecDeque<String>>,
+    /// MQTT clients connected now.
+    pub mqtt_connected: std::sync::atomic::AtomicUsize,
 }
 
 type Listener = Box<dyn Fn(&str, &[u8], u8) + Send + Sync>;
 
 impl State {
     pub fn new(log: Log, groups: Groups) -> Self {
-        Self { log: Mutex::new(log), queues: Mutex::new(HashMap::new()), groups: Mutex::new(groups), queues_dir: std::path::PathBuf::new(), max_connections: DEFAULT_MAX_CONNECTIONS, max_sessions: 10_000, partitioned: Mutex::new(HashMap::new()), partitioned_dir: std::path::PathBuf::new(), exchanges: Mutex::new(exchanges::Exchanges::default()), fsync: true, durable: Mutex::new(0), line_token: None, line_tls: None, services: Mutex::new(services::Services::default()), dead_letter_topics: Mutex::new(HashMap::new()), retained_file: std::path::PathBuf::new(), sessions_file: std::path::PathBuf::new(), session_expiry_ms: 0, transactions: Mutex::new(txn::Coordinator::default()), listeners: Mutex::new(Vec::new()), cluster: std::sync::OnceLock::new(), to_feed: Mutex::new(Vec::new()), acl: std::sync::RwLock::new(macbeth_core::acl::Acl::new(true)), retained: Mutex::default(), streams: Mutex::default(), tenants: Mutex::default(), acl_changes: Mutex::default(), retention: retention::Retention::default() }
+        Self { log: Mutex::new(log), queues: Mutex::new(HashMap::new()), groups: Mutex::new(groups), queues_dir: std::path::PathBuf::new(), max_connections: DEFAULT_MAX_CONNECTIONS, max_sessions: 10_000, partitioned: Mutex::new(HashMap::new()), partitioned_dir: std::path::PathBuf::new(), exchanges: Mutex::new(exchanges::Exchanges::default()), fsync: true, durable: Mutex::new(0), line_token: None, line_tls: None, services: Mutex::new(services::Services::default()), dead_letter_topics: Mutex::new(HashMap::new()), retained_file: std::path::PathBuf::new(), sessions_file: std::path::PathBuf::new(), session_expiry_ms: 0, transactions: Mutex::new(txn::Coordinator::default()), listeners: Mutex::new(Vec::new()), cluster: std::sync::OnceLock::new(), to_feed: Mutex::new(Vec::new()), acl: std::sync::RwLock::new(macbeth_core::acl::Acl::new(true)), retained: Mutex::default(), streams: Mutex::default(), tenants: Mutex::default(), acl_changes: Mutex::default(), retention: retention::Retention::default(), history: Mutex::default(), mqtt_connected: std::sync::atomic::AtomicUsize::new(0) }
     }
 
     /// Appends to the log, on disk when `fsync` is set, and returns the offset.
@@ -181,7 +186,7 @@ impl State {
             http::RULES.iter().filter_map(|rule| exchanges.route(rule.0, &envelope.topic)).flatten().collect()
         };
         for queue in queues {
-            enqueue(self, &queue, &envelope.topic, &envelope.payload, 0)?;
+            enqueue(self, &queue, &envelope.topic, &envelope.payload, 0, envelope.key.as_deref())?;
         }
         Ok(())
     }
@@ -306,6 +311,7 @@ pub fn restore_queues(state: &State) -> io::Result<usize> {
         let (mut ttl, mut max_length) = (None, None);
         let mut enqueued_at: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
         let mut client_data = None;
+        let mut keys: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
         for line in text.lines() {
             let f: Vec<&str> = line.split(' ').collect();
             match f.as_slice() {
@@ -325,9 +331,12 @@ pub fn restore_queues(state: &State) -> io::Result<usize> {
                 ["E", offset, prio, topic, b64, ref at @ ..] => {
                     if let (Ok(offset), Some(Ok(at))) = (offset.parse::<u64>(), at.first().map(|a| a.parse::<u64>())) {
                         enqueued_at.insert(offset, at);
+                        if let Some(key) = f.get(6).and_then(|k| b64_decode(k)).and_then(|k| String::from_utf8(k).ok()) {
+                            keys.insert(offset, key);
+                        }
                     }
                     if let (Ok(offset), Ok(prio), Some(payload)) = (offset.parse::<u64>(), prio.parse::<u8>(), b64_decode(b64)) {
-                        pending.insert(offset, (prio, topic.to_string(), payload));
+                        pending.insert(offset, (prio, topic_from_journal(topic), payload));
                         max_offset = Some(max_offset.map_or(offset, |m| m.max(offset)));
                     }
                 }
@@ -394,6 +403,9 @@ pub fn restore_queues(state: &State) -> io::Result<usize> {
         for (offset, (prio, topic, payload)) in dead {
             queue.restore_dead(offset, &topic, &payload, prio);
         }
+        for (offset, key) in keys {
+            queue.restore_key(offset, &key);
+        }
         state.queues.lock().unwrap().insert(name, queue);
     }
     Ok(restored)
@@ -426,14 +438,28 @@ fn is_valid_queue_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
 }
 
+/// A topic as one word of a journal line: one with spaces (or that starts with `=`) is written `=<base64>`.
+fn journal_topic(topic: &str) -> String {
+    if topic.starts_with('=') || topic.contains(char::is_whitespace) {
+        format!("={}", b64_encode(topic.as_bytes()))
+    } else {
+        topic.to_string()
+    }
+}
+
+fn topic_from_journal(word: &str) -> String {
+    word.strip_prefix('=').and_then(b64_decode).and_then(|t| String::from_utf8(t).ok()).unwrap_or_else(|| word.to_string())
+}
+
 /// Adds a message to a queue and its journal. None when the queue does not exist.
-fn enqueue(state: &State, name: &str, topic: &str, payload: &[u8], priority: u8) -> io::Result<Option<u64>> {
+fn enqueue(state: &State, name: &str, topic: &str, payload: &[u8], priority: u8, key: Option<&str>) -> io::Result<Option<u64>> {
     let mut queues = state.queues.lock().unwrap();
     let Some(queue) = queues.get_mut(name) else { return Ok(None) };
     let at = now_ms();
-    let offset = queue.enqueue_with_priority(at, topic, payload, priority);
+    let offset = queue.enqueue_keyed(at, topic, payload, priority, key);
     if let Some(path) = state.journal(name) {
-        journal_line(&path, &format!("E {offset} {priority} {topic} {} {at}", b64_encode(payload)))?;
+        let key = key.map_or_else(String::new, |k| format!(" {}", b64_encode(k.as_bytes())));
+        journal_line(&path, &format!("E {offset} {priority} {} {} {at}{key}", journal_topic(topic), b64_encode(payload)))?;
     }
     persist_events(state, name, queue)?; // a full queue dead-letters its oldest
     Ok(Some(offset))
@@ -555,7 +581,7 @@ fn handle(line: &str, state: &State, out: &mut impl Write) -> io::Result<()> {
                 None => 0,
             };
             match (payload, is_valid_topic_name(topic)) {
-                (Some(p), true) => match enqueue(state, name, topic, &p, priority)? {
+                (Some(p), true) => match enqueue(state, name, topic, &p, priority, None)? {
                     Some(offset) => writeln!(out, "OK {offset}"),
                     None => writeln!(out, "ERR no such queue"),
                 },
@@ -1215,6 +1241,8 @@ fn main() -> io::Result<()> {
         };
         let listen = value("--cluster-listen").ok_or_else(|| bad("--cluster-id needs --cluster-listen <host:port>"))?;
         let listener = TcpListener::bind(&listen)?;
+        // Longer on slow or busy machines: fewer elections for nothing, a slower failover.
+        let election_ms = number("--cluster-election-ms", 600)?.clamp(150, 60_000);
         let snapshot_every = match value("--cluster-snapshot-entries") {
             Some(entries) => entries.parse().map_err(|_| bad("--cluster-snapshot-entries takes a number"))?,
             None => cluster::SNAPSHOT_EVERY,
@@ -1225,7 +1253,7 @@ fn main() -> io::Result<()> {
             return Err(bad("--cluster-partition-groups takes 0 to 64"));
         }
         let groups = (0..partition_groups).map(|g| cluster::group_state(&data, g, retention)).collect::<io::Result<Vec<_>>>()?;
-        cluster::Cluster::start(&state, cluster::Config { id: id.clone(), peers, token, tls, snapshot_every, join, groups }, std::path::Path::new(&format!("{data}.raft")), listener)?;
+        cluster::Cluster::start(&state, cluster::Config { id: id.clone(), peers, token, tls, snapshot_every, election_ms, join, groups }, std::path::Path::new(&format!("{data}.raft")), listener)?;
         println!("cluster node {id} listening on {listen}");
     }
     if retention.max_age_ms.is_some() || retention.max_bytes.is_some() {
@@ -1369,6 +1397,10 @@ fn main() -> io::Result<()> {
         let listener = TcpListener::bind(format!("{bind}:{http_port}"))?;
         println!("HTTP API on {bind}:{http_port}/api/v1");
         let state = Arc::clone(&state);
+        {
+            let state = Arc::clone(&state);
+            thread::spawn(move || history::run(&state));
+        }
         thread::spawn(move || http::serve(listener, state, keys, tls));
     }
     if let Some(metrics_port) = value("--metrics-port") {
@@ -1420,6 +1452,33 @@ mod tests {
         assert!(text.contains(&format!("0 ") ) && text.contains("sensors/room1"));
         assert!(text.ends_with("END\n"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keys_and_topics_with_spaces_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("macbeth-server-k-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || {
+            let state = State::new(Log::open(&dir, DEFAULT_SEGMENT_BYTES).unwrap(), Groups::open(dir.join("groups")).unwrap());
+            state.with_queues_dir(dir.join("queues"))
+        };
+        {
+            let state = open();
+            handle("QCREATE jobs 3 30000", &state, &mut Vec::new()).unwrap();
+            enqueue(&state, "jobs", "two words", b"v", 0, Some("a key")).unwrap();
+        }
+        let state = open();
+        restore_queues(&state).unwrap();
+        let lease = state.queues.lock().unwrap().get_mut("jobs").unwrap().dequeue(now_ms(), 1).remove(0);
+        assert_eq!((lease.message.topic.as_str(), lease.message.key.as_deref()), ("two words", Some("a key")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headers_and_words_patterns_match_as_in_dotnet() {
+        assert!(exchanges::headers_match("any,color=red", "size=1,color=red"));
+        assert!(!exchanges::headers_match("all,color=red,size=2", "size=1,color=red"));
+        assert!(exchanges::words_match("it.*", "it.sport") && !exchanges::words_match("it.*", "it.sport.f1"));
     }
 
     #[test]

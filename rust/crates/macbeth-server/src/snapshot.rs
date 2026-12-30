@@ -107,12 +107,20 @@ fn topic(state: &State, name: &str) -> io::Result<Arc<Mutex<PartitionedTopic>>> 
 }
 
 fn message_fields(m: &Queued) -> String {
-    format!("{} {} {} {}", m.offset, m.priority, b64_encode(m.topic.as_bytes()), b64_encode(&m.payload))
+    let key = m.key.as_ref().map_or_else(|| "-".to_string(), |k| b64_encode(k.as_bytes()));
+    format!("{} {} {} {} {} {key}", m.offset, m.priority, b64_encode(m.topic.as_bytes()), b64_encode(&m.payload), m.born_ms)
 }
 
 fn message(fields: &[&str]) -> io::Result<Queued> {
-    let [offset, priority, topic, payload] = fields else { return Err(bad()) };
-    Ok(Queued { offset: number(offset)?, priority: number(priority)?, topic: text(topic)?, payload: b64_decode(payload).ok_or_else(bad)? })
+    // Snapshots of version 0.1.0 end after the payload.
+    let [offset, priority, topic, payload, ref rest @ ..] = *fields else { return Err(bad()) };
+    let (born_ms, key) = match *rest {
+        [] => (0, None),
+        [born, "-"] => (number(born)?, None),
+        [born, key] => (number(born)?, Some(text(key)?)),
+        _ => return Err(bad()),
+    };
+    Ok(Queued { offset: number(offset)?, priority: number(priority)?, topic: text(topic)?, payload: b64_decode(payload).ok_or_else(bad)?, key, born_ms })
 }
 
 fn queue_lines(state: &State, out: &mut Vec<String>) {
@@ -209,6 +217,7 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
         match f[..] {
             ["LS", ..] => {} // applied at the end
             ["MB", ..] => {} // the voters: the cluster layer reads it
+            ["NH"] => {} // a .NET snapshot: its retained messages follow (all were cleared above)
             ["H", next] => {
                 // Every record may have been trimmed: nothing was sent, the numbering goes on from there.
                 if lines.iter().any(|l| l.strip_prefix("LS - ") == Some(next)) {

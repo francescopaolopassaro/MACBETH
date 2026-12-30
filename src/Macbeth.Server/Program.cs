@@ -213,7 +213,7 @@ app.MapMacbethOrchestra();
 app.MapMacbethState();
 app.MapMacbethAuth();
 app.MapMacbethUi();
-await app.Services.GetRequiredService<LocalUserService>().EnsureDefaultAdminAsync();
+await app.Services.GetRequiredService<LocalUserService>().EnsureDefaultAdminAsync(initialPassword: config["MACBETH_ADMIN_PASSWORD"]);
 
 // Make sure the broker is closed cleanly when the host stops.
 var broker = app.Services.GetRequiredService<MacbethBroker>();
@@ -241,6 +241,7 @@ if (!string.IsNullOrWhiteSpace(nodeId))
         Token = config["Macbeth:Cluster:Token"] ?? string.Empty,
         Tls = tls,
         SnapshotEntries = long.TryParse(config["Macbeth:Cluster:SnapshotEntries"], out var every) && every > 0 ? every : 10_000,
+        ElectionTimeout = TimeSpan.FromMilliseconds(long.TryParse(config["Macbeth:Cluster:ElectionMs"], out var election) && election > 0 ? election : 600),
         Join = bool.TryParse(config["Macbeth:Cluster:Join"], out var join) && join,
         PartitionGroups = int.TryParse(config["Macbeth:Cluster:PartitionGroups"], out var groups) ? groups : 0,
     });
@@ -281,6 +282,7 @@ if (!string.IsNullOrWhiteSpace(nodeId))
 
     app.MapPost("/cluster/nodes", (HttpRequest request, ClusterMember member) => Change(request, () => node.AddNode(member.Node, member.Address)));
     app.MapDelete("/cluster/nodes/{id}", (HttpRequest request, string id) => Change(request, () => node.RemoveNode(id)));
+    app.MapPost("/cluster/queues/convert", (HttpRequest request) => Change(request, () => broker.ConvertQueues()));
     Console.WriteLine($"Cluster node {nodeId}.");
 }
 

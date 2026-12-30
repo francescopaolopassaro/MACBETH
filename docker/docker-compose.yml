@@ -1,39 +1,23 @@
-# Local stack: Redis + MACBETH server, plus the sample client under the "sample" profile.
-#   docker compose -f docker/docker-compose.yml up -d --build          # broker + Redis
+# Local stack: the MACBETH server, which carries its own Redis, plus the sample client under the "sample" profile.
+#   docker compose -f docker/docker-compose.yml up -d --build          # broker
 #   docker compose -f docker/docker-compose.yml --profile sample up     # also run the sample app
+# The first password of "admin" is in `docker compose logs macbeth`.
 name: macbeth
 
 services:
-  redis:
-    image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis-data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
   macbeth:
     build:
       context: ..
       dockerfile: docker/Dockerfile.server
-    image: macbeth/server:latest
-    depends_on:
-      redis:
-        condition: service_healthy
+    image: digitalsolutionsdotit/macbeth-server:0.2.0
     environment:
-      ConnectionStrings__redis: "redis:6379"
       Macbeth__Mqtt__Username: "${MACBETH_MQTT_USER:-}"
       Macbeth__Mqtt__Password: "${MACBETH_MQTT_PASSWORD:-}"
       # Without a user the broker listens on loopback only (unreachable from outside the container).
       Macbeth__Mqtt__AllowAnonymous: "${MACBETH_MQTT_ALLOW_ANONYMOUS:-false}"
     ports:
-      - "1883:1883"   # MQTT
-      - "8080:8080"   # HTTP Control Plane
+      - "1883:1883"             # MQTT
+      - "127.0.0.1:8080:8080"   # HTTP API and administration pages
     volumes:
       - macbeth-data:/data
 
@@ -50,5 +34,4 @@ services:
       MACBETH_HTTP: "http://macbeth:8080"
 
 volumes:
-  redis-data:
   macbeth-data:

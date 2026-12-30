@@ -9,6 +9,9 @@
   var PALETTE = ['#3b82f6', '#14b8a6', '#8b5cf6', '#f59e0b', '#10b981', '#ef4444', '#6366f1'];
   var GLYPHS = { success: '\u2713', warning: '!', error: '\u2715', info: 'i', neutral: '\u2022' };
   var SVGNS = 'http://www.w3.org/2000/svg';
+  // Numeri all'inglese se la pagina si dichiara in inglese, altrimenti all'italiana.
+  var EN = typeof document !== 'undefined' && /^en/i.test(document.documentElement.lang || '');
+  var LOCALE = EN ? 'en-US' : 'it-IT', POINT = EN ? '.' : ',';
   // Icone Material Design, viewBox 24x24.
   var ICONS = {
     addcircle: "<path d=\"M0 0h24v24H0z\" fill=\"none\"/><path d=\"M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm5 11h-4v4h-2v-4H7v-2h4V7h2v4h4v2z\"/>",
@@ -132,14 +135,14 @@
     var nf;
     switch (f.type) {
       case 'percent':
-        return new Intl.NumberFormat('it-IT', { minimumFractionDigits: d, maximumFractionDigits: d }).format(value) + '%';
+        return new Intl.NumberFormat(LOCALE, { minimumFractionDigits: d, maximumFractionDigits: d }).format(value) + '%';
       case 'currency':
-        nf = new Intl.NumberFormat('it-IT', { style: 'currency', currency: f.currency || 'EUR', minimumFractionDigits: d, maximumFractionDigits: d });
+        nf = new Intl.NumberFormat(LOCALE, { style: 'currency', currency: f.currency || 'EUR', minimumFractionDigits: d, maximumFractionDigits: d });
         return nf.format(value);
       case 'duration':
         return duration(value);
       default:
-        nf = new Intl.NumberFormat('it-IT', { minimumFractionDigits: d, maximumFractionDigits: d });
+        nf = new Intl.NumberFormat(LOCALE, { minimumFractionDigits: d, maximumFractionDigits: d });
         return nf.format(value) + (f.unit ? '\u00a0' + f.unit : '');
     }
   }
@@ -155,9 +158,9 @@
 
   function shortNum(n) {
     var a = Math.abs(n);
-    if (a >= 1000000) { return (n / 1000000).toFixed(1).replace('.', ',') + 'M'; }
-    if (a >= 1000) { return (n / 1000).toFixed(1).replace('.', ',') + 'k'; }
-    return String(Math.round(n * 100) / 100).replace('.', ',');
+    if (a >= 1000000) { return (n / 1000000).toFixed(1).replace('.', POINT) + 'M'; }
+    if (a >= 1000) { return (n / 1000).toFixed(1).replace('.', POINT) + 'k'; }
+    return String(Math.round(n * 100) / 100).replace('.', POINT);
   }
 
   function niceMax(max) {
@@ -312,7 +315,7 @@
       var row = el('div', 'dbm-progress dbm-clickable');
       var head = el('div', 'dbm-progress-head');
       head.appendChild(el('span', 'dbm-progress-label', v.label));
-      head.appendChild(el('span', 'dbm-progress-value', valueText(v) + (max && !(v.format && v.format.type === 'percent') ? ' / ' + fmt(max, v.format) : '')));
+      head.appendChild(el('span', 'dbm-progress-value', valueText(v) + (max && !(v.format && (v.format.type === 'percent' || v.format.hideMax)) ? ' / ' + fmt(max, v.format) : '')));
       var track = el('div', 'dbm-track');
       var bar = el('div', 'dbm-bar');
       bar.style.width = pct + '%';
@@ -1011,7 +1014,7 @@
     this.body.innerHTML = '';
     if (this.data.title && !this.config.title) { this.titleEl.textContent = this.data.title; }
     var hasData = this.data.values.length || this.data.series.length || this.data.rows.length || (this.config.rows && this.config.rows.length) || (this.style === 'hero' && this.data.title);
-    if (!hasData) { return emptyState(this.body); }
+    if (!hasData) { return emptyState(this.body, this.config.emptyText); }
     renderers[this.style](this.body, this.data, {
       config: self.config,
       emit: function (name, detail) { self.emit(name, detail); },
