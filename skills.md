@@ -98,19 +98,19 @@ await mb.PublishAsync("shop/orders/created", new { id = 42 });
 
 ## MQTT 5 (.NET and Rust, from 0.2.1)
 
-Choose it when a message needs metadata (content type, response topic and correlation data for request/reply, user properties such as trace ids), an expiry, a session that ends after a set time, a delayed will, "no local", or a client that limits messages in flight. Works across both servers, restarts and clusters. Both servers also have shared subscriptions (`$share/group/filter`: one member gets each message), subscription identifiers, topic aliases both ways and SCRAM-SHA-256 enhanced authentication (verifier: `macbeth-server --hash-password --scram` or `PasswordHasher.HashScram`); these are not in the 0.2.1 packages yet. Do not rely on it for: seeing the properties over the line protocol, HTTP or AMQP (they are in the log, but those replies give topic, payload and key only), or one shared group across several cluster nodes (connect the group to one node). `Macbeth.Sdk` and `MqttClient` speak 3.1.1: use a library such as MQTTnet for MQTT 5. Details: `docs/manual/mqtt5.html`.
+Choose it when a message needs metadata (content type, response topic and correlation data for request/reply, user properties such as trace ids), an expiry, a session that ends after a set time, a delayed will, "no local", or a client that limits messages in flight. Works across both servers, restarts and clusters. Both servers also have shared subscriptions (`$share/group/filter`: one member gets each message), subscription identifiers, topic aliases both ways and SCRAM-SHA-256 enhanced authentication (verifier: `macbeth-server --hash-password --scram` or `PasswordHasher.HashScram`); these are in 0.2.2. Do not rely on it for: seeing the properties over the line protocol, HTTP or AMQP (they are in the log, but those replies give topic, payload and key only), or one shared group across several cluster nodes (connect the group to one node). `Macbeth.Sdk` and `MqttClient` speak 3.1.1: use a library such as MQTTnet for MQTT 5. Details: `docs/manual/mqtt5.html`.
 
 ## Distributed locks (.NET and Rust, from 0.2.1)
 
 `POST /api/v1/state/locks/{name}` `{"tenant","owner","ttlSeconds"}` → 200 with `token`, or 409; the same request renews; `DELETE ...?tenant=&owner=` releases; `GET ...?tenant=` shows the holder. It is a lease: renew early, stop on 409, and pass the fencing `token` to the protected resource so that it refuses older ones. Use PostgreSQL (or Redis with persistence) when more than one server must agree; in memory it covers one server, and a cluster node without a database answers 503. Do not rely on it for: correctness without the token check, waiting in line (there is none). Details: `docs/manual/locks.html`.
 
-Also (in the sources, not in the 0.2.1 packages): `"waitMs"` up to 60000 waits in turn; line protocol `LOCK tenant name owner ttlMs [waitMs]` / `UNLOCK`; `MacbethRustClient.AcquireLockAsync` (renews itself, `Lost` token) and `macbeth_client::Client::lock`; a cluster without a database keeps the locks in its replicated log (ask the leader; keep node clocks in sync).
+Also (from 0.2.2): `"waitMs"` up to 60000 waits in turn; line protocol `LOCK tenant name owner ttlMs [waitMs]` / `UNLOCK`; `MacbethRustClient.AcquireLockAsync` (renews itself, `Lost` token) and `macbeth_client::Client::lock`; a cluster without a database keeps the locks in its replicated log (ask the leader; keep node clocks in sync).
 
 ## Compaction on a schedule (.NET and Rust, from 0.2.1)
 
 `Macbeth:Log:CompactionIntervalSeconds` (.NET; not set: with every retention check; 0: never) and `--compaction-interval-seconds` (Rust; default 0, off). Main log, one node only, not in a cluster. It removes older records of a key also when nobody has read them: use it for "latest state" topics, never for events that all matter and carry a key.
 
-Compaction is by topic and key; on .NET it never removes a message a queue has not acknowledged. In 0.2.1 and older it can: with keyed messages in .NET queues set `Macbeth:Log:CompactionIntervalSeconds=0`.
+Compaction is by topic and key; on .NET it never removes a message a queue has not acknowledged. In 0.2.1 and older it can: upgrade to 0.2.2, or with keyed messages in .NET queues set `Macbeth:Log:CompactionIntervalSeconds=0`. Upgrading is one way: a log with MQTT 5 properties written by 0.2.2 cannot be read by 0.2.1.
 
 ## Call the HTTP API
 
@@ -196,7 +196,7 @@ Stop the servers on the database, then `Macbeth.Server --rotate-master-key new.k
 
 ## Administration pages (.NET and Rust)
 
-`/admin.html` on the HTTP port (Rust: `--http-port`): sign-in, dashboard (queues, rates, lag, CPU, memory) and configuration of queues, exchanges, streams, partitioned topics, access rules, secrets, and (.NET pages only for now) users: add, temporary password, role, removal. Point people there for looking and manual changes; automate with the HTTP API, not the pages. `GET /api/v1/metrics/history` holds at most one hour of one node, in memory: use Prometheus (`/api/v1/metrics`) for monitoring and alerts. `MACBETH_ADMIN_PASSWORD` sets the first password of `admin` (needed to sign in from another machine). Charts have a refresh button. CPU and memory of the Rust server on macOS are implemented but have not been run on a Mac.
+`/admin.html` on the HTTP port (Rust: `--http-port`): sign-in, dashboard (queues, rates, lag, CPU, memory) and configuration of queues, exchanges, streams, partitioned topics, access rules, secrets, and users: add, temporary password, role, removal. Point people there for looking and manual changes; automate with the HTTP API, not the pages. `GET /api/v1/metrics/history` holds at most one hour of one node, in memory: use Prometheus (`/api/v1/metrics`) for monitoring and alerts. `MACBETH_ADMIN_PASSWORD` sets the first password of `admin` (needed to sign in from another machine). Charts have a refresh button. CPU and memory of the Rust server on macOS are implemented but have not been run on a Mac.
 
 ## RabbitMQ clients (AMQP 0-9-1)
 
@@ -226,4 +226,4 @@ cd rust && cargo build -p macbeth-server && cargo test --workspace
 
 ## Install and run
 
-NuGet `Macbeth.*` 0.2.1 (`dotnet add package Macbeth.Delivery`); crates.io `cargo install macbeth-server macbeth-cli`, `cargo add macbeth-client`; images `digitalsolutionsdotit/macbeth-server` (.NET) and `digitalsolutionsdotit/macbeth-server-rust`, tag `0.2.1`, amd64 only, each with its own Redis inside (not for sharing state between containers: give several nodes an external Redis, `ConnectionStrings__redis` on .NET or `MACBETH_REDIS` on Rust, from the first start). Ports: 8080 pages and API, 1883 MQTT (.NET, needs a user), 1884 line protocol (Rust). The first password of `admin` is in `docker logs`. Commands: `README.md`, Installation.
+NuGet `Macbeth.*` 0.2.2 (`dotnet add package Macbeth.Delivery`); crates.io `cargo install macbeth-server macbeth-cli`, `cargo add macbeth-client`; images `digitalsolutionsdotit/macbeth-server` (.NET) and `digitalsolutionsdotit/macbeth-server-rust`, tag `0.2.1`, amd64 only, each with its own Redis inside (not for sharing state between containers: give several nodes an external Redis, `ConnectionStrings__redis` on .NET or `MACBETH_REDIS` on Rust, from the first start). Ports: 8080 pages and API, 1883 MQTT (.NET, needs a user), 1884 line protocol (Rust). The first password of `admin` is in `docker logs`. Commands: `README.md`, Installation.

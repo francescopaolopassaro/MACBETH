@@ -14,7 +14,16 @@ public sealed record RateLimitRequest(string Tenant, string Key, long Limit, int
 
 public sealed record ShadowRequest(string Tenant, string Json);
 
-public sealed record LockRequest(string Tenant, string Owner, int? TtlSeconds, int? WaitMs = null);
+[method: System.Text.Json.Serialization.JsonConstructor]
+public sealed record LockRequest(string Tenant, string Owner, int? TtlSeconds, int? WaitMs = null)
+{
+    // The signatures of 0.2.1, kept for code compiled against it.
+    public LockRequest(string Tenant, string Owner, int? TtlSeconds) : this(Tenant, Owner, TtlSeconds, null)
+    {
+    }
+
+    public void Deconstruct(out string tenant, out string owner, out int? ttlSeconds) => (tenant, owner, ttlSeconds) = (Tenant, Owner, TtlSeconds);
+}
 
 /// <summary>Presence, deduplication, rate limiting, device shadow and distributed locks over HTTP.</summary>
 public static class MacbethStateEndpoints

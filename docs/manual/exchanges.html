@@ -30,7 +30,7 @@ XPUB docs type=pdf aGk=          -> OK 1</pre>
 <p>Clients: <code>MacbethRustClient.PublishToExchangeAsync</code>, <code>macbeth_client::Client::exchange_publish</code>.</p>
 <h2>Limits</h2>
 <ul>
-<li>.NET keeps one record in the main log under the reserved topic <code>$x/exchange/key</code>; consumers see the routing key. Streams without rules see these records too. MQTT clients cannot publish to <code>$x/</code>.</li>
+<li>.NET keeps one record in the main log under the reserved topic <code>$x/exchange/key</code>; consumers see the routing key. Streams do not show these records. MQTT clients cannot publish to <code>$x/</code>.</li>
 <li>Rust copies the message into each queue: a crash in the middle can leave it in some of them only.</li>
 <li>Headers travel in the routing key; there are no message properties. No AMQP.</li>
 </ul>

@@ -15,7 +15,7 @@ public static class MacbethBuilderExtensions
     public const string DefaultImage = "digitalsolutionsdotit/macbeth-server";
 
     /// <summary>Default container image tag.</summary>
-    public const string DefaultTag = "0.2.1";
+    public const string DefaultTag = "0.2.2";
 
     /// <summary>
     /// Adds MACBETH to the AppHost in one line, without a server, an image or Docker: the broker runs inside the

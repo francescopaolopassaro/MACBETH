@@ -25,9 +25,8 @@ stream.Commit(\"billing\", batch.NextOffset);   // only after the batch is handl
 </ul>
 <h2>Limits</h2>
 <ul>
-<li>One partition per stream. Partition keys and rebalancing between group members are not implemented yet.</li>
+<li>A stream is one sequence, with no partition keys and no sharing out of work between the members of a group. For those use <a href="partitions.html">partitioned topics</a>, on both servers.</li>
 <li>Group membership is not tracked: any client can read with a group name. Use separate names per application.</li>
-<li>Rust does not have consumer groups yet.</li>
 </ul>
 </main></body>
 </html>

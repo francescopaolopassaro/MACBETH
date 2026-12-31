@@ -1,5 +1,5 @@
 # MACBETH server image. Build from the repository root:
-#   docker build -f docker/Dockerfile.server -t digitalsolutionsdotit/macbeth-server:0.2.1 .
+#   docker build -f docker/Dockerfile.server -t digitalsolutionsdotit/macbeth-server:0.2.2 .
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 COPY . .
@@ -20,7 +20,7 @@ LABEL org.opencontainers.image.title="MACBETH server (.NET)" \
       org.opencontainers.image.url="https://macbeth.digitalsolutions.it/" \
       org.opencontainers.image.source="https://github.com/francescopaolopassaro/MACBETH" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.version="0.2.1"
+      org.opencontainers.image.version="0.2.2"
 VOLUME ["/data"]
 EXPOSE 1883 8080
 USER app

@@ -1,6 +1,6 @@
 [package]
 name = "macbeth-client"
-version = "0.2.1"
+version = "0.2.2"
 description = "Rust client for the MACBETH server: publish, read, work queues, retry and bounded overflow"
 edition.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ keywords = ["mqtt", "messaging", "iot", "broker", "queue"]
 categories = ["network-programming"]
 
 [dependencies]
-macbeth-core = { version = "0.2.1", path = "../macbeth-core" }
+macbeth-core = { version = "0.2.2", path = "../macbeth-core" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 
 [features]

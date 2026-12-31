@@ -22,7 +22,7 @@
 <tr><td><code>PUT /api/v1/users/{name}</code></td><td>Body <code>{"password","role"}</code>, role <code>Admin</code> or <code>Reader</code>. Adds the account or replaces its password and role; the password (12 characters or more) must be changed at the next login. With <code>{"role"}</code> alone an existing account gets another role and keeps its password. 204, or 400 with the reason.</td></tr>
 <tr><td><code>DELETE /api/v1/users/{name}</code></td><td>Removes it: its sessions end at once. 204, 404 if there is none, 400 for <code>admin</code>, which cannot be removed (it would come back with the default password).</td></tr>
 </table>
-<p>A change of role holds for sessions already open. A name is 1-64 letters, digits, <code>.</code>, <code>_</code> or <code>-</code>. From a terminal: <a href="cli.html#manage">macbeth user</a>. In the administration pages of the .NET server it is under Security, Users (<a href="admin.html">administration pages</a>); the pages of the Rust server do not have it yet.</p>
+<p>A change of role holds for sessions already open. A name is 1-64 letters, digits, <code>.</code>, <code>_</code> or <code>-</code>. From a terminal: <a href="cli.html#manage">macbeth user</a>. In the administration pages of both servers it is under Security, Users (<a href="admin.html">administration pages</a>).</p>
 <h2>Rules</h2>
 <ul>
 <li>While the password must be changed, every other API call returns <strong>423 Locked</strong>.</li>

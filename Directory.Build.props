@@ -2,7 +2,7 @@
 
   <!-- Shared metadata for every project. Libraries that are published to NuGet opt in with IsPackable=true. -->
   <PropertyGroup>
-    <Version>0.2.1</Version>
+    <Version>0.2.2</Version>
     <Authors>Francesco Paolo Passaro</Authors>
     <Company>Francesco Paolo Passaro</Company>
     <Copyright>Copyright (c) 2026 Francesco Paolo Passaro</Copyright>

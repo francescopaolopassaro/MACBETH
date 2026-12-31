@@ -58,7 +58,8 @@ public sealed partial class StreamEngine
                 foreach (var record in batch)
                 {
                     cursor = record.Offset + 1;
-                    if (record.Envelope.Topic.StartsWith(ExchangeRegistry.QueuePrefix, StringComparison.Ordinal) || !RoutingRule.AnyMatches(Rules, record.Envelope.Topic))
+                    // What was put into a queue or sent to an exchange is for queues alone, as on the Rust server.
+                    if (ExchangeRegistry.IsReserved(record.Envelope.Topic) || !RoutingRule.AnyMatches(Rules, record.Envelope.Topic))
                     {
                         continue;
                     }

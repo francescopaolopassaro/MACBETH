@@ -27,7 +27,7 @@
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = text; }
     if (response.status === 401 && token && !path.startsWith("/auth/")) signOut();
-    if (!response.ok) throw new Error((data && (data.error || data.detail)) || "HTTP " + response.status);
+    if (!response.ok) throw Object.assign(new Error((data && (data.error || data.detail)) || "HTTP " + response.status), { status: response.status });
     return data;
   }
 
@@ -412,7 +412,7 @@
       async build() {
         let users;
         try { ({ users } = await api("GET", "/users")); } catch (error) {
-          if (error.message !== "HTTP 403") throw error;
+          if (error.status !== 403) throw error; // the two servers word it differently
           return [[grid(panel("Users", "w12", null, el("span", { class: "sub" }, "Accounts are for administrators.")))]];
         }
         const me = sessionStorage.getItem("macbeth.user");

@@ -17,6 +17,11 @@ public sealed class LoginThrottle(TimeProvider? time = null, ISecretStore? store
     /// <summary>Where the counters are kept, as in the Rust server. They are not listed among the secrets.</summary>
     public const string StorePrefix = "orchestra.lockout.";
 
+    /// <summary>Counts in memory only.</summary>
+    public LoginThrottle(TimeProvider? time) : this(time, null)
+    {
+    }
+
     private sealed record Stored(int Failed, long Until);
 
     private readonly SemaphoreSlim _writing = new(1, 1);
@@ -107,7 +112,8 @@ public sealed class LoginThrottle(TimeProvider? time = null, ISecretStore? store
     private static string Name((string Address, string? User) key) =>
         StorePrefix + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(key.Address + "\n" + key.User)));
 
-    private bool TryBegin(string address, string user)
+    /// <summary>As <see cref="TryBeginAsync"/>, with what this process has counted only.</summary>
+    public bool TryBegin(string address, string user)
     {
         lock (_gate)
         {
@@ -141,7 +147,8 @@ public sealed class LoginThrottle(TimeProvider? time = null, ISecretStore? store
         }
     }
 
-    private void Done(string address, string user, bool succeeded)
+    /// <summary>As <see cref="DoneAsync"/>, without writing in the store.</summary>
+    public void Done(string address, string user, bool succeeded)
     {
         lock (_gate)
         {

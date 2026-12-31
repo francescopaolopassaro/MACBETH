@@ -42,8 +42,9 @@ Exchanges, group commit, partitioned topics with consumer groups and idempotent 
 - Group commit on a single node for partitioned topics, queue journals, MQTT sessions and transactions.
 - Mixed clusters: queues are kept in memory; offsets are numbered per queue; the conversion of existing .NET queues cannot be undone and has one test.
 - Cluster tests need a longer election time when the whole suite runs at once.
+- Mixed cluster: once, under load, a subscriber that joined a .NET follower just after a retained publish to a Rust leader did not get it. Probably the gap between the live delivery and the replicated retain; not reproduced.
 - MQTT 5: the line protocol, HTTP and AMQP replies do not show the properties; a shared subscription is per cluster node; no server redirection; the SDK client speaks 3.1.1; no conformance suite has been run.
 - Compaction in a cluster needs the catch-up of a follower to carry the gaps it leaves (today it asks for consecutive records, .NET and Rust).
 - Scheduled compaction rewrites the whole main log and holds publishers meanwhile (cost not measured); none in a cluster.
 - Deferred by decision: Terraform, Kubernetes on a real cluster, Arduino, Raspberry.
-- NuGet, crates.io and Docker Hub: 0.2.1. A new version needs explicit authorization and a version number. No arm64 images.
+- NuGet, crates.io and Docker Hub: 0.2.2. A new version needs explicit authorization and a version number. No arm64 images.

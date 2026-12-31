@@ -17,7 +17,18 @@ public sealed record PublishRequest(string Topic, string? Payload, string? Key, 
 
 public sealed record CreateStreamRequest(string Name, List<RoutingRule>? Rules);
 
-public sealed record CreateQueueRequest(string Name, List<RoutingRule>? Rules, int? MaxDeliveries, int? LeaseSeconds, int? MessageTtlSeconds = null, int? MaxLength = null, string? Overflow = null);
+[method: System.Text.Json.Serialization.JsonConstructor]
+public sealed record CreateQueueRequest(string Name, List<RoutingRule>? Rules, int? MaxDeliveries, int? LeaseSeconds, int? MessageTtlSeconds = null, int? MaxLength = null, string? Overflow = null)
+{
+    // The signatures of 0.2.1, kept for code compiled against it.
+    public CreateQueueRequest(string Name, List<RoutingRule>? Rules, int? MaxDeliveries, int? LeaseSeconds, int? MessageTtlSeconds, int? MaxLength)
+        : this(Name, Rules, MaxDeliveries, LeaseSeconds, MessageTtlSeconds, MaxLength, null)
+    {
+    }
+
+    public void Deconstruct(out string name, out List<RoutingRule>? rules, out int? maxDeliveries, out int? leaseSeconds, out int? messageTtlSeconds, out int? maxLength) =>
+        (name, rules, maxDeliveries, leaseSeconds, messageTtlSeconds, maxLength) = (Name, Rules, MaxDeliveries, LeaseSeconds, MessageTtlSeconds, MaxLength);
+}
 
 public sealed record CommitRequest(string Group, long NextOffset);
 

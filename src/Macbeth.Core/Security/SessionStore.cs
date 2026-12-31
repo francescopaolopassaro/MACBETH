@@ -20,8 +20,12 @@ public interface ISessionBackend
 /// <see cref="Lifetime"/>. Without a <paramref name="backend"/> they are in memory and are lost on restart; with one,
 /// the backend alone says which sessions exist (use the Async methods), so a logout holds for every server on it.
 /// </summary>
-public sealed class SessionStore(ISessionBackend? backend = null)
+public sealed class SessionStore(ISessionBackend? backend)
 {
+    public SessionStore() : this(null)
+    {
+    }
+
     public static readonly TimeSpan Lifetime = TimeSpan.FromHours(8);
 
     private readonly ConcurrentDictionary<string, SessionInfo> _sessions = new(StringComparer.Ordinal);

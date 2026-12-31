@@ -10,7 +10,7 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.server
-    image: digitalsolutionsdotit/macbeth-server:0.2.1
+    image: digitalsolutionsdotit/macbeth-server:0.2.2
     environment:
       # Key of the HTTP API; without one the server keeps the key its setup made.
       Macbeth__Orchestra__AdminKey: "${MACBETH_API_KEY:-}"
