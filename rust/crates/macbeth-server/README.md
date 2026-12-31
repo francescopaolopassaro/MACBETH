@@ -27,7 +27,9 @@ To listen on a network address use `--bind` together with authentication: `--tok
 ## What it offers
 
 - Line protocol: log, work queues (priorities, delayed retries, dead letters), exchanges, partitioned topics, consumer groups, transactions.
-- MQTT 3.1.1 with QoS 0/1/2, retained messages, last will, persistent sessions, users, ACL and TLS.
+- MQTT 5 (shared subscriptions, subscription identifiers, topic aliases, SCRAM-SHA-256) and 3.1.1. `--hash-password [--scram]` writes the line of a users file.
+- Distributed locks over HTTP and `LOCK`/`UNLOCK`, replicated in a cluster without a database; compaction on a schedule (`--compaction-interval-seconds`).
+- MQTT with QoS 0/1/2, retained messages, last will, persistent sessions, users, ACL and TLS.
 - AMQP 0-9-1 (`--amqp-port`) for RabbitMQ clients.
 - HTTP API (`--http-port`), with accounts and secrets in PostgreSQL or Redis.
 - Replicated cluster with automatic failover (`--cluster-id`), Prometheus metrics, retention.
@@ -39,7 +41,7 @@ To listen on a network address use `--bind` together with authentication: `--tok
 
 ## Project status
 
-Version 0.2.0 is an early release. The behaviour described here is covered by the automated tests of the repository.
+Version 0.2.1 is an early release. The behaviour described here is covered by the automated tests of the repository.
 Performance has been measured only on one development machine, and Kafka and RabbitMQ have **not** been measured
 against it. Read the [roadmap](https://github.com/francescopaolopassaro/MACBETH/blob/main/docs/ROADMAP.md) before relying on MACBETH in production.
 

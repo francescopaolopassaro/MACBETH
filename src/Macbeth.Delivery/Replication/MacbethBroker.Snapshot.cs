@@ -124,6 +124,7 @@ public sealed partial class MacbethBroker
             }
         }
 
+        ExportLocks(lines);
         ExportAcl(lines);
 
         return lines;
@@ -146,6 +147,12 @@ public sealed partial class MacbethBroker
                 if (!lines.Any(l => l.StartsWith('N'))) ClearRetained();
             }
             _transactionProducers.Clear();
+            lock (_clusterLocks)
+            {
+                _clusterLocks.Clear();
+                _lockCounter = 0;
+            }
+
             Exchanges.Clear();
             var streams = Path.Combine(_dataDirectory, "streams");
             if (Directory.Exists(streams)) Directory.Delete(streams, recursive: true);
@@ -167,7 +174,10 @@ public sealed partial class MacbethBroker
                     lock (_gate) ClearRetained();
                     break;
                 case "RM" when !PortableConfigured:
-                    lock (_gate) ApplyShared(["retain", f[1], f[2], f[3], f[4]]);
+                    lock (_gate) ApplyShared(["retain", .. f[1..]]);
+                    break;
+                case "KL" or "KH" when !PortableConfigured:
+                    ImportLock(f);
                     break;
                 case "MB":
                     break; // the voters: the cluster node reads it

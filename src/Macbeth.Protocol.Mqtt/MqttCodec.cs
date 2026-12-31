@@ -3,7 +3,11 @@ using System.Text;
 namespace Macbeth.Protocol.Mqtt;
 
 /// <summary>Raised for malformed or unsupported MQTT packets. The connection is closed.</summary>
-public sealed class MqttProtocolException(string message) : Exception(message);
+public sealed class MqttProtocolException(string message) : Exception(message)
+{
+    /// <summary>The reason code an MQTT 5 client is given: 0x82, protocol error, unless said otherwise.</summary>
+    public byte Reason { get; init; } = 0x82;
+}
 
 /// <summary>A packet as read from the wire: control type, flags nibble and body (without the fixed header).</summary>
 public readonly record struct RawPacket(byte Type, byte Flags, byte[] Body);
@@ -18,13 +22,28 @@ public sealed record ConnectPacket(
     byte WillQos,
     bool WillRetain,
     string? Username,
-    string? Password);
+    string? Password)
+{
+    /// <summary>MQTT 5: the properties of CONNECT, as on the wire.</summary>
+    public ReadOnlyMemory<byte> Properties { get; init; }
 
-public sealed record PublishPacket(string Topic, ushort? PacketId, byte[] Payload, byte Qos, bool Retain, bool Duplicate);
+    /// <summary>MQTT 5: the properties of the will, as on the wire.</summary>
+    public ReadOnlyMemory<byte> WillProperties { get; init; }
+}
 
-public sealed record SubscribeRequest(string Filter, byte RequestedQos);
+public sealed record PublishPacket(string Topic, ushort? PacketId, byte[] Payload, byte Qos, bool Retain, bool Duplicate)
+{
+    /// <summary>MQTT 5: the properties of PUBLISH, as on the wire.</summary>
+    public ReadOnlyMemory<byte> Properties { get; init; }
+}
 
-/// <summary>MQTT 3.1.1 control packet codec (protocol level 4). MQTT 5 is not implemented.</summary>
+public sealed record SubscribeRequest(string Filter, byte RequestedQos)
+{
+    /// <summary>MQTT 5: the whole options byte (no local, retain as published, retain handling).</summary>
+    public byte Options { get; init; }
+}
+
+/// <summary>MQTT control packet codec: 3.1.1 (protocol level 4) and 5.</summary>
 public static class MqttCodec
 {
     public const byte Connect = 1;
@@ -41,8 +60,53 @@ public static class MqttCodec
     public const byte PingReq = 12;
     public const byte PingResp = 13;
     public const byte Disconnect = 14;
+    public const byte Auth = 15;
 
     public const byte ProtocolLevel311 = 4;
+    public const byte ProtocolLevel5 = 5;
+
+    /// <summary>MQTT 5 CONNACK: reason code and properties (without their length).</summary>
+    internal static byte[] BuildConnAck5(bool sessionPresent, byte reason, ReadOnlySpan<byte> properties)
+    {
+        var length = EncodeRemainingLength(properties.Length);
+        var body = new byte[2 + length.Length + properties.Length];
+        body[0] = (byte)(sessionPresent ? 1 : 0);
+        body[1] = reason;
+        length.CopyTo(body, 2);
+        properties.CopyTo(body.AsSpan(2 + length.Length));
+        return Frame(ConnAck, 0, body);
+    }
+
+    /// <summary>MQTT 5 SUBACK and UNSUBACK: no properties, one reason code for each filter.</summary>
+    internal static byte[] BuildAck5(byte type, ushort packetId, ReadOnlySpan<byte> reasons)
+    {
+        var body = new byte[3 + reasons.Length];
+        body[0] = (byte)(packetId >> 8);
+        body[1] = (byte)packetId;
+        reasons.CopyTo(body.AsSpan(3));
+        return Frame(type, 0, body);
+    }
+
+    /// <summary>MQTT 5 PUBACK or PUBREC with a reason code.</summary>
+    internal static byte[] BuildAckWithReason(byte type, ushort packetId, byte reason) =>
+        Frame(type, 0, [(byte)(packetId >> 8), (byte)packetId, reason]);
+
+    /// <summary>MQTT 5 AUTH: reason code and properties (without their length).</summary>
+    internal static byte[] BuildAuth(byte reason, ReadOnlySpan<byte> properties) =>
+        Frame(Auth, 0, [reason, .. EncodeRemainingLength(properties.Length), .. properties]);
+
+    internal static byte[] BuildDisconnect(byte reason) => Frame(Disconnect, 0, [reason]);
+
+    /// <summary>A PUBLISH of MQTT 5: <paramref name="properties"/> without their length.</summary>
+    internal static byte[] BuildPublish5(string topic, ReadOnlySpan<byte> payload, byte qos, bool retain, bool duplicate, ushort packetId, ReadOnlySpan<byte> properties)
+    {
+        var length = EncodeRemainingLength(properties.Length);
+        var rest = new byte[length.Length + properties.Length + payload.Length];
+        length.CopyTo(rest, 0);
+        properties.CopyTo(rest.AsSpan(length.Length));
+        payload.CopyTo(rest.AsSpan(length.Length + properties.Length));
+        return BuildPublish(topic, rest, qos, retain, duplicate, packetId);
+    }
 
     // ---------- framing ----------
 
@@ -68,7 +132,7 @@ public static class MqttCodec
 
         if (length > maxPacketBytes)
         {
-            throw new MqttProtocolException($"Packet of {length} bytes exceeds the {maxPacketBytes} byte limit.");
+            throw new MqttProtocolException($"Packet of {length} bytes exceeds the {maxPacketBytes} byte limit.") { Reason = 0x95 };
         }
 
         var body = new byte[length];
@@ -157,7 +221,9 @@ public static class MqttCodec
         }
 
         var keepAlive = reader.ReadUInt16();
+        var properties = level == ProtocolLevel5 ? reader.ReadProperties() : default;
         var clientId = reader.ReadString();
+        ReadOnlyMemory<byte> willProperties = default;
 
         string? willTopic = null;
         byte[]? willPayload = null;
@@ -165,6 +231,7 @@ public static class MqttCodec
         var willRetain = (flags & 0x20) != 0;
         if ((flags & 0x04) != 0)
         {
+            if (level == ProtocolLevel5) willProperties = reader.ReadProperties();
             willTopic = reader.ReadString();
             willPayload = reader.ReadLengthPrefixedBytes();
         }
@@ -182,10 +249,16 @@ public static class MqttCodec
             willQos,
             willRetain,
             username,
-            password);
+            password)
+        {
+            Properties = properties,
+            WillProperties = willProperties,
+        };
     }
 
-    public static PublishPacket ParsePublish(byte flags, byte[] body)
+    public static PublishPacket ParsePublish(byte flags, byte[] body) => ParsePublish(flags, body, ProtocolLevel311);
+
+    public static PublishPacket ParsePublish(byte flags, byte[] body, byte protocolLevel)
     {
         var qos = (byte)((flags >> 1) & 0x03);
         if (qos == 3)
@@ -196,20 +269,35 @@ public static class MqttCodec
         var reader = new BodyReader(body);
         var topic = reader.ReadString();
         ushort? packetId = qos > 0 ? reader.ReadUInt16() : null;
+        var properties = protocolLevel == ProtocolLevel5 ? reader.ReadProperties() : default;
         var payload = reader.ReadRemaining();
-        return new PublishPacket(topic, packetId, payload, qos, (flags & 0x01) != 0, (flags & 0x08) != 0);
+        return new PublishPacket(topic, packetId, payload, qos, (flags & 0x01) != 0, (flags & 0x08) != 0) { Properties = properties };
     }
 
-    public static (ushort PacketId, List<SubscribeRequest> Requests) ParseSubscribe(byte[] body)
+    public static (ushort PacketId, List<SubscribeRequest> Requests) ParseSubscribe(byte[] body) => ParseSubscribe(body, ProtocolLevel311, out _);
+
+    internal static (ushort PacketId, List<SubscribeRequest> Requests) ParseSubscribe(byte[] body, byte protocolLevel, out ReadOnlyMemory<byte> properties)
     {
         var reader = new BodyReader(body);
         var packetId = reader.ReadUInt16();
+        properties = protocolLevel == ProtocolLevel5 ? reader.ReadProperties() : default;
         var requests = new List<SubscribeRequest>();
         while (!reader.IsAtEnd)
         {
             var filter = reader.ReadString();
-            var qos = reader.ReadByte();
-            requests.Add(new SubscribeRequest(filter, qos));
+            var options = reader.ReadByte();
+            if (protocolLevel != ProtocolLevel5)
+            {
+                requests.Add(new SubscribeRequest(filter, options));
+                continue;
+            }
+
+            if ((options & 0xC0) != 0 || (options & 0x03) == 3 || (options & 0x30) == 0x30)
+            {
+                throw new MqttProtocolException("Invalid subscription options.");
+            }
+
+            requests.Add(new SubscribeRequest(filter, (byte)(options & 0x03)) { Options = options });
         }
 
         if (requests.Count == 0)
@@ -220,10 +308,13 @@ public static class MqttCodec
         return (packetId, requests);
     }
 
-    public static (ushort PacketId, List<string> Filters) ParseUnsubscribe(byte[] body)
+    public static (ushort PacketId, List<string> Filters) ParseUnsubscribe(byte[] body) => ParseUnsubscribe(body, ProtocolLevel311);
+
+    internal static (ushort PacketId, List<string> Filters) ParseUnsubscribe(byte[] body, byte protocolLevel)
     {
         var reader = new BodyReader(body);
         var packetId = reader.ReadUInt16();
+        if (protocolLevel == ProtocolLevel5) reader.ReadProperties();
         var filters = new List<string>();
         while (!reader.IsAtEnd)
         {
@@ -301,6 +392,27 @@ public static class MqttCodec
         public byte[] ReadLengthPrefixedBytes()
         {
             var length = ReadUInt16();
+            Require(length);
+            var bytes = data.AsSpan(_position, length).ToArray();
+            _position += length;
+            return bytes;
+        }
+
+        /// <summary>An MQTT 5 property list: its length as a variable integer, then the properties.</summary>
+        public byte[] ReadProperties()
+        {
+            var length = 0;
+            var shift = 0;
+            byte digit;
+            do
+            {
+                if (shift > 21) throw new MqttProtocolException("Malformed property length.");
+                digit = ReadByte();
+                length |= (digit & 0x7F) << shift;
+                shift += 7;
+            }
+            while ((digit & 0x80) != 0);
+
             Require(length);
             var bytes = data.AsSpan(_position, length).ToArray();
             _position += length;

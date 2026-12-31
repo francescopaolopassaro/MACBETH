@@ -572,16 +572,17 @@ public sealed class ClusterNode : IDisposable
     {
         static string B(string text) => Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
         return string.Create(CultureInfo.InvariantCulture,
-            $"{e.DeliveryQos} {e.TimestampMs} {B(e.Topic)} {(e.Key is null ? "-" : "=" + B(e.Key))} {Convert.ToBase64String(e.Payload.Span)}");
+            $"{e.DeliveryQos} {e.TimestampMs} {B(e.Topic)} {(e.Key is null ? "-" : "=" + B(e.Key))} {Convert.ToBase64String(e.Payload.Span)}{(e.Properties.IsEmpty ? "" : " " + Convert.ToBase64String(e.Properties.Span))}");
     }
 
     private static MessageEnvelope Decode(string[] f)
     {
         static string Text(string base64) => Encoding.UTF8.GetString(Convert.FromBase64String(base64));
-        if (f.Length != 5) throw new InvalidDataException("Bad cluster entry.");
+        if (f.Length is not (5 or 6)) throw new InvalidDataException("Bad cluster entry.");
         return new MessageEnvelope(Text(f[2]), Convert.FromBase64String(f[4]), long.Parse(f[1], CultureInfo.InvariantCulture), f[3] == "-" ? null : Text(f[3][1..]))
         {
             DeliveryQos = byte.Parse(f[0], CultureInfo.InvariantCulture),
+            Properties = f.Length == 6 ? Convert.FromBase64String(f[5]) : default(ReadOnlyMemory<byte>),
         };
     }
 

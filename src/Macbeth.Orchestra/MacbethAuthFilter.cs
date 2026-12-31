@@ -19,7 +19,8 @@ public static class MacbethAuthFilter
             {
                 // Otherwise accept a UI login session (Authorization: Bearer ...).
                 var sessions = services.GetService<SessionStore>();
-                if (sessions is null || !Macbeth.Orchestra.Auth.MacbethAuthEndpoints.TryBearer(request, sessions, out var session))
+                var session = sessions is null ? null : await sessions.ValidateAsync(MacbethAuthEndpoints.BearerToken(request), context.HttpContext.RequestAborted);
+                if (session is null)
                 {
                     return Results.Unauthorized();
                 }

@@ -487,7 +487,8 @@ fn compact_with(dir: &Path, segment_max_bytes: u64, segment_max_age_ms: Option<i
     let next = {
         let src = Log::open(&dir, segment_max_bytes)?;
         let next = src.next_offset();
-        let mut latest: HashMap<String, i64> = HashMap::new();
+        // By topic and key: the same key in two topics is two keys.
+        let mut latest: HashMap<(String, String), i64> = HashMap::new();
         let mut from = 0;
         loop {
             let batch = src.read(from, 4096)?;
@@ -496,7 +497,7 @@ fn compact_with(dir: &Path, segment_max_bytes: u64, segment_max_age_ms: Option<i
             }
             for r in &batch {
                 if let Some(key) = &r.envelope.key {
-                    latest.insert(key.clone(), r.offset);
+                    latest.insert((r.envelope.topic.clone(), key.clone()), r.offset);
                 }
             }
             from = batch[batch.len() - 1].offset + 1;
@@ -517,7 +518,7 @@ fn compact_with(dir: &Path, segment_max_bytes: u64, segment_max_age_ms: Option<i
                 for r in &batch {
                     let keep = match &r.envelope.key {
                         None => true,
-                        Some(key) => latest.get(key) == Some(&r.offset) && !r.envelope.payload.is_empty(),
+                        Some(key) => latest.get(&(r.envelope.topic.clone(), key.clone())) == Some(&r.offset) && !r.envelope.payload.is_empty(),
                     };
                     if keep {
                         out.append_at(r.offset, &r.envelope)?;
@@ -687,6 +688,23 @@ mod tests {
         assert!(removed > 0);
         assert!(log.earliest_offset().unwrap() > 0);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compaction_tells_the_keys_of_two_topics_apart() {
+        let dir = temp_dir("compact-topics");
+        {
+            let mut log = Log::open(&dir, 1 << 20).unwrap();
+            for (topic, payload) in [("orders", "order 1"), ("users", "user 1"), ("orders", "order 1, again")] {
+                let mut envelope = Envelope::new(topic, payload.as_bytes().to_vec(), 1);
+                envelope.key = Some("1".to_string());
+                log.append(&envelope).unwrap();
+            }
+        }
+        compact(&dir, 1 << 20).unwrap();
+        let log = Log::open(&dir, 1 << 20).unwrap();
+        let kept: Vec<Vec<u8>> = log.read(0, 10).unwrap().into_iter().map(|r| r.envelope.payload).collect();
+        assert_eq!(kept, vec![b"user 1".to_vec(), b"order 1, again".to_vec()]);
     }
 
     #[test]

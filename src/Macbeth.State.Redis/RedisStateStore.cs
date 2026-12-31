@@ -6,9 +6,10 @@ namespace Macbeth.State.Redis;
 /// <summary>
 /// Redis-backed implementation of the state services. Every key is namespaced by tenant:
 /// <c>macbeth:{tenant}:presence:{device}</c>, <c>macbeth:{tenant}:dedup:{key}</c>,
-/// <c>macbeth:{tenant}:rate:{key}</c>, <c>macbeth:{tenant}:shadow:{device}</c>.
+/// <c>macbeth:{tenant}:rate:{key}</c>, <c>macbeth:{tenant}:shadow:{device}</c>,
+/// <c>macbeth:{tenant}:lock:{name}</c> (holding <c>token|owner</c>) and <c>macbeth:{tenant}:fence:{name}</c> (the last token).
 /// </summary>
-public sealed class RedisStateStore : IPresenceStore, IDeduplicationStore, IRateLimiter, IDeviceShadowStore
+public sealed class RedisStateStore : IPresenceStore, IDeduplicationStore, IRateLimiter, IDeviceShadowStore, ILockStore
 {
     private readonly IDatabase _db;
 
@@ -98,6 +99,40 @@ public sealed class RedisStateStore : IPresenceStore, IDeduplicationStore, IRate
         await _db.HashSetAsync(key, "desired", desiredJson).ConfigureAwait(false);
         var version = await _db.HashIncrementAsync(key, "version").ConfigureAwait(false);
         return (await GetAsync(tenantId, deviceId, cancellationToken).ConfigureAwait(false))! with { Version = version };
+    }
+
+    // The same two scripts as the Rust server.
+    private const string LockScript =
+        "local v = redis.call('GET', KEYS[1]) "
+        + "if v then local i = string.find(v, '|', 1, true) "
+        + "if string.sub(v, i + 1) ~= ARGV[1] then return 0 end "
+        + "redis.call('PEXPIRE', KEYS[1], ARGV[2]) return tonumber(string.sub(v, 1, i - 1)) end "
+        + "local t = redis.call('INCR', KEYS[2]) "
+        + "redis.call('SET', KEYS[1], t .. '|' .. ARGV[1], 'PX', ARGV[2]) return t";
+
+    private const string UnlockScript =
+        "local v = redis.call('GET', KEYS[1]) "
+        + "if not v then return 0 end "
+        + "if string.sub(v, string.find(v, '|', 1, true) + 1) ~= ARGV[1] then return 0 end "
+        + "redis.call('DEL', KEYS[1]) return 1";
+
+    public async Task<long?> TryLockAsync(string tenantId, string name, string owner, TimeSpan ttl, CancellationToken cancellationToken = default)
+    {
+        var token = (long)await _db.ScriptEvaluateAsync(LockScript,
+            [Key(tenantId, "lock", name), Key(tenantId, "fence", name)],
+            [owner, Math.Max(1, (long)ttl.TotalMilliseconds)]).ConfigureAwait(false);
+        return token == 0 ? null : token;
+    }
+
+    public async Task<bool> UnlockAsync(string tenantId, string name, string owner, CancellationToken cancellationToken = default) =>
+        (long)await _db.ScriptEvaluateAsync(UnlockScript, [Key(tenantId, "lock", name)], [owner]).ConfigureAwait(false) == 1;
+
+    public async Task<LockInfo?> GetLockAsync(string tenantId, string name, CancellationToken cancellationToken = default)
+    {
+        var value = (string?)await _db.StringGetAsync(Key(tenantId, "lock", name)).ConfigureAwait(false);
+        if (value is null) return null;
+        var at = value.IndexOf('|', StringComparison.Ordinal);
+        return new LockInfo(value[(at + 1)..], long.Parse(value.AsSpan(0, at), System.Globalization.CultureInfo.InvariantCulture));
     }
 
     private static string Key(string tenantId, string kind, string name)

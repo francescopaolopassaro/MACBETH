@@ -263,21 +263,32 @@ fn exchange_kind(name: &str) -> Result<String, Reply> {
     }
 }
 
+/// The line command that carries the options of a queue of a request.
+fn queue_line(command: &str, name: &str, json: &Json) -> Result<String, Reply> {
+    let mut line = format!(
+        "{command} {name} {} {}",
+        integer(json, "maxDeliveries")?.unwrap_or(5),
+        integer(json, "leaseSeconds")?.unwrap_or(30).saturating_mul(1000)
+    );
+    if let Some(ttl) = integer(json, "messageTtlSeconds")?.filter(|t| *t > 0) {
+        line.push_str(&format!(" ttl={}", ttl.saturating_mul(1000)));
+    }
+    if let Some(max) = integer(json, "maxLength")? {
+        line.push_str(&format!(" max={max}"));
+    }
+    match json.get("overflow") {
+        None | Some(Json::Null) => {}
+        Some(Json::Text(mode)) if mode == "drop" || mode == "reject" => line.push_str(&format!(" overflow={mode}")),
+        Some(_) => return Err(error(400, "overflow is drop or reject")),
+    }
+    Ok(line)
+}
+
 /// `POST /queues`: the queue, and what it takes from `POST /messages`.
 fn create_queue(state: &State, request: &Request) -> Result<Reply, Reply> {
     let json = body(request)?;
     let name = word(field(&json, "name")?)?;
-    let mut line = format!(
-        "QCREATE {name} {} {}",
-        integer(&json, "maxDeliveries")?.unwrap_or(5),
-        integer(&json, "leaseSeconds")?.unwrap_or(30).saturating_mul(1000)
-    );
-    if let Some(ttl) = integer(&json, "messageTtlSeconds")?.filter(|t| *t > 0) {
-        line.push_str(&format!(" ttl={}", ttl.saturating_mul(1000)));
-    }
-    if let Some(max) = integer(&json, "maxLength")? {
-        line.push_str(&format!(" max={max}"));
-    }
+    let line = queue_line("QCREATE", name, &json)?;
     // Without rules a queue takes every message published here.
     let mut bindings = Vec::new();
     match json.get("rules") {
@@ -341,6 +352,18 @@ fn publish(state: &State, request: &Request) -> Result<Reply, Reply> {
 fn queues(state: &State, request: &Request, rest: &[&str]) -> Result<Reply, Reply> {
     match (request.method.as_str(), rest) {
         ("POST", []) => create_queue(state, request),
+        // Replaces the options, not the rules: the dead-letter topic is kept, what is left out goes back to its default.
+        ("PUT", &[name]) => {
+            let name = word(name)?;
+            let mut line = queue_line("QSET", name, &body(request)?)?;
+            if let Some(topic) = state.dead_letter_topics.lock().unwrap().get(name) {
+                line.push_str(&format!(" {topic}"));
+            }
+            match one(state, &line)?.as_str() {
+                "OK" => Ok(ok(format!("{{\"name\":{}}}", quote(name)))),
+                _ => Err(error(404, "no such queue")),
+            }
+        }
         ("GET", []) => {
             let mut names: Vec<String> = state.queues.lock().unwrap().keys().cloned().collect();
             names.sort();
@@ -673,7 +696,10 @@ fn auth(accounts: &crate::accounts::Accounts, request: &Request, what: &str) -> 
             if !accounts.may_try(&request.address, name) {
                 return Err(error(429, "Too many wrong passwords: try again later."));
             }
-            let Some(user) = accounts.check(name, password).map_err(refused)? else { return Err(error(401, "wrong user or password")) };
+            let Some(user) = accounts.check(name, password).map_err(refused)? else {
+                accounts.wrong(&request.address, name).map_err(refused)?;
+                return Err(error(401, "wrong user or password"));
+            };
             accounts.succeeded(&request.address, name);
             // Everybody knows the default password: it is only good on the machine of the server.
             if password == crate::accounts::DEFAULT_PASSWORD && !request.local {
@@ -692,7 +718,7 @@ fn auth(accounts: &crate::accounts::Accounts, request: &Request, what: &str) -> 
             }
         }
         "logout" => {
-            accounts.end(token);
+            accounts.end(token).map_err(refused)?;
             Ok(status(204, String::new()))
         }
         _ => Err(error(404, "not found")),
@@ -704,7 +730,7 @@ fn secrets(accounts: &crate::accounts::Accounts, request: &Request, rest: &[&str
     let named = |name: &str| if crate::accounts::is_valid_secret_name(name) { Ok(()) } else { Err(error(400, "Secret names are 1-128 characters: letters, digits, '.', '_' or '-'.")) };
     match (request.method.as_str(), rest) {
         ("GET", []) => {
-            let names: Vec<String> = accounts.secret_names().map_err(refused)?.iter().map(|n| quote(n)).collect();
+            let names: Vec<String> = accounts.secret_names().map_err(refused)?.iter().filter(|n| !crate::accounts::is_internal(n)).map(|n| quote(n)).collect();
             Ok(ok(format!("{{\"names\":[{}]}}", names.join(","))))
         }
         ("PUT", &[name]) => {

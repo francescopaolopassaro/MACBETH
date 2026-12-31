@@ -111,6 +111,64 @@ impl Setup {
     }
 }
 
+/// Encrypts with a new master key every stored secret and the connection string of the setup file. To be run with
+/// the servers stopped; after an interruption it can be run again. `secrets` is the database of the command line,
+/// `old_key` that of `--master-key-file`; without them, those of the setup.
+pub fn rotate(output: &mut impl Write, file: &Path, secrets: Option<Store>, old_key: Option<String>, new_key_file: &Path, ca: Option<&[u8]>) -> io::Result<()> {
+    let from_setup = old_key.is_none();
+    let old_text = match old_key {
+        Some(key) => key,
+        None => master_key(file)?.ok_or_else(|| invalid("the old master key is needed: MACBETH_MASTER_KEY, master.key or --master-key-file"))?,
+    };
+    if !new_key_file.exists() {
+        write_private(new_key_file, &b64_encode(&new_random::<32>()?))?;
+    }
+    let new_text = std::fs::read_to_string(new_key_file)?.trim().to_string();
+    let (old, new) = (cipher(&key_bytes(&old_text)?)?, cipher(&key_bytes(&new_text)?)?);
+
+    // The setup file may already carry the new key, after an interruption.
+    let chosen = load(file, Some(&new_text)).or_else(|_| load(file, Some(&old_text)))?;
+    let store = match (secrets, &chosen) {
+        (Some(store), _) => store,
+        (None, Some(chosen)) => chosen.store(ca)?,
+        (None, None) => return Err(invalid("there is no database to rotate: give --secrets-redis or --secrets-postgres-file, or run --setup first")),
+    };
+    // Everything is read first: with a wrong key nothing is changed.
+    let mut pending = Vec::new();
+    for name in store.names()? {
+        if let Some(token) = store.get(&name)? {
+            if open_sealed(&new, &token).is_err() {
+                pending.push((name, open_sealed(&old, &token)?));
+            }
+        }
+    }
+    for (name, value) in &pending {
+        store.set(name, &seal(&new, value)?)?;
+    }
+    if let Some(chosen) = chosen.filter(|c| !c.connection.is_empty()) {
+        let text = std::fs::read_to_string(file)?;
+        let json = Json::parse(text.trim_start_matches('\u{feff}')).ok_or_else(|| invalid("the setup file cannot be read"))?;
+        let field = |name: &str| json.get(name).and_then(Json::text).unwrap_or("").to_string();
+        let text = format!(
+            "{{\"Provider\":{},\"ProtectedConnectionString\":{},\"AdminKeyHash\":{},\"CreatedUtc\":{}}}",
+            quote(&chosen.provider),
+            quote(&seal(&new, &chosen.connection)?),
+            quote(&chosen.admin_key_hash),
+            quote(&field("CreatedUtc"))
+        );
+        let temporary = file.with_extension("tmp");
+        write_private(&temporary, &text)?;
+        std::fs::rename(&temporary, file)?;
+    }
+    writeln!(output, "{} values encrypted with the new key.", pending.len())?;
+    if from_setup && key_file(file).exists() && std::env::var("MACBETH_MASTER_KEY").map_or(true, |k| k.trim().is_empty()) {
+        std::fs::write(key_file(file), &new_text)?;
+        writeln!(output, "{} now holds the new key.", key_file(file).display())
+    } else {
+        writeln!(output, "Give the servers the key in {} from now on.", new_key_file.display())
+    }
+}
+
 fn ask(input: &mut impl BufRead, output: &mut impl Write, prompt: &str, default: Option<&str>) -> io::Result<String> {
     match default {
         Some(default) => write!(output, "{prompt} [{default}]: ")?,

@@ -20,10 +20,29 @@ pub const DEFAULT_USER: &str = "admin";
 pub const DEFAULT_PASSWORD: &str = "admin";
 const MINIMUM_PASSWORD: usize = 12;
 const SESSION_MS: u64 = 8 * 3_600_000;
-const MAX_SESSIONS: usize = 10_000;
+const MAX_ATTEMPTS: usize = 10_000;
 const FAILURES_PER_USER: u32 = 5;
 const FAILURES_PER_ADDRESS: u32 = 100;
 const FAILURE_MS: u64 = 15 * 60_000;
+/// Where the wrong passwords are counted, as in the .NET server. Not listed among the secrets.
+const LOCKOUT_PREFIX: &str = "orchestra.lockout.";
+const SESSION_PREFIX: &str = "orchestra.session.";
+
+/// Counters and sessions: kept with the secrets, not listed among them.
+pub fn is_internal(name: &str) -> bool {
+    name.starts_with(LOCKOUT_PREFIX) || name.starts_with(SESSION_PREFIX)
+}
+
+fn session_name(token: &str) -> String {
+    let hash: String = sha256(token.as_bytes()).iter().map(|b| format!("{b:02X}")).collect();
+    format!("{SESSION_PREFIX}{hash}")
+}
+
+fn lockout_name(address: &str, name: Option<&str>) -> String {
+    let text = format!("{address}\n{}", name.map(str::to_uppercase).unwrap_or_default());
+    let hash: String = sha256(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    format!("{LOCKOUT_PREFIX}{hash}")
+}
 
 fn attempt_key(address: &str, name: Option<&str>) -> (String, Option<String>) {
     (address.to_string(), name.map(str::to_uppercase))
@@ -125,7 +144,7 @@ impl Store {
         }
     }
 
-    fn get(&self, name: &str) -> io::Result<Option<String>> {
+    pub(crate) fn get(&self, name: &str) -> io::Result<Option<String>> {
         match (self, self.redis()?) {
             (Store::Memory(map), _) => Ok(map.lock().unwrap().get(name).cloned()),
             (Store::Postgres(db), _) => db.with(|c| Ok(c.query_opt("SELECT \"Value\" FROM macbeth_secrets WHERE \"Name\" = $1", &[&name])?.map(|row| row.get(0)))),
@@ -137,7 +156,7 @@ impl Store {
         }
     }
 
-    fn set(&self, name: &str, value: &str) -> io::Result<()> {
+    pub(crate) fn set(&self, name: &str, value: &str) -> io::Result<()> {
         match (self, self.redis()?) {
             (Store::Memory(map), _) => {
                 map.lock().unwrap().insert(name.to_string(), value.to_string());
@@ -168,7 +187,7 @@ impl Store {
         }
     }
 
-    fn names(&self) -> io::Result<Vec<String>> {
+    pub(crate) fn names(&self) -> io::Result<Vec<String>> {
         let mut names = match (self, self.redis()?) {
             (Store::Memory(map), _) => map.lock().unwrap().keys().cloned().collect(),
             (Store::Postgres(db), _) => db.with(|c| Ok(c.query("SELECT \"Name\" FROM macbeth_secrets", &[])?.iter().map(|row| row.get(0)).collect()))?,
@@ -248,16 +267,15 @@ impl User {
 pub struct Session {
     pub user: String,
     pub admin: bool,
-    expires: u64,
 }
 
 pub struct Accounts {
     store: Store,
     key: LessSafeKey,
-    /// Keyed by the hash of the token: the token itself is not kept.
-    sessions: Mutex<HashMap<[u8; 32], Session>>,
     /// Wrong passwords by address, and by address and user: how many and until when they count.
     failures: Mutex<HashMap<(String, Option<String>), (u32, u64)>>,
+    /// The counters in the store are read and written by one at a time; the number counts the writes.
+    lockouts: Mutex<u64>,
     /// Passwords are hashed one at a time: it is slow on purpose.
     hashing: Mutex<()>,
 }
@@ -284,7 +302,7 @@ impl Accounts {
             None => return Err(failed("secrets in a database need the master key: --master-key-file or MACBETH_MASTER_KEY")),
         };
         let key = cipher(&bytes)?;
-        let accounts = Accounts { store, key, sessions: Mutex::default(), failures: Mutex::default(), hashing: Mutex::default() };
+        let accounts = Accounts { store, key, failures: Mutex::default(), lockouts: Mutex::default(), hashing: Mutex::default() };
         if accounts.user(DEFAULT_USER)?.is_none() {
             if initial.is_some_and(|p| p.len() < MINIMUM_PASSWORD) {
                 return Err(failed("MACBETH_ADMIN_PASSWORD has at least 12 characters"));
@@ -334,18 +352,24 @@ impl Accounts {
     /// Slows down guessing: after 5 wrong passwords for a user from one address, or 100 from one address, attempts
     /// are refused for 15 minutes. It counts per address, so that somebody else cannot lock the account out.
     /// The attempt is counted as wrong here and forgiven by `succeeded`, so a burst cannot pass the limit.
+    /// The wrong ones are also written in the store (`wrong`): in a database they hold across restarts and for every
+    /// server that shares it.
     pub fn may_try(&self, address: &str, name: &str) -> bool {
+        let stored = [(Some(name), FAILURES_PER_USER), (None, FAILURES_PER_ADDRESS)];
+        if stored.into_iter().any(|(name, limit)| self.stored_failures(&lockout_name(address, name)).is_ok_and(|count| count >= limit)) {
+            return false;
+        }
         let now = now_ms();
         let mut failures = self.failures.lock().unwrap();
         let keys = [(attempt_key(address, Some(name)), FAILURES_PER_USER), (attempt_key(address, None), FAILURES_PER_ADDRESS)];
         if keys.iter().any(|(key, limit)| failures.get(key).is_some_and(|(count, until)| *until > now && count >= limit)) {
             return false;
         }
-        if failures.len() >= MAX_SESSIONS {
+        if failures.len() >= MAX_ATTEMPTS {
             failures.retain(|_, (_, until)| *until > now);
         }
         for (key, _) in keys {
-            if failures.len() < MAX_SESSIONS || failures.contains_key(&key) {
+            if failures.len() < MAX_ATTEMPTS || failures.contains_key(&key) {
                 let entry = failures.entry(key).or_insert((0, 0));
                 *entry = (if entry.1 > now { entry.0 + 1 } else { 1 }, now + FAILURE_MS);
             }
@@ -353,8 +377,39 @@ impl Accounts {
         true
     }
 
+    /// The counter still in force under this name of the store.
+    fn stored_failures(&self, name: &str) -> io::Result<u32> {
+        let Some(json) = self.secret(name)?.as_deref().and_then(Json::parse) else { return Ok(0) };
+        let number = |field: &str| match json.get(field) {
+            Some(Json::Number(n)) => n.parse::<u64>().unwrap_or(0),
+            _ => 0,
+        };
+        Ok(if number("Until") > now_ms() { number("Failed") as u32 } else { 0 })
+    }
+
+    /// Writes a wrong password in the store, for this server after a restart and for the others.
+    pub fn wrong(&self, address: &str, name: &str) -> io::Result<()> {
+        let mut writes = self.lockouts.lock().unwrap();
+        for name in [Some(name), None] {
+            let name = lockout_name(address, name);
+            let count = self.stored_failures(&name)?.saturating_add(1);
+            self.set_secret(&name, &format!("{{\"Failed\":{count},\"Until\":{}}}", now_ms() + FAILURE_MS))?;
+        }
+        // Now and then, the counters that no longer count are taken out of the database.
+        *writes += 1;
+        if *writes % 100 == 0 {
+            for name in self.secret_names()?.into_iter().filter(|n| n.starts_with(LOCKOUT_PREFIX)) {
+                if self.stored_failures(&name)? == 0 {
+                    self.delete_secret(&name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The right password forgives the mistakes of this user, and takes back this attempt from the address.
     pub fn succeeded(&self, address: &str, name: &str) {
+        let _ = self.delete_secret(&lockout_name(address, Some(name)));
         let mut failures = self.failures.lock().unwrap();
         failures.remove(&attempt_key(address, Some(name)));
         if let Some((count, _)) = failures.get_mut(&attempt_key(address, None)) {
@@ -369,25 +424,46 @@ impl Accounts {
         Ok(user.filter(|u| verify(password, &u.hash)))
     }
 
-    /// A new session token for the account.
+    /// A new session token for the account. The session is in the store, as in the .NET server: with a database it
+    /// survives a restart and every server on it knows it. Only the hash of the token is in its name.
     pub fn start(&self, name: &str, user: &User) -> io::Result<String> {
         let token: String = random::<32>()?.iter().map(|b| format!("{b:02x}")).collect();
-        let now = now_ms();
-        let mut sessions = self.sessions.lock().unwrap();
-        sessions.retain(|_, s| s.expires > now);
-        if sessions.len() >= MAX_SESSIONS {
-            return Err(failed("too many sessions"));
+        let role = if user.role == "Admin" { "Admin" } else { "Reader" };
+        let value = format!("{{\"User\":{},\"Role\":{},\"Expires\":{}}}", quote(name), quote(role), now_ms() + SESSION_MS);
+        self.set_secret(&session_name(&token), &value)?;
+        // Now and then, the sessions that have ended are taken out of the database.
+        let mut writes = self.lockouts.lock().unwrap();
+        *writes += 1;
+        if *writes % 100 == 0 {
+            for name in self.secret_names()?.into_iter().filter(|n| n.starts_with(SESSION_PREFIX)) {
+                if self.stored_session(&name)?.is_none() {
+                    self.delete_secret(&name)?;
+                }
+            }
         }
-        sessions.insert(sha256(token.as_bytes()), Session { user: name.to_string(), admin: user.role == "Admin", expires: now + SESSION_MS });
         Ok(token)
     }
 
-    pub fn session(&self, token: &str) -> Option<Session> {
-        self.sessions.lock().unwrap().get(&sha256(token.as_bytes())).filter(|s| s.expires > now_ms()).cloned()
+    /// The session under this name of the store, when it is still in force.
+    fn stored_session(&self, name: &str) -> io::Result<Option<Session>> {
+        let Some(json) = self.secret(name)?.as_deref().and_then(Json::parse) else { return Ok(None) };
+        let text = |field: &str| json.get(field).and_then(Json::text);
+        let expires = match json.get("Expires") {
+            Some(Json::Number(n)) => n.parse::<u64>().unwrap_or(0),
+            _ => 0,
+        };
+        Ok(match (text("User"), text("Role")) {
+            (Some(user), Some(role)) if expires > now_ms() => Some(Session { user: user.to_string(), admin: role == "Admin" }),
+            _ => None,
+        })
     }
 
-    pub fn end(&self, token: &str) {
-        self.sessions.lock().unwrap().remove(&sha256(token.as_bytes()));
+    pub fn session(&self, token: &str) -> Option<Session> {
+        self.stored_session(&session_name(token)).ok().flatten()
+    }
+
+    pub fn end(&self, token: &str) -> io::Result<()> {
+        self.delete_secret(&session_name(token)).map(|_| ())
     }
 
     pub fn must_change(&self, name: &str) -> io::Result<bool> {

@@ -3,7 +3,7 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MQTT broker - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
 <body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
 <h1>MQTT broker</h1>
-<p>The MQTT server speaks MQTT 3.1.1 on top of MACBETH's own log. Published messages are stored before they are delivered.</p>
+<p>The MQTT server speaks MQTT 3.1.1 and <a href="mqtt5.html">MQTT 5</a> on top of MACBETH's own log. This page describes what both versions share. Published messages are stored before they are delivered.</p>
 <h2>Supported features</h2>
 <ul>
 <li>CONNECT, CONNACK, PINGREQ, DISCONNECT.</li>
@@ -18,7 +18,7 @@
 <p>With clean session 0 the broker keeps the client's subscriptions and its QoS 1 and 2 messages while it is away, also across restarts (files in <code>mqtt-sessions</code> in the data directory, or <code>MqttServerOptions.SessionDirectory</code>). A message sent and not acknowledged is sent again at the next connection, with the DUP flag; an interrupted QoS 2 handshake is resumed. A session belongs to the user that created it. A clean session discards it.</p>
 <p>Limits: 1000 messages kept per client (the oldest is dropped first, <code>MaxQueuedMessages</code>), 10,000 kept sessions (<code>MaxPersistentSessions</code>; further clients are served without one), 100 messages unacknowledged at once. Sessions of clients that never return are not expired. Each queued message is flushed to disk for each session that keeps it: many offline subscribers to busy topics slow publishing.</p>
 <h2>Users and passwords</h2>
-<p>Configure users under <code>Macbeth:Mqtt:Users</code> with PBKDF2 hashes. The format is <code>pbkdf2-sha256$iterations$salt$hash</code>. A single <code>Username</code> and <code>Password</code> pair is also accepted, but the hashed users take precedence.</p>
+<p>Configure users under <code>Macbeth:Mqtt:Users</code> with PBKDF2 hashes. The format is <code>pbkdf2-sha256$iterations$salt$hash</code>, or a <a href="mqtt5.html">SCRAM-SHA-256 verifier</a> for users that also authenticate with SCRAM. A single <code>Username</code> and <code>Password</code> pair is also accepted, but the hashed users take precedence.</p>
 <h2>Access control</h2>
 <p>A topic ACL decides who may publish or subscribe. Rules are checked in order and the first match wins. The default can be set to allow or deny. Rules are managed through <code>/api/v1/acl</code> (admin).</p>
 <h2>TLS and mutual TLS</h2>

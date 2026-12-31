@@ -134,9 +134,9 @@ fn queue_lines(state: &State, out: &mut Vec<String>) {
         let topic = dead_letter_topics.get(name).map_or_else(|| "-".to_string(), |t| b64_encode(t.as_bytes()));
         for item in queue.export() {
             out.push(match item {
-                Saved::Counters { next_offset, token_seq, ttl_ms, max_length } => {
+                Saved::Counters { next_offset, token_seq, ttl_ms, max_length, reject } => {
                     let ttl = ttl_ms.map_or_else(|| "-".to_string(), |t| t.to_string());
-                    let length = max_length.map_or_else(|| "-".to_string(), |n| n.to_string());
+                    let length = crate::length_field(max_length, reject);
                     format!("RQ {name} {} {} {next_offset} {token_seq} {ttl} {topic} {length}", options.max_deliveries, options.lease_ms)
                 }
                 Saved::Ready(m) => format!("RR {name} {}", message_fields(&m)),
@@ -180,9 +180,21 @@ pub fn export(state: &State) -> io::Result<Vec<String>> {
     out.extend(state.exchanges.lock().unwrap().export());
     out.extend(state.streams.lock().unwrap().export());
     out.extend(state.export_acl());
+    {
+        let locks = state.replicated_locks.lock().unwrap();
+        if locks.token > 0 {
+            out.push(format!("KL {}", locks.token));
+            let mut held: Vec<_> = locks.held.iter().collect();
+            held.sort_by(|a, b| a.0.cmp(b.0));
+            for ((tenant, name), (owner, token, until)) in held {
+                out.push(format!("KH {} {} {} {token} {until}", b64_encode(tenant.as_bytes()), b64_encode(name.as_bytes()), b64_encode(owner.as_bytes())));
+            }
+        }
+    }
     for (topic, kept) in state.retained_for("#") {
         let key = kept.key.map_or_else(|| "-".to_string(), |k| b64_encode(k.as_bytes()));
-        out.push(format!("RM {} {} {key} {}", kept.at_ms, b64_encode(topic.as_bytes()), b64_encode(&kept.payload)));
+        let more = if kept.properties.is_empty() { String::new() } else { format!(" {}", b64_encode(&kept.properties)) };
+        out.push(format!("RM {} {} {key} {}{more}", kept.at_ms, b64_encode(topic.as_bytes()), b64_encode(&kept.payload)));
     }
     let groups = state.groups.lock().unwrap();
     for group in groups.list()? {
@@ -197,6 +209,7 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
     state.dead_letter_topics.lock().unwrap().clear();
     state.exchanges.lock().unwrap().clear()?;
     state.streams.lock().unwrap().clear()?;
+    *state.replicated_locks.lock().unwrap() = Default::default();
     // All together at once: no moment without the rules.
     let acl = lines.iter().filter_map(|l| l.strip_prefix("AC ")).map(|l| crate::acl_changes::decode(&l.split(' ').collect::<Vec<_>>()).ok_or_else(bad)).collect::<io::Result<Vec<_>>>()?;
     state.load_acl(acl)?;
@@ -255,11 +268,14 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
             ["RQ", name, max, lease_ms, next_offset, token_seq, ttl, dead_letter, ref length @ ..] => {
                 let mut queue = WorkQueue::new(QueueOptions { max_deliveries: number(max)?, lease_ms: number(lease_ms)? }).map_err(|_| bad())?;
                 let ttl_ms = if ttl == "-" { None } else { Some(number(ttl)?) };
-                let max_length = match length.first() {
-                    None | Some(&"-") => None,
-                    Some(n) => Some(n.parse::<usize>().map_err(|_| bad())?),
+                let (max_length, reject) = match length.first() {
+                    None | Some(&"-") => (None, false),
+                    Some(field) => match crate::parse_length(field) {
+                        (Some(n), reject) => (Some(n), reject),
+                        _ => return Err(bad()),
+                    },
                 };
-                queue.import(Saved::Counters { next_offset: number(next_offset)?, token_seq: number(token_seq)?, ttl_ms, max_length });
+                queue.import(Saved::Counters { next_offset: number(next_offset)?, token_seq: number(token_seq)?, ttl_ms, max_length, reject });
                 if dead_letter != "-" {
                     state.dead_letter_topics.lock().unwrap().insert(name.to_string(), text(dead_letter)?);
                 }
@@ -286,13 +302,21 @@ pub fn load(state: &State, lines: &[String]) -> io::Result<()> {
                 let (name, rules) = crate::admin::decode_stream(rest).ok_or_else(bad)?;
                 state.streams.lock().unwrap().put(name, rules)?;
             }
-            ["RM", at, topic, key, payload] => {
+            ["RM", at, topic, key, payload, ref more @ ..] if more.len() <= 1 => {
                 let kept = crate::admin::Kept {
                     payload: crate::b64_decode(payload).ok_or_else(bad)?,
                     key: if key == "-" { None } else { Some(text(key)?) },
                     at_ms: number(at)?,
+                    properties: match more.first() {
+                        Some(properties) => crate::b64_decode(properties).ok_or_else(bad)?,
+                        None => Vec::new(),
+                    },
                 };
                 state.store_retained(&text(topic)?, kept)?;
+            }
+            ["KL", token] => state.replicated_locks.lock().unwrap().token = number(token)?,
+            ["KH", tenant, name, owner, token, until] => {
+                state.replicated_locks.lock().unwrap().held.insert((text(tenant)?, text(name)?), (text(owner)?, number(token)?, number(until)?));
             }
             ["RG", group, next] => state.groups.lock().unwrap().commit(group, number(next)?)?,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "the snapshot holds state of another implementation: the cluster mixes them")),

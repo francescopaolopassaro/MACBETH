@@ -16,12 +16,12 @@ Macbeth__Line__Token=at-least-16-characters # needed to listen on the network
 <table>
 <tr><th>Need</th><th>Commands</th></tr>
 <tr><td>Main log</td><td><code>PUB topic b64</code>, <code>READ from max</code>, <code>READ AT ms max</code>, <code>BULK topic count</code></td></tr>
-<tr><td>Work queues</td><td><code>QCREATE queue deliveries leaseMs [dead-letter-topic] [ttl=ms] [max=n]</code>, <code>QPUB queue topic b64 [priority]</code>, <code>QDEQ queue max [waitMs]</code>, <code>QACK</code>, <code>QNACK queue token [delayMs]</code>, <code>QSTATS</code>, <code>QREPLAY</code></td></tr>
+<tr><td>Work queues</td><td><code>QCREATE queue deliveries leaseMs [dead-letter-topic] [ttl=ms] [max=n] [overflow=reject]</code>, <code>QSET</code> (same words, <a href="queues.html">changes the options</a>), <code>QPUB queue topic b64 [priority]</code>, <code>QDEQ queue max [waitMs]</code>, <code>QACK</code>, <code>QNACK queue token [delayMs]</code>, <code>QSTATS</code>, <code>QREPLAY</code></td></tr>
 <tr><td>Exchanges</td><td><code>XDECLARE name type</code>, <code>XBIND exchange queue pattern</code>, <code>XUNBIND</code>, <code>XPUB exchange key b64</code></td></tr>
 <tr><td>Partitions</td><td><code>PCREATE</code>, <code>PPUB</code>, <code>PJOIN</code>, <code>PBEAT</code>, <code>PLEAVE</code>, <code>PPOLL</code>, <code>PCOMMIT</code>, <code>PLAG</code>, <code>PGROW</code>, <code>PCOMPACT</code></td></tr>
 <tr><td>Transactions</td><td><code>TBEGIN</code>, <code>TPUB</code>, <code>TPPUB</code>, <code>TOFFSET</code>, <code>TCOMMIT [producer sequence]</code>, <code>TABORT</code></td></tr>
 <tr><td>Consumer groups of the main log</td><td><code>GREAD group max</code>, <code>GCOMMIT group next</code>, <code>GLAG</code>, <code>GROUPS</code></td></tr>
-<tr><td>Services</td><td><code>DEDUP key ttlMs</code>, <code>PRESENCE SET|GET|LIST|CLEAR</code>, <code>RATE perSecond burst</code>, <code>PING</code></td></tr>
+<tr><td>Services</td><td><code>DEDUP key ttlMs</code>, <code>PRESENCE SET|GET|LIST|CLEAR</code>, <code>RATE perSecond burst</code>, <code>LOCK</code>/<code>UNLOCK</code> (<a href="locks.html">locks</a>), <code>PING</code></td></tr>
 <tr><td>Cluster</td><td><code>CLUSTER</code>, <code>CLUSTER MEMBERS|ADD|REMOVE|PARTITIONS</code></td></tr>
 </table>
 <h2>Where the two servers differ</h2>

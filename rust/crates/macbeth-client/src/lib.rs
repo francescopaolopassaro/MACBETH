@@ -160,6 +160,50 @@ pub fn tls_config(ca_pem: &[u8], client: Option<(&[u8], &[u8])>) -> Result<std::
     Ok(std::sync::Arc::new(config))
 }
 
+/// The options of a queue, for either server. `reject_when_full` needs a `max_length`.
+#[derive(Debug, Clone)]
+pub struct QueueSettings {
+    pub max_deliveries: u32,
+    pub lease_ms: u64,
+    pub max_length: Option<usize>,
+    pub reject_when_full: bool,
+    pub ttl_ms: Option<u64>,
+    pub dead_letter_topic: Option<String>,
+}
+
+impl Default for QueueSettings {
+    fn default() -> Self {
+        Self { max_deliveries: 5, lease_ms: 30_000, max_length: None, reject_when_full: false, ttl_ms: None, dead_letter_topic: None }
+    }
+}
+
+impl QueueSettings {
+    fn command(&self, command: &str, queue: &str) -> Result<String> {
+        let mut line = format!("{command} {queue} {} {}", self.max_deliveries, self.lease_ms);
+        if let Some(topic) = &self.dead_letter_topic {
+            line.push_str(&format!(" {}", word(topic)?));
+        }
+        if let Some(ttl) = self.ttl_ms {
+            line.push_str(&format!(" ttl={ttl}"));
+        }
+        if let Some(max) = self.max_length {
+            line.push_str(&format!(" max={max}"));
+        }
+        if self.reject_when_full {
+            line.push_str(" overflow=reject");
+        }
+        Ok(line)
+    }
+}
+
+/// One word of a command.
+fn word(text: &str) -> Result<&str> {
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        return Err(ClientError::Server("a lock name, tenant or owner is one word".to_string()));
+    }
+    Ok(text)
+}
+
 /// One connection to the server. Requests are sequential on a connection.
 pub struct Client {
     io: BufReader<Box<dyn Transport>>,
@@ -293,6 +337,26 @@ impl Client {
             .strip_prefix("OK ")
             .and_then(|n| n.trim().parse().ok())
             .ok_or_else(|| ClientError::Server(reply.to_string()))
+    }
+
+    /// Takes a distributed lock, or renews it when `owner` has it. Returns the fencing token, or None when another
+    /// has it after `wait` (at most one minute, during which this connection is busy). Names have no spaces.
+    pub fn lock(&mut self, tenant: &str, name: &str, owner: &str, ttl: Duration, wait: Duration) -> Result<Option<u64>> {
+        let reply = self.send(&format!("LOCK {} {} {} {} {}", word(tenant)?, word(name)?, word(owner)?, ttl.as_millis(), wait.as_millis()))?;
+        if reply == "BUSY" {
+            return Ok(None);
+        }
+        Self::expect_ok_number(&reply).map(Some)
+    }
+
+    /// False when `owner` does not hold the lock.
+    pub fn unlock(&mut self, tenant: &str, name: &str, owner: &str) -> Result<bool> {
+        let reply = self.send(&format!("UNLOCK {} {} {}", word(tenant)?, word(name)?, word(owner)?))?;
+        match reply.as_str() {
+            "OK" => Ok(true),
+            "ERR not held" => Ok(false),
+            _ => Err(ClientError::Server(reply)),
+        }
     }
 
     /// Creates a partitioned topic, or checks that it exists with the same partition count.
@@ -439,6 +503,26 @@ impl Client {
             "OK created" => Ok(true),
             "OK exists" => Ok(false),
             other => Err(ClientError::Server(other.to_string())),
+        }
+    }
+
+    /// Creates a queue with every option. False when it already exists.
+    pub fn queue_create_with(&mut self, queue: &str, options: &QueueSettings) -> Result<bool> {
+        let reply = self.send(&options.command("QCREATE", queue)?)?;
+        match reply.as_str() {
+            "OK created" => Ok(true),
+            "OK exists" => Ok(false),
+            _ => Err(ClientError::Server(reply)),
+        }
+    }
+
+    /// Replaces the options of a queue; its messages stay. False when there is no such queue.
+    pub fn queue_set(&mut self, queue: &str, options: &QueueSettings) -> Result<bool> {
+        let reply = self.send(&options.command("QSET", queue)?)?;
+        match reply.as_str() {
+            "OK" => Ok(true),
+            "ERR no such queue" => Ok(false),
+            _ => Err(ClientError::Server(reply)),
         }
     }
 

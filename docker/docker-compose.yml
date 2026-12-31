@@ -1,6 +1,7 @@
 # Local stack: the MACBETH server, which carries its own Redis, plus the sample client under the "sample" profile.
 #   docker compose -f docker/docker-compose.yml up -d --build          # broker
 #   docker compose -f docker/docker-compose.yml --profile sample up     # also run the sample app
+# The sample app needs MACBETH_MQTT_USER, MACBETH_MQTT_PASSWORD and MACBETH_API_KEY set before `up`.
 # The first password of "admin" is in `docker compose logs macbeth`.
 name: macbeth
 
@@ -9,8 +10,10 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile.server
-    image: digitalsolutionsdotit/macbeth-server:0.2.0
+    image: digitalsolutionsdotit/macbeth-server:0.2.1
     environment:
+      # Key of the HTTP API; without one the server keeps the key its setup made.
+      Macbeth__Orchestra__AdminKey: "${MACBETH_API_KEY:-}"
       Macbeth__Mqtt__Username: "${MACBETH_MQTT_USER:-}"
       Macbeth__Mqtt__Password: "${MACBETH_MQTT_PASSWORD:-}"
       # Without a user the broker listens on loopback only (unreachable from outside the container).
@@ -32,6 +35,11 @@ services:
     environment:
       ConnectionStrings__macbeth: "mqtt://macbeth:1883"
       MACBETH_HTTP: "http://macbeth:8080"
+      MACBETH_API_KEY: "${MACBETH_API_KEY:-}"
+      MACBETH_MQTT_USER: "${MACBETH_MQTT_USER:-}"
+      MACBETH_MQTT_PASSWORD: "${MACBETH_MQTT_PASSWORD:-}"
+    # The server takes a moment to listen.
+    restart: on-failure:5
 
 volumes:
   macbeth-data:

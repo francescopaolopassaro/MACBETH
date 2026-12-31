@@ -1,5 +1,5 @@
 # MACBETH server, Rust implementation, with the `macbeth` command. Build from the repository root:
-#   docker build -f docker/Dockerfile.rust -t digitalsolutionsdotit/macbeth-server-rust:0.2.0 .
+#   docker build -f docker/Dockerfile.rust -t digitalsolutionsdotit/macbeth-server-rust:0.2.1 .
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY rust/ .
@@ -17,7 +17,7 @@ LABEL org.opencontainers.image.title="MACBETH server (Rust)" \
       org.opencontainers.image.url="https://macbeth.digitalsolutions.it/" \
       org.opencontainers.image.source="https://github.com/francescopaolopassaro/MACBETH" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.version="0.2.0"
+      org.opencontainers.image.version="0.2.1"
 VOLUME ["/data"]
 EXPOSE 1884 1883 5672 8080
 USER macbeth

@@ -26,10 +26,19 @@ if (args.Contains("--setup"))
     return;
 }
 
+// Changing the master key, with the servers stopped: Macbeth.Server --rotate-master-key <file with the new key>
+if (Array.IndexOf(args, "--rotate-master-key") is var rotate and >= 0)
+{
+    await MasterKeyRotation.RunAsync(Console.Out, dataDirectory, args[rotate + 1]);
+    return;
+}
+
 var mqttPort = config.GetValue("Macbeth:MqttPort", 1883);
 // Message logs: Macbeth:Log:RetentionDays, RetentionMegabytes (0: no limit), SegmentMegabytes, SegmentHours, RetentionCheckSeconds.
 var retentionBytes = config.GetValue("Macbeth:Log:RetentionMegabytes", config.GetValue("Macbeth:RetentionMegabytes", 1024L)) * 1024 * 1024;
 var retentionDays = config.GetValue("Macbeth:Log:RetentionDays", 0.0);
+// Compaction of the main log. Not set: with every retention check. Set: on its own interval, or never with 0.
+var compactionSeconds = config.GetValue<int?>("Macbeth:Log:CompactionIntervalSeconds");
 var segmentHours = config.GetValue("Macbeth:Log:SegmentHours", 24.0);
 var logOptions = new PartitionLogOptions
 {
@@ -61,13 +70,18 @@ var secrets = SecretStoreFactory.ForSetup(provider, connectionString, () => Setu
 builder.Services.AddSingleton(secrets);
 // Accounts live in the secret store; the first one is admin/admin, which must be changed before anything else.
 builder.Services.AddSingleton(new LocalUserService(secrets));
-builder.Services.AddSingleton(new SessionStore());
+builder.Services.AddSingleton(new SessionStore(new Macbeth.Orchestra.Auth.SecretSessionBackend(secrets)));
 builder.Services.AddSingleton<Macbeth.Orchestra.Platform.ICommandRunner>(new Macbeth.Orchestra.Platform.ProcessCommandRunner());
 var clustered = !string.IsNullOrWhiteSpace(config["Macbeth:Cluster:NodeId"]);
+if (clustered && compactionSeconds > 0)
+{
+    throw new InvalidOperationException("Macbeth:Log:CompactionIntervalSeconds: compaction is off in cluster mode.");
+}
 var acl = new TopicAcl();
 builder.Services.AddSingleton(_ => new MacbethBroker(dataDirectory, new BrokerOptions
 {
     RetentionMaxBytes = retentionBytes,
+    CompactWithRetention = compactionSeconds is null,
     RetentionMaxAge = retentionDays > 0 ? TimeSpan.FromDays(retentionDays) : null,
     LogOptions = logOptions,
     Replicated = clustered,
@@ -162,7 +176,7 @@ if (config.GetValue("Macbeth:Line:Port", 0) is > 0 and var linePort)
         ClientAuthority = string.IsNullOrWhiteSpace(lineAuthority) ? null : X509CertificateLoader.LoadCertificateFromFile(lineAuthority),
         AllowAnonymous = config.GetValue("Macbeth:Line:AllowAnonymous", false),
     };
-    builder.Services.AddSingleton(sp => new Macbeth.Protocol.Line.LineServer(sp.GetRequiredService<MacbethBroker>(), lineOptions));
+    builder.Services.AddSingleton(sp => new Macbeth.Protocol.Line.LineServer(sp.GetRequiredService<MacbethBroker>(), lineOptions with { Locks = sp.GetService<ILockStore>() }));
     builder.Services.AddHostedService<LineHostedService>();
 }
 
@@ -186,6 +200,7 @@ if (!string.IsNullOrWhiteSpace(redis))
     builder.Services.AddSingleton<IDeduplicationStore>(sp => sp.GetRequiredService<RedisStateStore>());
     builder.Services.AddSingleton<IRateLimiter>(sp => sp.GetRequiredService<RedisStateStore>());
     builder.Services.AddSingleton<IDeviceShadowStore>(sp => sp.GetRequiredService<RedisStateStore>());
+    builder.Services.AddSingleton<ILockStore>(sp => sp.GetRequiredService<RedisStateStore>());
 }
 else if (!string.IsNullOrWhiteSpace(postgres))
 {
@@ -196,6 +211,7 @@ else if (!string.IsNullOrWhiteSpace(postgres))
     builder.Services.AddSingleton<IDeduplicationStore>(state);
     builder.Services.AddSingleton<IRateLimiter>(state);
     builder.Services.AddSingleton<IDeviceShadowStore>(state);
+    builder.Services.AddSingleton<ILockStore>(state);
 }
 else
 {
@@ -204,6 +220,9 @@ else
     builder.Services.AddSingleton<IDeduplicationStore>(sp => sp.GetRequiredService<InMemoryStateStore>());
     builder.Services.AddSingleton<IRateLimiter>(sp => sp.GetRequiredService<InMemoryStateStore>());
     builder.Services.AddSingleton<IDeviceShadowStore>(sp => sp.GetRequiredService<InMemoryStateStore>());
+    // In the memory of one node a lock would not exclude the clients of the others.
+    // In a cluster without a database the locks are in the replicated log.
+    builder.Services.AddSingleton<ILockStore>(sp => clustered ? sp.GetRequiredService<MacbethBroker>().ClusterLocks : sp.GetRequiredService<InMemoryStateStore>());
 }
 
 var app = builder.Build();

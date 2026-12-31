@@ -26,6 +26,9 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS macbeth_shadows (
         tenant text NOT NULL, device text NOT NULL, reported text, desired text, version bigint NOT NULL,
         PRIMARY KEY (tenant, device));
+    CREATE TABLE IF NOT EXISTS macbeth_locks (
+        tenant text NOT NULL, name text NOT NULL, owner text NOT NULL, token bigint NOT NULL, expires_at timestamptz NOT NULL,
+        PRIMARY KEY (tenant, name));
 ";
 
 fn failed(why: impl ToString) -> io::Error {

@@ -16,4 +16,11 @@ public sealed record MessageEnvelope(
 {
     /// <summary>Highest MQTT QoS to deliver this publish with. Not stored in the log.</summary>
     public byte DeliveryQos { get; init; } = 2;
+
+    /// <summary>
+    /// What travels with an MQTT 5 message (content type, response topic, correlation data, user properties, expiry),
+    /// encoded by the MQTT facade; empty for everything else. Kept with retained messages, sessions and in a cluster,
+    /// not in the log.
+    /// </summary>
+    public ReadOnlyMemory<byte> Properties { get; init; }
 }

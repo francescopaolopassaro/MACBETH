@@ -6,10 +6,10 @@ namespace Macbeth.State.Postgres;
 
 /// <summary>
 /// PostgreSQL implementation of the state services. The Rust server uses the same tables, so the two can share one database:
-/// <c>macbeth_state</c> (presence, deduplication and rate windows) and <c>macbeth_shadows</c>. Expiry is decided by the
+/// <c>macbeth_state</c> (presence, deduplication and rate windows), <c>macbeth_shadows</c> and <c>macbeth_locks</c>. Expiry is decided by the
 /// clock of the database, so servers with different clocks agree. Call <see cref="EnsureSchemaAsync"/> before use.
 /// </summary>
-public sealed class PostgresStateStore : IPresenceStore, IDeduplicationStore, IRateLimiter, IDeviceShadowStore, IAsyncDisposable
+public sealed class PostgresStateStore : IPresenceStore, IDeduplicationStore, IRateLimiter, IDeviceShadowStore, ILockStore, IAsyncDisposable
 {
     /// <summary>The same statements as the Rust server. The lock stops two servers creating the tables at once.</summary>
     public const string Schema =
@@ -23,6 +23,9 @@ public sealed class PostgresStateStore : IPresenceStore, IDeduplicationStore, IR
         CREATE TABLE IF NOT EXISTS macbeth_shadows (
             tenant text NOT NULL, device text NOT NULL, reported text, desired text, version bigint NOT NULL,
             PRIMARY KEY (tenant, device));
+        CREATE TABLE IF NOT EXISTS macbeth_locks (
+            tenant text NOT NULL, name text NOT NULL, owner text NOT NULL, token bigint NOT NULL, expires_at timestamptz NOT NULL,
+            PRIMARY KEY (tenant, name));
         """;
 
     /// <summary>About 30 years: longer times are cut to this, so they cannot overflow a timestamp.</summary>
@@ -151,6 +154,36 @@ public sealed class PostgresStateStore : IPresenceStore, IDeduplicationStore, IR
             reader.IsDBNull(1) ? null : reader.GetString(1),
             reader.GetInt64(2));
     }
+
+    // A released or expired row stays: it holds the last token.
+    public Task<long?> TryLockAsync(string tenantId, string name, string owner, TimeSpan ttl, CancellationToken cancellationToken = default) => RetryAsync(async () =>
+    {
+        await using var command = Command(
+            $"INSERT INTO macbeth_locks AS l (tenant, name, owner, token, expires_at) VALUES (@tenant, @name, @owner, 1, {Until}) "
+            + "ON CONFLICT (tenant, name) DO UPDATE SET "
+            + "token = CASE WHEN l.expires_at <= clock_timestamp() THEN l.token + 1 ELSE l.token END, "
+            + "owner = excluded.owner, expires_at = excluded.expires_at "
+            + "WHERE l.expires_at <= clock_timestamp() OR l.owner = excluded.owner RETURNING token",
+            tenantId, name, ttl);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as long?;
+    });
+
+    public Task<bool> UnlockAsync(string tenantId, string name, string owner, CancellationToken cancellationToken = default) => RetryAsync(async () =>
+    {
+        await using var command = Command(
+            "UPDATE macbeth_locks SET expires_at = clock_timestamp() WHERE tenant = @tenant AND name = @name AND owner = @owner AND expires_at > clock_timestamp()",
+            tenantId, name);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
+    });
+
+    public Task<LockInfo?> GetLockAsync(string tenantId, string name, CancellationToken cancellationToken = default) => RetryAsync(async () =>
+    {
+        await using var command = Command("SELECT owner, token FROM macbeth_locks WHERE tenant = @tenant AND name = @name AND expires_at > clock_timestamp()", tenantId, name);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        return await reader.ReadAsync(cancellationToken).ConfigureAwait(false) ? new LockInfo(reader.GetString(0), reader.GetInt64(1)) : null;
+    });
 
     /// <summary>
     /// After the database closed the connections (a restart, a failover) the pool still holds the dead ones: throw

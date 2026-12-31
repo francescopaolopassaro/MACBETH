@@ -238,14 +238,20 @@ pub(crate) fn key_field(key: Option<&str>) -> String {
     key.map_or_else(|| "-".to_string(), |k| format!("={}", b64_encode(k.as_bytes())))
 }
 
-fn encode_publish(envelope: &Envelope, qos: u8) -> String {
-    format!(
+fn encode_publish(envelope: &Envelope, qos: u8, properties: &[u8]) -> String {
+    let mut entry = format!(
         "{qos} {} {} {} {}",
         envelope.timestamp_ms,
         b64_encode(envelope.topic.as_bytes()),
         key_field(envelope.key.as_deref()),
         b64_encode(&envelope.payload)
-    )
+    );
+    // MQTT 5: what goes with the message to its subscribers.
+    if !properties.is_empty() {
+        entry.push(' ');
+        entry.push_str(&b64_encode(properties));
+    }
+    entry
 }
 
 /// `<ts> <topic b64> <=key|-> <payload b64>`
@@ -893,7 +899,11 @@ impl Cluster {
 
     /// Replicates a message and returns its offset once a majority has it.
     pub fn publish(&self, envelope: &Envelope, qos: u8) -> Result<i64, PublishError> {
-        let reply = self.execute(encode_publish(envelope, qos))?;
+        self.publish_with(envelope, qos, &[])
+    }
+
+    pub fn publish_with(&self, envelope: &Envelope, qos: u8, properties: &[u8]) -> Result<i64, PublishError> {
+        let reply = self.execute(encode_publish(envelope, qos, properties))?;
         reply.strip_prefix("OK ").and_then(|o| o.trim().parse().ok()).ok_or_else(|| PublishError::Io(io::Error::other(reply)))
     }
 
@@ -947,11 +957,16 @@ fn apply_entry(state: &State, data: &str, deliver: bool) -> io::Result<String> {
         }
         "NS" => Err(io::Error::new(io::ErrorKind::InvalidData, "this entry is a queue command of a .NET node: the cluster mixes implementations")),
         qos => {
-            let [_, ts, topic, key, payload] = f[..] else { return Err(bad_entry()) };
+            let [_, ts, topic, key, payload, ref more @ ..] = f[..] else { return Err(bad_entry()) };
+            let properties = match more {
+                [] => Vec::new(),
+                [properties] => crate::b64_decode(properties).ok_or_else(bad_entry)?,
+                _ => return Err(bad_entry()),
+            };
             let envelope = decode_envelope(ts, topic, key, payload).ok_or_else(bad_entry)?;
             let offset = state.log.lock().unwrap().append(&envelope)?;
             if deliver {
-                state.notify(&envelope.topic, &envelope.payload, qos.parse().map_err(|_| bad_entry())?);
+                state.notify_with(&envelope.topic, &envelope.payload, qos.parse().map_err(|_| bad_entry())?, &properties);
             }
             // The dead-letter copies too, at once: left waiting, each node would take them in at a different point.
             crate::at_time(envelope.timestamp_ms as u64, || state.feed(&envelope).and_then(|()| state.feed_pending()))?;

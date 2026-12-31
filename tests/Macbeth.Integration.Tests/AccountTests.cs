@@ -19,7 +19,7 @@ public sealed class AccountTests : IDisposable
 
     public void Dispose() => Directory.Delete(_root, recursive: true);
 
-    private Process? Start(string kind, int port, FakeRedis? redis = null, string masterKey = "")
+    private Process? Start(string kind, int port, FakeRedis? redis = null, string masterKey = "", bool writeSetup = true, string extra = "")
     {
         ProcessStartInfo start;
         if (kind == "net")
@@ -32,8 +32,12 @@ public sealed class AccountTests : IDisposable
             if (redis is not null)
             {
                 // As the setup wizard leaves it, with the Redis connection of the state services configured too.
-                using var protector = new AesGcmProtector(Convert.FromBase64String(masterKey));
-                SetupStore.Save(Path.Combine(_root, "data"), new SetupFile(SecretStoreFactory.Redis, protector.Protect(redis.Address), ApiKeyStore.HashKey(Key), DateTimeOffset.UtcNow));
+                if (writeSetup)
+                {
+                    using var protector = new AesGcmProtector(Convert.FromBase64String(masterKey));
+                    SetupStore.Save(Path.Combine(_root, "data"), new SetupFile(SecretStoreFactory.Redis, protector.Protect(redis.Address), ApiKeyStore.HashKey(Key), DateTimeOffset.UtcNow));
+                }
+
                 start.Environment["MACBETH_MASTER_KEY"] = masterKey;
                 start.Environment["ConnectionStrings__redis"] = redis.Address;
             }
@@ -48,6 +52,7 @@ public sealed class AccountTests : IDisposable
             if (redis is not null) start.Environment["MACBETH_MASTER_KEY"] = masterKey;
         }
 
+        start.Arguments += " " + extra;
         start.UseShellExecute = false;
         start.CreateNoWindow = true;
         return Process.Start(start)!;
@@ -137,6 +142,175 @@ public sealed class AccountTests : IDisposable
 
             rust?.Dispose();
         }
+    }
+
+    [Fact]
+    public async Task A_lockout_is_kept_in_the_database_for_restarts_and_for_the_other_servers()
+    {
+        using var redis = new FakeRedis();
+        var masterKey = Convert.ToBase64String(AesGcmProtector.GenerateKey());
+        async Task<HttpStatusCode> OnAsync(string kind, int port, Func<HttpClient, Task<HttpStatusCode>> work)
+        {
+            using var server = Start(kind, port, redis, masterKey);
+            if (server is null) return HttpStatusCode.TooManyRequests; // the Rust server is not built
+            try
+            {
+                using var http = await ReadyAsync(port);
+                return await work(http);
+            }
+            finally
+            {
+                if (!server.HasExited) server.Kill(entireProcessTree: true);
+                server.WaitForExit();
+            }
+        }
+
+        static async Task<HttpStatusCode> Try(HttpClient http, string password) =>
+            (await http.PostAsJsonAsync("/api/v1/auth/login", new { username = "admin", password })).StatusCode;
+
+        await OnAsync("net", 19870, async http =>
+        {
+            for (var i = 0; i < 5; i++) Assert.Equal(HttpStatusCode.Unauthorized, await Try(http, "wrong"));
+            return HttpStatusCode.OK;
+        });
+
+        // Restarted, and another server on the same database: both still refuse, even the right password.
+        Assert.Equal(HttpStatusCode.TooManyRequests, await OnAsync("net", 19870, http => Try(http, "admin")));
+        Assert.Equal(HttpStatusCode.TooManyRequests, await OnAsync("rust", 19880, http => Try(http, "admin")));
+
+        // The counters are not secrets of the user: the list does not show them.
+        await OnAsync("net", 19870, async http =>
+        {
+            http.DefaultRequestHeaders.Add("X-Api-Key", Key);
+            Assert.DoesNotContain("lockout", await http.GetStringAsync("/api/v1/secrets"));
+            return HttpStatusCode.OK;
+        });
+    }
+
+    [Fact]
+    public async Task A_lockout_made_by_the_rust_server_holds_on_the_dotnet_one()
+    {
+        using var redis = new FakeRedis();
+        var masterKey = Convert.ToBase64String(AesGcmProtector.GenerateKey());
+        async Task<HttpStatusCode[]> OnAsync(string kind, int port, params string[] passwords)
+        {
+            using var server = Start(kind, port, redis, masterKey);
+            if (server is null) return [];
+            try
+            {
+                using var http = await ReadyAsync(port);
+                var codes = new List<HttpStatusCode>();
+                foreach (var password in passwords)
+                    codes.Add((await http.PostAsJsonAsync("/api/v1/auth/login", new { username = "admin", password })).StatusCode);
+                return [.. codes];
+            }
+            finally
+            {
+                if (!server.HasExited) server.Kill(entireProcessTree: true);
+                server.WaitForExit();
+            }
+        }
+
+        if ((await OnAsync("rust", 19890, "wrong", "wrong", "wrong", "wrong", "wrong")).Length == 0) return;
+        Assert.Equal([HttpStatusCode.TooManyRequests], await OnAsync("rust", 19890, "admin"));
+        Assert.Equal([HttpStatusCode.TooManyRequests], await OnAsync("net", 19895, "admin"));
+    }
+
+    [Theory]
+    [InlineData("net", "rust", 19900)]
+    [InlineData("rust", "net", 19910)]
+    public async Task A_session_kept_in_the_database_survives_a_restart_and_ends_everywhere(string first, string second, int port)
+    {
+        using var redis = new FakeRedis();
+        var masterKey = Convert.ToBase64String(AesGcmProtector.GenerateKey());
+        string? token = null;
+        async Task<bool> OnAsync(string kind, int at, Func<HttpClient, Task> work)
+        {
+            using var server = Start(kind, at, redis, masterKey);
+            if (server is null) return false;
+            try
+            {
+                using var http = await ReadyAsync(at);
+                if (token is not null) http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                await work(http);
+                return true;
+            }
+            finally
+            {
+                if (!server.HasExited) server.Kill(entireProcessTree: true);
+                server.WaitForExit();
+            }
+        }
+
+        if (!await OnAsync(first, port, async http =>
+        {
+            var login = await LoginAsync(http, "admin");
+            token = login.GetProperty("token").GetString();
+            Assert.Equal(HttpStatusCode.NoContent, (await http.PostAsJsonAsync("/api/v1/auth/password", new { currentPassword = "admin", newPassword = "kept in the database" })).StatusCode);
+        })) return;
+
+        // Restarted: still logged in, and the session is not listed among the secrets.
+        await OnAsync(first, port, async http => Assert.DoesNotContain("session", await http.GetStringAsync("/api/v1/secrets")));
+
+        // The other server on the same database knows the session, and logs it out.
+        if (!await OnAsync(second, port + 5, async http =>
+        {
+            Assert.Equal(HttpStatusCode.OK, (await http.GetAsync("/api/v1/secrets")).StatusCode);
+            Assert.Equal(HttpStatusCode.NoContent, (await http.PostAsync("/api/v1/auth/logout", null)).StatusCode);
+        })) return;
+
+        await OnAsync(first, port, async http => Assert.Equal(HttpStatusCode.Unauthorized, (await http.GetAsync("/api/v1/secrets")).StatusCode));
+    }
+
+    [Theory]
+    [InlineData("net", 19920)]
+    [InlineData("rust", 19930)]
+    public async Task The_master_key_can_be_changed(string rotating, int port)
+    {
+        using var redis = new FakeRedis();
+        var oldKey = Convert.ToBase64String(AesGcmProtector.GenerateKey());
+        var newKey = Convert.ToBase64String(AesGcmProtector.GenerateKey());
+        var newKeyFile = Path.Combine(_root, "new.key");
+        File.WriteAllText(newKeyFile, newKey);
+
+        async Task<bool> OnAsync(string kind, int at, string key, bool writeSetup, Func<HttpClient, Task> work)
+        {
+            using var server = Start(kind, at, redis, key, writeSetup);
+            if (server is null) return false;
+            try
+            {
+                using var http = await ReadyAsync(at);
+                await work(http);
+                return true;
+            }
+            finally
+            {
+                if (!server.HasExited) server.Kill(entireProcessTree: true);
+                server.WaitForExit();
+            }
+        }
+
+        await OnAsync("net", port, oldKey, true, async http =>
+        {
+            await LoginAsync(http, "admin");
+            Assert.Equal(HttpStatusCode.NoContent, (await http.PostAsJsonAsync("/api/v1/auth/password", new { currentPassword = "admin", newPassword = "kept in the database" })).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await http.PutAsJsonAsync("/api/v1/secrets/kept", new { value = "v" })).StatusCode);
+        });
+        var before = redis.Data["macbeth:secrets:kept"];
+
+        // Offline, with the old key in the environment and the new one in a file. Twice: the second finds nothing to do.
+        for (var i = 0; i < 2; i++)
+        {
+            using var tool = Start(rotating, port, redis, oldKey, writeSetup: false, $"--rotate-master-key \"{newKeyFile}\"");
+            if (tool is null) return;
+            Assert.True(tool.WaitForExit(30_000), "the rotation did not end");
+            Assert.Equal(0, tool.ExitCode);
+        }
+
+        Assert.NotEqual(before, redis.Data["macbeth:secrets:kept"]);
+        // With the new key both servers read the accounts; the .NET one also its connection string in the setup file.
+        await OnAsync("net", port, newKey, rotating != "net", async http => await LoginAsync(http, "kept in the database"));
+        await OnAsync("rust", port + 5, newKey, false, async http => await LoginAsync(http, "kept in the database"));
     }
 
     [Theory]

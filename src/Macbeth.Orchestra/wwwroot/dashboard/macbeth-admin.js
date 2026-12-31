@@ -104,6 +104,12 @@
   const sum = (sample, field) => Object.values(sample.queues).reduce((a, q) => a + q[field], 0);
   const namesOf = (list, map) => [...new Set(list.flatMap((s) => Object.keys(s[map])))].sort();
 
+  const reload = guard(async () => {
+    await load();
+    if (update) update();
+    status("Updated at " + new Date().toLocaleTimeString("en-GB"));
+  });
+
   // ---- widgets of the dashboard library ----
 
   // A widget that mounts itself the first time it is given data (the page is in place by then, so it knows its width),
@@ -111,6 +117,8 @@
   function widget(style, title, width, emptyText) {
     const node = el("section");
     let mounted = null, shown = "";
+    // The button of the library only draws again what it has: here it also asks the server.
+    node.addEventListener("click", (event) => { if (event.target.closest(".dbm-refresh")) reload(); });
     return {
       node,
       set(data) {

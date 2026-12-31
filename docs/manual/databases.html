@@ -3,11 +3,11 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Databases - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
 <body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
 <h1>Databases: PostgreSQL or Redis, as you choose</h1>
-<p>Messages are kept by MACBETH's own logs. A database is only for what surrounds them: accounts, secrets and the state of tenants (presence, deduplication, rate limits, device shadows). Both servers offer the same choice.</p>
+<p>Messages are kept by MACBETH's own logs. A database is only for what surrounds them: accounts, secrets and the state of tenants (presence, deduplication, rate limits, device shadows, <a href="locks.html">locks</a>). Both servers offer the same choice.</p>
 <table>
 <tr><th>Choice</th><th>Accounts and secrets</th><th>State of tenants</th></tr>
 <tr><td>memory (development)</td><td>lost on restart</td><td>per node, lost on restart</td></tr>
-<tr><td>PostgreSQL</td><td>table <code>macbeth_secrets</code></td><td>tables <code>macbeth_state</code>, <code>macbeth_shadows</code></td></tr>
+<tr><td>PostgreSQL</td><td>table <code>macbeth_secrets</code></td><td>tables <code>macbeth_state</code>, <code>macbeth_shadows</code>, <code>macbeth_locks</code></td></tr>
 <tr><td>Redis</td><td>keys <code>macbeth:secrets:*</code></td><td>keys <code>macbeth:{tenant}:*</code></td></tr>
 </table>
 <p>The .NET and Rust servers use the same tables, keys and encryption: with the same master key they can share one database.</p>

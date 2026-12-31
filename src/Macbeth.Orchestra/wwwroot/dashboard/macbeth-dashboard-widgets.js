@@ -774,7 +774,8 @@
     this.titleEl = el('h3', 'dbm-title', this.config.title || '');
     var btn = el('button', 'dbm-refresh', '\u21bb');
     btn.type = 'button';
-    btn.title = 'Aggiorna';
+    btn.title = (root.document && root.document.documentElement.lang === 'en') ? 'Refresh' : 'Aggiorna';
+    btn.setAttribute('aria-label', btn.title);
     btn.addEventListener('click', function () { self.refresh(); });
     head.appendChild(this.titleEl);
     head.appendChild(btn);

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MQTT 5 - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>MQTT 5</h1>
+<p>Both servers speak MQTT 5 and MQTT 3.1.1 on the same port; the client chooses with its CONNECT. A 3.1.1 client sees no change, and receives what an MQTT 5 client publishes (without the properties). From version 0.2.1; shared subscriptions, subscription identifiers, server topic aliases and SCRAM are in the sources, not yet in the published packages.</p>
+<h2>What works, on both servers</h2>
+<ul>
+<li><b>Reason codes</b> in CONNACK, PUBACK and PUBREC (<code>0x87</code> not authorized), SUBACK, UNSUBACK and in the DISCONNECT the server sends (session taken over, keep alive timeout, protocol error, packet too large, topic alias invalid).</li>
+<li><b>Message properties</b>: content type, response topic, correlation data, user properties and payload format reach live, retained and offline subscribers, survive a restart and cross a cluster (also one that mixes .NET and Rust nodes).</li>
+<li><b>Message expiry</b>: an expired message is not delivered; one that is delivered carries the time it has left.</li>
+<li><b>Session expiry interval</b> and clean start. <code>0</code> ends the session with the connection. The server option (<code>Macbeth:Mqtt:SessionExpiryHours</code>, <code>--mqtt-session-expiry-hours</code>) is an upper limit.</li>
+<li><b>Will delay</b>: the will waits, and a client that comes back in time cancels it. DISCONNECT with reason <code>0x04</code> publishes the will.</li>
+<li><b>Subscription options</b>: no local, retain as published, retain handling.</li>
+<li><b>Flow control</b>: the client's receive maximum and maximum packet size are respected (a message too large for a client is not sent to it).</li>
+<li><b>Topic aliases</b> both ways: from the client (up to 16) and, when the client announces a topic alias maximum, from the server (the first topics sent take the aliases).</li>
+<li><b>Shared subscriptions</b>, <code>$share/group/filter</code>, also for 3.1.1 clients: each matching message goes to one member of the group, in turns, connected members first; a group whose members are all away keeps it for one of their sessions. No retained messages are sent to them.</li>
+<li><b>Subscription identifiers</b>: a delivery names all the subscriptions it matched; they are kept with the session.</li>
+<li><b>Request/response information</b>: a client that asks is given <code>reply/&lt;client id&gt;/</code> as the prefix for its reply topics.</li>
+<li><b>Enhanced authentication</b> with <code>SCRAM-SHA-256</code>, also again on an open connection (see below).</li>
+<li><b>Retained messages</b> are delivered at the QoS of the subscription or of the publish, the lower one.</li>
+<li><b>Assigned client id</b> for a client that sends none.</li>
+</ul>
+<h2>Example (.NET, with the MQTTnet client)</h2>
+<pre><code>var client = new MqttClientFactory().CreateMqttClient();
+await client.ConnectAsync(new MqttClientOptionsBuilder()
+    .WithTcpServer("localhost", 1883).WithProtocolVersion(MqttProtocolVersion.V500)
+    .WithSessionExpiryInterval(3600).Build());
+await client.PublishAsync(new MqttApplicationMessageBuilder()
+    .WithTopic("orders/new").WithPayload("{}").WithContentType("application/json")
+    .WithResponseTopic("orders/replies").WithMessageExpiryInterval(60).Build());</code></pre>
+<p>The small client of MACBETH (<code>Macbeth.Protocol.Mqtt.MqttClient</code>, used by the SDK) speaks 3.1.1 only.</p>
+<h2>SCRAM-SHA-256</h2>
+<p>With SCRAM the password never crosses the network, and the server also proves that it knows the user. It needs a verifier in place of the usual hash. Such a user can still log in with user name and password. Make the line of a users file with the Rust server, the password on standard input:</p>
+<pre><code>echo "the password" | macbeth-server --hash-password --scram
+# prints scram-sha-256$210000$...   put it after "name:" in the users file</code></pre>
+<p>On .NET: <code>PasswordHasher.HashScram(password)</code>. A stolen verifier cannot be used to log in (it can be attacked offline, like any password hash).</p>
+<h2>Not supported</h2>
+<ul>
+<li>Server redirection, and other enhanced authentication methods (refused with <code>0x8C</code>).</li>
+</ul>
+<h2>Limits</h2>
+<ul>
+<li>Properties are kept with retained messages, sessions and cluster entries, not in the message log: reading a stream or a queue gives topic, payload and key only.</li>
+<li>In a cluster a shared subscription is shared among the members connected to the same node: connect a group to one node, or every node delivers to one member of its own.</li>
+<li>All nodes of a cluster need the same version.</li>
+</ul>
+<p>The largest packet the server takes is 1 MiB on both, and both accept 100 unfinished QoS 2 publishes from a client.</p>
+<h2>Tested</h2>
+<p><code>Mqtt5Tests</code> runs the same cases against both servers with a third-party client (MQTTnet 5); <code>MqttScramTests</code> checks SCRAM with a client written from RFC 5802, and <code>MixedClusterTests</code> sends properties across a mixed cluster. Other client libraries and the official conformance suites have not been run.</p>
+</main></body>
+</html>

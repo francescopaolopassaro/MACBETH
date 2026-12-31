@@ -61,9 +61,27 @@ internal sealed class MaintenanceService(MacbethBroker broker, IConfiguration co
             }
         }, stoppingToken);
 
+        var compaction = config.GetValue("Macbeth:Log:CompactionIntervalSeconds", 0) is > 0 and var every
+            ? Task.Run(async () =>
+            {
+                using var timer = new PeriodicTimer(TimeSpan.FromSeconds(every));
+                while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
+                {
+                    try
+                    {
+                        broker.CompactLog();
+                    }
+                    catch (IOException e)
+                    {
+                        Console.Error.WriteLine($"compaction: {e.Message}"); // tried again at the next interval
+                    }
+                }
+            }, stoppingToken)
+            : Task.CompletedTask;
+
         try
         {
-            await Task.WhenAll(reclaim, retention).ConfigureAwait(false);
+            await Task.WhenAll(reclaim, retention, compaction).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {

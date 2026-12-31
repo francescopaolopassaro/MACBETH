@@ -23,6 +23,10 @@ You already run PostgreSQL and do not want to add Redis.
 - Creates its tables when asked.
 - Retries once after the database closed the connections.
 
+## Also
+
+- Distributed locks with fencing tokens (`ILockStore`), in the table `macbeth_locks`.
+
 ## Example
 
 ```csharp
@@ -44,7 +48,7 @@ bool first = await state.TryMarkAsync("tenant-1", "order-123", TimeSpan.FromMinu
 
 ## Project status
 
-Version 0.2.0 is an early release. The behaviour described here is covered by the automated tests of the repository.
+Version 0.2.1 is an early release. The behaviour described here is covered by the automated tests of the repository.
 Performance has been measured only on one development machine, and Kafka and RabbitMQ have **not** been measured
 against it. Read the [roadmap](https://github.com/francescopaolopassaro/MACBETH/blob/main/docs/ROADMAP.md) before relying on MACBETH in production.
 

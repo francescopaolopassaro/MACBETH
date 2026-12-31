@@ -33,7 +33,7 @@ builder.Build().Run();</pre>
 <h2>Limits</h2>
 <ul>
 <li>Library mode is for development and tests: it stops with the AppHost, MQTT is anonymous on loopback, retention is not applied, containers cannot reach it.</li>
-<li>Docker mode builds <code>docker/Dockerfile.server</code> when run from the repository. <b>It has not been run yet.</b></li>
+<li>Docker mode builds <code>docker/Dockerfile.server</code> when run from the repository. Its test runs with <code>MACBETH_TEST_DOCKER=1</code>.</li>
 <li>Existing server: the AppHost does not check that the server answers. <code>AddMacbethClient</code> does not read the MQTT credentials: pass them to the client yourself.</li>
 <li>Neither TLS setting is passed to services yet.</li>
 </ul>

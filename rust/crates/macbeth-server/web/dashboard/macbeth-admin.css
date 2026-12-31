@@ -75,7 +75,6 @@ label input, label select { font-weight: 400; font-size: 14px; }
 .content .dbm-widget { --dbm-font: inherit; --dbm-radius: 6px; font: inherit; }
 .content .dbm-widget:not(.dbm-w-kpitile) { border-color: var(--line); }
 .content .dbm-title { font-size: 14px; }
-.content .dbm-refresh { display: none; }
 .content .dbm-w-kpitile { grid-column: span 12; }
 .content .dbm-w-kpitile > .dbm-head { display: none; }
 .content .dbm-kpi-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }

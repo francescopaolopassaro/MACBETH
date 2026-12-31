@@ -105,6 +105,7 @@ public sealed partial class MacbethBroker
         object result = operation switch
         {
             "queue.create" => ProposeQueue(a[0]!, JsonSerializer.Deserialize<List<RoutingRule>>(a[1]!), JsonSerializer.Deserialize<QueueOptions>(a[2]!)!),
+            "queue.options" => ProposeOptions(a[0]!, JsonSerializer.Deserialize<QueueOptions>(a[1]!)!),
             "queue.enqueue" => ProposeEnqueue(a[0]!, (int)Long(1), a[2]!, a[3]!, a[5]),
             "queue.dequeue" => ProposeDequeue(a[0]!, (int)Long(1), a[2] is null ? null : (long)TimeSpan.FromTicks(Long(2)).TotalMilliseconds),
             "queue.ack" => IsLineWord(a[1]!) && Propose<bool>(IsLineQueueName(a[0]!) ? "RS" : "AQ", (IsLineQueueName(a[0]!) ? "QACK " : "ack ") + $"{a[0]} {a[1]}"),
@@ -123,7 +124,7 @@ public sealed partial class MacbethBroker
             "exchange.bind" => Run("AQ", $"xbind {a[0]} {a[1]} {B64(a[2]!)}"),
             "exchange.unbind" => Run("AQ", $"xunbind {a[0]} {a[1]} {B64(a[2]!)}"),
             "exchange.publish" => ProposeExchangePublish(a[0]!, a[1]!, a[2]!, a[3], a.Length > 4 ? (int)Long(4) : 0),
-            "retain" => Run("AQ", $"retain {a[2]} {B64(a[0]!)} {Optional(a[3])} {a[1]}"),
+            "retain" => Run("AQ", $"retain {a[2]} {B64(a[0]!)} {Optional(a[3])} {a[1]}" + (a.Length > 5 ? " " + a[5] : "")),
             "stream.create" => ProposeStream(a[0]!, JsonSerializer.Deserialize<List<RoutingRule>>(a[1]!) ?? []),
             "stream.commit" => Run("AQ", $"commit {a[0]} {a[1]} {a[2]}"),
             "acl.add" => Run("AQ", $"acl + {B64(a[0]!)} {a[1]} {B64(a[2]!)} {a[3]}") is not null,
@@ -154,11 +155,27 @@ public sealed partial class MacbethBroker
         if (GetQueue(name) is { } existing) return existing;
         if (!IsLineWord(name)) throw new ArgumentException("In a cluster that mixes .NET and Rust nodes a queue name has no spaces.", nameof(name));
         var ttl = options.MessageTtl is { } t ? ((long)t.TotalMilliseconds).ToString(CultureInfo.InvariantCulture) : "-";
-        var length = options.MaxLength?.ToString(CultureInfo.InvariantCulture) ?? "-";
+        var length = (options.RejectWhenFull ? "!" : "") + (options.MaxLength?.ToString(CultureInfo.InvariantCulture) ?? "-");
         var bound = string.Concat(Bindings(rules).Select(b => $" {b.Exchange}:{b.Kind}:{B64(b.Pattern)}"));
         // One command: the queue is never there without its bindings.
         return Propose<QueueLeaseEngine>("AQ", string.Create(CultureInfo.InvariantCulture,
             $"queue {name} {ttl} {length} {options.MaxDeliveries} {(long)options.DefaultLeaseDuration.TotalMilliseconds} {Optional(options.DeadLetterTopic)} {Optional(options.ClientData)}{bound}"));
+    }
+
+    private bool ProposeOptions(string name, QueueOptions options)
+    {
+        if (GetQueue(name) is null) return false;
+        if (!IsLineQueueName(name) || (options.DeadLetterTopic is { } dead && !IsLineWord(dead)))
+        {
+            throw new ArgumentException("In a cluster that mixes .NET and Rust nodes these names have no spaces.");
+        }
+
+        var words = string.Create(CultureInfo.InvariantCulture, $"QSET {name} {options.MaxDeliveries} {(long)options.DefaultLeaseDuration.TotalMilliseconds}");
+        if (options.DeadLetterTopic is not null) words += " " + options.DeadLetterTopic;
+        if (options.MessageTtl is { } ttl) words += string.Create(CultureInfo.InvariantCulture, $" ttl={(long)ttl.TotalMilliseconds}");
+        if (options.MaxLength is { } max) words += string.Create(CultureInfo.InvariantCulture, $" max={max}");
+        if (options.RejectWhenFull) words += " overflow=reject";
+        return Propose<bool>("RS", words);
     }
 
     private object ProposeEnqueue(string queue, int priority, string topic, string payload, string? key) =>
@@ -280,16 +297,18 @@ public sealed partial class MacbethBroker
                 return delivered;
             }
 
-            case "QCREATE":
+            case "QCREATE" or "QSET":
             {
                 var tail = Fields(3);
                 string? deadLetter = null;
                 long? ttl = null;
                 int? length = null;
+                var reject = false;
                 foreach (var field in tail.Skip(1))
                 {
                     if (field.StartsWith("ttl=", StringComparison.Ordinal)) ttl = long.TryParse(field.AsSpan(4), NumberStyles.None, CultureInfo.InvariantCulture, out var t) && t > 0 ? t : throw Refused();
                     else if (field.StartsWith("max=", StringComparison.Ordinal)) length = int.TryParse(field.AsSpan(4), NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n > 0 ? n : throw Refused();
+                    else if (field is "overflow=reject" or "overflow=drop") reject = field == "overflow=reject";
                     else deadLetter = deadLetter is null && TopicMatcher.IsValidTopicName(field) ? field : throw Refused();
                 }
 
@@ -299,7 +318,16 @@ public sealed partial class MacbethBroker
                     throw Refused();
                 }
 
-                return CreateHere(Part(1), deliveries, lease, ttl, length, deadLetter, null);
+                if (reject && length is null) throw Refused();
+                var limit = (reject ? "!" : "") + (length?.ToString(CultureInfo.InvariantCulture) ?? "-");
+                if (command == "QCREATE") return CreateHere(Part(1), deliveries, lease, ttl, limit, deadLetter, null);
+                return Change(Part(1), q =>
+                {
+                    (q.MaxDeliveries, q.LeaseMs, q.TtlMs, q.DeadLetterTopic) = (deliveries, lease, ttl, deadLetter);
+                    q.SetLength(limit);
+                    q.Shorten();
+                    return true;
+                });
             }
 
             case "QPUB":
@@ -307,6 +335,7 @@ public sealed partial class MacbethBroker
                 var fields = Fields(3);
                 var priority = 0;
                 if (fields.Length == 0 || !TopicMatcher.IsValidTopicName(Part(2)) || (fields.Length > 1 && (!int.TryParse(fields[1], out priority) || priority is < 0 or > 9))) throw Refused();
+                RefuseIfFull(Part(1));
                 return EnqueueHere(Part(1), Part(2), Bytes(fields[0]), priority) is { } offset ? (long)offset : throw new KeyNotFoundException($"Queue '{Part(1)}' does not exist.");
             }
 
@@ -351,12 +380,12 @@ public sealed partial class MacbethBroker
         {
             case ["create", var name, var ttl, var length, var deliveries, var settings]:
                 return CreateHere(name, int.Parse(deliveries, CultureInfo.InvariantCulture), 30_000,
-                    long.TryParse(ttl, out var t) ? t : null, int.TryParse(length, out var n) ? n : null, null, Utf8(settings));
+                    long.TryParse(ttl, out var t) ? t : null, length, null, Utf8(settings));
             case ["queue", var name, var ttl, var length, var deliveries, var lease, var deadLetter, var settings, .. var bound]:
             {
                 var existing = _queues.ContainsKey(name);
                 var queue = CreateHere(name, int.Parse(deliveries, CultureInfo.InvariantCulture), long.Parse(lease, CultureInfo.InvariantCulture),
-                    long.TryParse(ttl, out var ms) ? ms : null, int.TryParse(length, out var max) ? max : null,
+                    long.TryParse(ttl, out var ms) ? ms : null, length,
                     deadLetter == "-" ? null : Utf8(deadLetter), settings == "-" ? null : Utf8(settings));
                 foreach (var binding in existing && PortableRules(name).Count > 0 ? [] : bound)
                 {
@@ -369,6 +398,7 @@ public sealed partial class MacbethBroker
             }
 
             case ["put", var name, var priority, var topic, var key, var payload]:
+                RefuseIfFull(name);
                 return EnqueueHere(name, Utf8(topic), Bytes(payload), int.Parse(priority, CultureInfo.InvariantCulture), key == "-" ? null : Utf8(key)) is { } put
                     ? (long)put : throw new KeyNotFoundException($"Queue '{name}' does not exist.");
             case ["route", var exchange, var routingKey, var priority, var key, var payload]:
@@ -417,12 +447,17 @@ public sealed partial class MacbethBroker
                 return BindHere(exchange, destination, Utf8(pattern));
             case ["xunbind", var exchange, var destination, var pattern]:
                 return Exchanges.Unbind(exchange, destination, Utf8(pattern), _log.NextOffset);
-            case ["retain", var at, var topic, var key, var payload]:
+            case ["retain", var at, var topic, var key, var payload, .. var more] when more.Length <= 1:
             {
-                Retained(new MessageEnvelope(Utf8(topic), Bytes(payload), long.Parse(at, CultureInfo.InvariantCulture), key == "-" ? null : Utf8(key)));
+                Retained(new MessageEnvelope(Utf8(topic), Bytes(payload), long.Parse(at, CultureInfo.InvariantCulture), key == "-" ? null : Utf8(key))
+                {
+                    Properties = more.Length == 1 ? Bytes(more[0]) : default(ReadOnlyMemory<byte>),
+                });
                 return true;
             }
 
+            case ["lock" or "unlock", ..]:
+                return ApplyLock(w);
             case ["commit", var stream, var group, var next]:
                 StreamHere(stream).Store(group, long.Parse(next, CultureInfo.InvariantCulture));
                 return true;
@@ -457,13 +492,19 @@ public sealed partial class MacbethBroker
         return true;
     }
 
-    private QueueLeaseEngine CreateHere(string name, int deliveries, long leaseMs, long? ttl, int? length, string? deadLetterTopic, string? clientData)
+    private QueueLeaseEngine CreateHere(string name, int deliveries, long leaseMs, long? ttl, string length, string? deadLetterTopic, string? clientData)
     {
         if (_queues.TryGetValue(name, out var existing)) return existing;
         RefuseCaseCollision(_queues.Keys, name);
-        var core = new PortableQueue(deliveries, leaseMs) { TtlMs = ttl, MaxLength = length, DeadLetterTopic = deadLetterTopic, ClientData = clientData };
+        var core = new PortableQueue(deliveries, leaseMs) { TtlMs = ttl, DeadLetterTopic = deadLetterTopic, ClientData = clientData };
+        core.SetLength(length);
         _portable[name] = core;
         return _queues[name] = new QueueLeaseEngine(name, core, this);
+    }
+
+    private void RefuseIfFull(string name)
+    {
+        if (_portable.TryGetValue(name, out var queue) && queue.IsFull) throw new QueueFullException(name);
     }
 
     private ulong? EnqueueHere(string name, string topic, byte[] payload, int priority, string? key = null)
@@ -589,7 +630,7 @@ public sealed partial class MacbethBroker
         foreach (var message in _retained.Messages.OrderBy(m => m.Topic, StringComparer.Ordinal))
         {
             lines.Add(string.Create(CultureInfo.InvariantCulture,
-                $"RM {message.TimestampMs} {B64(message.Topic)} {(message.Key is null ? "-" : B64(message.Key))} {Convert.ToBase64String(message.Payload.Span)}"));
+                $"RM {message.TimestampMs} {B64(message.Topic)} {(message.Key is null ? "-" : B64(message.Key))} {Convert.ToBase64String(message.Payload.Span)}{(message.Properties.IsEmpty ? "" : " " + Convert.ToBase64String(message.Properties.Span))}"));
         }
     }
 
@@ -625,8 +666,11 @@ public sealed partial class MacbethBroker
             case "ST":
                 PutStream(f[1], f[2..]);
                 break;
+            case "KL" or "KH":
+                ImportLock(f);
+                break;
             case "RM":
-                ApplyShared(["retain", f[1], f[2], f[3], f[4]]);
+                ApplyShared(["retain", .. f[1..]]);
                 break;
             case "RG":
                 var (stream, group) = f[1].Split('~') is ["s", var s, var g] ? (s, g) : (LineGroups, f[1]);

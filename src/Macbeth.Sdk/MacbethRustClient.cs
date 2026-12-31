@@ -96,6 +96,38 @@ public sealed class MacbethRustClient : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Takes a distributed lock, or renews it when <paramref name="owner"/> has it. Returns the fencing token, or null
+    /// when another has it after <paramref name="wait"/> (at most one minute, during which this connection is busy).
+    /// Names have no spaces.
+    /// </summary>
+    public async Task<long?> TryLockAsync(string tenant, string name, string owner, TimeSpan ttl, TimeSpan wait = default, CancellationToken ct = default)
+    {
+        var reply = await SendAsync($"LOCK {Word(tenant)} {Word(name)} {Word(owner)} {(long)ttl.TotalMilliseconds} {(long)wait.TotalMilliseconds}", ct);
+        if (reply == "BUSY") return null;
+        return reply.StartsWith("OK ", StringComparison.Ordinal) ? long.Parse(reply.AsSpan(3)) : throw new InvalidOperationException($"Lock refused: {reply}");
+    }
+
+    /// <summary>False when <paramref name="owner"/> does not hold the lock.</summary>
+    public async Task<bool> UnlockAsync(string tenant, string name, string owner, CancellationToken ct = default)
+    {
+        var reply = await SendAsync($"UNLOCK {Word(tenant)} {Word(name)} {Word(owner)}", ct);
+        return reply == "OK" || (reply == "ERR not held" ? false : throw new InvalidOperationException($"Unlock refused: {reply}"));
+    }
+
+    /// <summary>
+    /// A lock that is renewed until it is disposed. Null when another has it after <paramref name="wait"/>.
+    /// Watch <see cref="MacbethLock.Lost"/>, and hand <see cref="MacbethLock.Token"/> to what the lock protects.
+    /// </summary>
+    public async Task<MacbethLock?> AcquireLockAsync(string tenant, string name, TimeSpan ttl, TimeSpan wait = default, CancellationToken ct = default)
+    {
+        var owner = Guid.NewGuid().ToString("N");
+        return await TryLockAsync(tenant, name, owner, ttl, wait, ct) is { } token ? new MacbethLock(this, tenant, name, owner, ttl, token) : null;
+    }
+
+    private static string Word(string text) =>
+        string.IsNullOrEmpty(text) || text.Any(char.IsWhiteSpace) ? throw new ArgumentException("A lock name, tenant or owner is one word.") : text;
+
     /// <summary>Creates a partitioned topic, or checks that it exists with the same partition count.</summary>
     /// <summary>Adds partitions, up to <paramref name="partitions"/> in all. Group members must join again.</summary>
     public async Task AddPartitionsAsync(string topic, int partitions, CancellationToken ct = default) =>
@@ -295,6 +327,34 @@ public sealed class MacbethRustClient : IAsyncDisposable
         };
     }
 
+    /// <summary>As <see cref="CreateQueueAsync(string, int, long, CancellationToken)"/>, with every option.</summary>
+    public async Task<bool> CreateQueueAsync(string queue, RustQueueOptions options, CancellationToken ct = default)
+    {
+        var reply = await SendAsync(QueueCommand("QCREATE", queue, options), ct);
+        return reply switch
+        {
+            "OK created" => true,
+            "OK exists" => false,
+            _ => throw new InvalidOperationException($"CreateQueue failed: {reply}"),
+        };
+    }
+
+    /// <summary>Replaces the options of a queue; its messages stay. False when there is no such queue.</summary>
+    public async Task<bool> SetQueueOptionsAsync(string queue, RustQueueOptions options, CancellationToken ct = default)
+    {
+        var reply = await SendAsync(QueueCommand("QSET", queue, options), ct);
+        return reply == "OK" || (reply == "ERR no such queue" ? false : throw new InvalidOperationException($"SetQueueOptions failed: {reply}"));
+    }
+
+    private static string QueueCommand(string command, string queue, RustQueueOptions o)
+    {
+        var line = $"{command} {queue} {o.MaxDeliveries} {o.LeaseMs}";
+        if (o.DeadLetterTopic is not null) line += $" {Word(o.DeadLetterTopic)}";
+        if (o.TtlMs is { } ttl) line += $" ttl={ttl}";
+        if (o.MaxLength is { } max) line += $" max={max}";
+        return o.RejectWhenFull ? line + " overflow=reject" : line;
+    }
+
     /// <summary>Adds a message to a queue. Returns the queue's own offset for the message.</summary>
     public async Task<long> QueueEnqueueAsync(string queue, string topic, byte[] payload, CancellationToken ct = default)
     {
@@ -454,3 +514,7 @@ public sealed class RustTransaction
             ? value
             : throw new ArgumentException("Names must not be empty or contain spaces.", nameof(value));
 }
+
+/// <summary>The options of a queue, for either server. <c>RejectWhenFull</c> needs a <c>MaxLength</c>.</summary>
+public sealed record RustQueueOptions(
+    int MaxDeliveries = 5, long LeaseMs = 30000, int? MaxLength = null, bool RejectWhenFull = false, long? TtlMs = null, string? DeadLetterTopic = null);

@@ -17,7 +17,7 @@ public sealed record PublishRequest(string Topic, string? Payload, string? Key, 
 
 public sealed record CreateStreamRequest(string Name, List<RoutingRule>? Rules);
 
-public sealed record CreateQueueRequest(string Name, List<RoutingRule>? Rules, int? MaxDeliveries, int? LeaseSeconds, int? MessageTtlSeconds = null, int? MaxLength = null);
+public sealed record CreateQueueRequest(string Name, List<RoutingRule>? Rules, int? MaxDeliveries, int? LeaseSeconds, int? MessageTtlSeconds = null, int? MaxLength = null, string? Overflow = null);
 
 public sealed record CommitRequest(string Group, long NextOffset);
 
@@ -122,15 +122,15 @@ public static class MacbethOrchestraEndpoints
         // ---- queues ----
         api.MapPost("/queues", ([FromServices] MacbethBroker broker, CreateQueueRequest request) => Safe(() =>
         {
-            var options = new QueueOptions
-            {
-                MaxDeliveries = request.MaxDeliveries ?? 5,
-                DefaultLeaseDuration = TimeSpan.FromSeconds(request.LeaseSeconds ?? 30),
-                MessageTtl = request.MessageTtlSeconds is > 0 and var ttl ? TimeSpan.FromSeconds(ttl) : null,
-                MaxLength = request.MaxLength,
-            };
-            broker.CreateQueue(request.Name, request.Rules, options);
+            broker.CreateQueue(request.Name, request.Rules, OptionsOf(request));
             return Results.Created($"{prefix}/queues/{request.Name}", new { request.Name });
+        }));
+
+        // Replaces the options of a queue (not its rules): what is left out goes back to its default.
+        api.MapPut("/queues/{name}", ([FromServices] MacbethBroker broker, string name, CreateQueueRequest request) => Safe(() =>
+        {
+            var options = OptionsOf(request) with { DeadLetterTopic = broker.GetQueue(name)?.Options.DeadLetterTopic };
+            return broker.SetQueueOptions(name, options) ? Results.Ok(new { name }) : Results.NotFound(new { error = "no such queue" });
         }));
 
         api.MapGet("/queues", ([FromServices] MacbethBroker broker) => Safe(() => Results.Ok(broker.ListQueues())));
@@ -221,6 +221,20 @@ public static class MacbethOrchestraEndpoints
             });
         }
     }
+
+    private static QueueOptions OptionsOf(CreateQueueRequest request) => new()
+    {
+        MaxDeliveries = request.MaxDeliveries ?? 5,
+        DefaultLeaseDuration = TimeSpan.FromSeconds(request.LeaseSeconds ?? 30),
+        MessageTtl = request.MessageTtlSeconds is > 0 and var ttl ? TimeSpan.FromSeconds(ttl) : null,
+        MaxLength = request.MaxLength,
+        RejectWhenFull = request.Overflow switch
+        {
+            null or "drop" => false,
+            "reject" => true,
+            _ => throw new ArgumentException("overflow is drop or reject."),
+        },
+    };
 
     internal static IResult Safe(Func<IResult> action)
     {

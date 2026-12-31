@@ -309,14 +309,14 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "macbeth-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "macbeth-client",
 ]
 
 [[package]]
 name = "macbeth-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "macbeth-core",
  "rustls",
@@ -324,18 +324,18 @@ dependencies = [
 
 [[package]]
 name = "macbeth-core"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "macbeth-log"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "macbeth-core",
 ]
 
 [[package]]
 name = "macbeth-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "macbeth-client",
  "macbeth-core",

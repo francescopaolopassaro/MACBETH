@@ -30,6 +30,12 @@ public sealed record BrokerOptions
     public bool Replicated { get; init; }
 
     /// <summary>
+    /// True (the default): <see cref="MacbethBroker.ApplyRetention"/> also compacts the main log by key. False when
+    /// compaction has its own schedule, or none: <see cref="MacbethBroker.CompactLog"/> does it.
+    /// </summary>
+    public bool CompactWithRetention { get; init; } = true;
+
+    /// <summary>
     /// The cluster mixes .NET and Rust nodes (or will): queues, exchanges and streams then follow the rules of the
     /// Rust server. Set it on every .NET node, from the first start of the cluster.
     /// </summary>
@@ -327,7 +333,7 @@ public sealed partial class MacbethBroker : IDisposable
         if (cluster is not null)
         {
             // Not in a mixed cluster without Portable: there is no command both implementations would take.
-            if (retain && !cluster.IsMixed) Replicate<object>("retain", Arguments(envelope));
+            if (retain && !cluster.IsMixed) Replicate<object>("retain", envelope.Properties.IsEmpty ? Arguments(envelope) : [.. Arguments(envelope), Convert.ToBase64String(envelope.Properties.Span)]);
             return offset;
         }
 
@@ -517,6 +523,29 @@ public sealed partial class MacbethBroker : IDisposable
             _queues[name] = queue;
             SaveDefinitions();
             return queue;
+        }
+    }
+
+    /// <summary>
+    /// Replaces the options of a queue; its messages stay. A shorter limit that drops applies at once. What the
+    /// declaration of a client left with the queue is kept. False when there is no such queue.
+    /// </summary>
+    public bool SetQueueOptions(string name, QueueOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        QueueLeaseEngine.Validate(options);
+        if (Replicator is not null)
+        {
+            return Replicate<bool>("queue.options", name, Json(options));
+        }
+
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            if (!_queues.TryGetValue(name, out var queue)) return false;
+            queue.ChangeOptions(options with { ClientData = queue.Options.ClientData, FromNow = queue.Options.FromNow });
+            SaveDefinitions();
+            return true;
         }
     }
 

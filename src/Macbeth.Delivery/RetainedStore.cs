@@ -24,13 +24,17 @@ internal sealed class RetainedStore
         foreach (var line in text[..(text.LastIndexOf('\n') + 1)].Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             var f = line.TrimEnd('\r').Split(' ');
-            if (f.Length != 5) continue;
+            if (f.Length is not (5 or 6)) continue;
             var topic = Decode(f[0]);
             if (f[4].Length == 0) _messages.TryRemove(topic, out _);
             else
             {
                 _messages[topic] = new MessageEnvelope(topic, Convert.FromBase64String(f[4]), long.Parse(f[1], CultureInfo.InvariantCulture),
-                    f[3] == "-" ? null : Decode(f[3][1..])) { DeliveryQos = byte.Parse(f[2], CultureInfo.InvariantCulture) };
+                    f[3] == "-" ? null : Decode(f[3][1..]))
+                {
+                    DeliveryQos = byte.Parse(f[2], CultureInfo.InvariantCulture),
+                    Properties = f.Length == 6 ? Convert.FromBase64String(f[5]) : default(ReadOnlyMemory<byte>),
+                };
             }
         }
 
@@ -79,7 +83,7 @@ internal sealed class RetainedStore
     }
 
     private static string Line(MessageEnvelope m) => string.Create(CultureInfo.InvariantCulture,
-        $"{Encode(m.Topic)} {m.TimestampMs} {m.DeliveryQos} {(m.Key is null ? "-" : "=" + Encode(m.Key))} {Convert.ToBase64String(m.Payload.Span)}\n");
+        $"{Encode(m.Topic)} {m.TimestampMs} {m.DeliveryQos} {(m.Key is null ? "-" : "=" + Encode(m.Key))} {Convert.ToBase64String(m.Payload.Span)}{(m.Properties.IsEmpty ? "" : " " + Convert.ToBase64String(m.Properties.Span))}\n");
 
     private static string Encode(string text) => Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
 

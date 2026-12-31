@@ -333,6 +333,41 @@ fn tenant_state(state: &State, request: &Request, rest: &[&str]) -> Result<Reply
             let (reported, desired, version) = state.tenants.lock().unwrap().update_shadow(key, side, document).map_err(unavailable)?;
             Ok(ok(shadow(device, &reported, &desired, version)))
         }
+        ("POST", &["locks", name]) => {
+            let json = body(request)?;
+            let (tenant, owner) = (field(&json, "tenant")?, field(&json, "owner")?);
+            let ttl = integer(&json, "ttlSeconds")?.unwrap_or(30);
+            if owner.trim().is_empty() || !(1..=315_360_000).contains(&ttl) {
+                return Err(error(400, "a lock needs an owner and a ttlSeconds of 1 or more"));
+            }
+            let wait = integer(&json, "waitMs")?.unwrap_or(0);
+            if !(0..=crate::admin::MAX_LOCK_WAIT_MS as i64).contains(&(wait as i64)) {
+                return Err(error(400, "waitMs is at most 60000"));
+            }
+            let key = tenant_key(tenant, name)?;
+            let token = state.lock_within(&key, owner, ttl as u64 * 1000, wait as u64).map_err(unavailable)?;
+            Ok(match token {
+                Some(token) => ok(format!("{{\"name\":{},\"acquired\":true,\"owner\":{},\"token\":{token}}}", quote(name), quote(owner))),
+                None => status(409, format!("{{\"name\":{},\"acquired\":false}}", quote(name))),
+            })
+        }
+        ("DELETE", &["locks", name]) => {
+            let owner = request.query("owner").unwrap_or("");
+            if owner.trim().is_empty() {
+                return Err(error(400, "a lock needs an owner"));
+            }
+            let key = tenant_key(request.query("tenant").unwrap_or(""), name)?;
+            let released = state.release_lock(&key, owner).map_err(unavailable)?;
+            let body = format!("{{\"name\":{},\"released\":{released}}}", quote(name));
+            Ok(if released { ok(body) } else { status(409, body) })
+        }
+        ("GET", &["locks", name]) => {
+            let key = tenant_key(request.query("tenant").unwrap_or(""), name)?;
+            let holder = state.lock_holder(&key).map_err(unavailable)?;
+            let held = holder.is_some();
+            let token = holder.as_ref().map_or_else(|| "null".to_string(), |h| h.1.to_string());
+            Ok(ok(format!("{{\"name\":{},\"held\":{held},\"owner\":{},\"token\":{token}}}", quote(name), nullable(holder.as_ref().map(|h| h.0.as_str())))))
+        }
         _ => Err(error(404, "not found")),
     }
 }

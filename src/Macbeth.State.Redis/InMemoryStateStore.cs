@@ -7,7 +7,7 @@ namespace Macbeth.State.Redis;
 /// In-process implementation of every state service. Used by tests, local development and single-node deployments
 /// that do not need state to survive a restart.
 /// </summary>
-public sealed class InMemoryStateStore : IPresenceStore, IDeduplicationStore, IRateLimiter, IDeviceShadowStore
+public sealed class InMemoryStateStore : IPresenceStore, IDeduplicationStore, IRateLimiter, IDeviceShadowStore, ILockStore
 {
     private readonly TimeProvider _time;
     private readonly ConcurrentDictionary<string, DateTimeOffset> _presence = new(StringComparer.Ordinal);
@@ -15,6 +15,9 @@ public sealed class InMemoryStateStore : IPresenceStore, IDeduplicationStore, IR
     private readonly ConcurrentDictionary<string, (long Count, DateTimeOffset WindowEnd)> _rate = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DeviceShadow> _shadows = new(StringComparer.Ordinal);
     private readonly object _shadowGate = new();
+    private readonly Dictionary<(string Tenant, string Name), (string Owner, long Token, DateTimeOffset Until)> _locks = [];
+    // Started from the clock, so that tokens go on growing after a restart.
+    private long _token;
 
     public InMemoryStateStore(TimeProvider? time = null)
     {
@@ -112,6 +115,39 @@ public sealed class InMemoryStateStore : IPresenceStore, IDeduplicationStore, IR
                 (current?.Version ?? 0) + 1);
             _shadows[key] = updated;
             return Task.FromResult(updated);
+        }
+    }
+
+    public Task<long?> TryLockAsync(string tenantId, string name, string owner, TimeSpan ttl, CancellationToken cancellationToken = default)
+    {
+        lock (_locks)
+        {
+            var now = _time.GetUtcNow();
+            var held = _locks.TryGetValue((tenantId, name), out var current) && current.Until > now;
+            if (held && current.Owner != owner) return Task.FromResult<long?>(null);
+            var token = held ? current.Token : _token = Math.Max(_token + 1, now.ToUnixTimeMilliseconds());
+            _locks[(tenantId, name)] = (owner, token, now + ttl);
+            return Task.FromResult<long?>(token);
+        }
+    }
+
+    public Task<bool> UnlockAsync(string tenantId, string name, string owner, CancellationToken cancellationToken = default)
+    {
+        lock (_locks)
+        {
+            var mine = _locks.TryGetValue((tenantId, name), out var current) && current.Until > _time.GetUtcNow() && current.Owner == owner;
+            if (mine) _locks.Remove((tenantId, name));
+            return Task.FromResult(mine);
+        }
+    }
+
+    public Task<LockInfo?> GetLockAsync(string tenantId, string name, CancellationToken cancellationToken = default)
+    {
+        lock (_locks)
+        {
+            return Task.FromResult(_locks.TryGetValue((tenantId, name), out var current) && current.Until > _time.GetUtcNow()
+                ? new LockInfo(current.Owner, current.Token)
+                : null);
         }
     }
 

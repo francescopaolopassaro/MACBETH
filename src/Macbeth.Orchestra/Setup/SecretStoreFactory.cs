@@ -16,9 +16,9 @@ public static class SecretStoreFactory
         provider == Memory ? new InMemorySecretStore() : Create(provider, connectionString, masterKey());
 
     public static ISecretStore Create(string provider, string connectionString, AesGcmProtector protector) =>
-        new EncryptedSecretStore(CreateInner(provider, connectionString), protector);
+        new EncryptedSecretStore(Raw(provider, connectionString), protector);
 
-    private static ISecretStore CreateInner(string provider, string connectionString) => provider switch
+    internal static ISecretStore Raw(string provider, string connectionString) => provider switch
     {
         Postgres => new PostgresSecretStore(connectionString),
         Redis => new RedisSecretStore(ConnectionMultiplexer.Connect(connectionString)),

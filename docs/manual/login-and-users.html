@@ -19,9 +19,9 @@
 <li>While the password must be changed, every other API call returns <strong>423 Locked</strong>.</li>
 <li>The new password needs at least 12 characters.</li>
 <li>It cannot be <code>admin</code> or the user name.</li>
-<li>Sessions last 8 hours and are kept in memory, so a restart logs everyone out.</li>
+<li>Sessions last 8 hours. They are kept, encrypted and by the hash of the token, in the secrets database: they survive a restart, every server on that database (.NET or Rust) knows them, and a logout holds on all. Without a database they are in memory and a restart logs everyone out.</li>
 <li>Roles: <code>Admin</code> can change things; <code>Reader</code> can only read (GET).</li>
 </ul>
-<p class="note">After 5 wrong passwords for a user from one address (or 100 from one address) the server answers <code>429</code> for 15 minutes; it counts per address, so that nobody can lock you out from another machine, and each node counts on its own. Behind a proxy all clients share its address. Behind a reverse proxy on the same machine every request looks local: change the default password before putting one in front.</p>
+<p class="note">After 5 wrong passwords for a user from one address (or 100 from one address) the server answers <code>429</code> for 15 minutes; it counts per address, so that nobody can lock you out from another machine. The count is kept in the secrets database (PostgreSQL or Redis), so it holds across restarts and for every server on that database, .NET or Rust; without a database each node counts on its own. Two nodes counting the same mistake at the same instant can record one instead of two. Behind a proxy all clients share its address. Behind a reverse proxy on the same machine every request looks local: change the default password before putting one in front.</p>
 </main></body>
 </html>

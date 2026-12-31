@@ -14,7 +14,7 @@ Use for consume-transform-produce and for messages that must appear together. `b
 
 ## Cluster and failover (.NET and Rust)
 
-Raft cluster of 3 or 5 nodes: `--cluster-id/--cluster-listen/--cluster-peer` (Rust) or `Macbeth:Cluster:*` (.NET, broker with `BrokerOptions.Replicated`), mutual TLS off one machine. Replicated: messages, queues, exchanges, streams, partitioned topics, group offsets, transactions; lease tokens survive failover. Write (and dequeue) on the leader (`ERR not leader <node>`, `NotLeaderException`, HTTP 503); read anywhere; a timeout means "maybe committed". Mixed .NET/Rust clusters (from 0.2.0): `Macbeth:Cluster:Portable=true` (`BrokerOptions.Portable`) on every .NET node, and queues, exchanges, streams and AMQP replicate too; a .NET cluster that already has queues runs `POST /cluster/queues/convert` (`broker.ConvertQueues()`) once, before the first Rust node joins (no way back: back up first). Without it: messages, partitions and transactions only. Prefer a single implementation unless you need both. On loaded or slow machines raise `Macbeth:Cluster:ElectionMs` / `--cluster-election-ms`. Retained messages are replicated by both. Measured, three nodes on one machine: about 7,000-7,900 msg/s with 32 publishers, 750-850 with one. Do not rely on it for: MQTT sessions after failover, compaction by key, more speed by adding nodes. Message logs: set retention or they grow forever — days and size, segment roll by size and age (`Macbeth:Log:RetentionDays|RetentionMegabytes|SegmentMegabytes|SegmentHours`, Rust `--retention-days|--retention-megabytes|--segment-megabytes|--segment-hours`), also in a cluster. Retention removes unconsumed messages too, also from .NET queues (Rust queues are separate and untouched). A node replaced with an empty data directory gets the state from the leader (Rust: also remove `<data>.raft` and the other `<data>.*`). Snapshot every 10,000 entries: `--cluster-snapshot-entries` (Rust), `Macbeth:Cluster:SnapshotEntries` (.NET). Upgrade all nodes together. Members change online, one at a time, on the leader: start the new node with `--cluster-join` (`Macbeth:Cluster:Join=true`) and the members as peers, then `CLUSTER ADD <node> <host:port>` (Rust) or `POST /cluster/nodes` / `ClusterNode.AddNode` (.NET, admin); `CLUSTER REMOVE <node>` / `DELETE /cluster/nodes/<node>`, then stop it. Replace a dead machine under a new name. Simulation-tested, never run across real machines. Details: `docs/manual/cluster.html`.
+Raft cluster of 3 or 5 nodes: `--cluster-id/--cluster-listen/--cluster-peer` (Rust) or `Macbeth:Cluster:*` (.NET, broker with `BrokerOptions.Replicated`), mutual TLS off one machine. Replicated: messages, queues, exchanges, streams, partitioned topics, group offsets, transactions; lease tokens survive failover. Write (and dequeue) on the leader (`ERR not leader <node>`, `NotLeaderException`, HTTP 503); read anywhere; a timeout means "maybe committed". Mixed .NET/Rust clusters (from 0.2.0): `Macbeth:Cluster:Portable=true` (`BrokerOptions.Portable`) on every .NET node, and queues, exchanges, streams and AMQP replicate too; a .NET cluster that already has queues runs `POST /cluster/queues/convert` (`broker.ConvertQueues()`) once, before the first Rust node joins (no way back: back up first). Without it: messages, partitions and transactions only. Prefer a single implementation unless you need both. On loaded or slow machines raise `Macbeth:Cluster:ElectionMs` / `--cluster-election-ms`. Retained messages are replicated by both. Measured, three nodes on one machine: about 7,000-7,900 msg/s with 32 publishers, 750-850 with one. Do not rely on it for: MQTT sessions after failover, compaction by key, more speed by adding nodes. Do not mix 0.2.0 and 0.2.1 nodes. Message logs: set retention or they grow forever — days and size, segment roll by size and age (`Macbeth:Log:RetentionDays|RetentionMegabytes|SegmentMegabytes|SegmentHours`, Rust `--retention-days|--retention-megabytes|--segment-megabytes|--segment-hours`), also in a cluster. Retention removes unconsumed messages too, also from .NET queues (Rust queues are separate and untouched). A node replaced with an empty data directory gets the state from the leader (Rust: also remove `<data>.raft` and the other `<data>.*`). Snapshot every 10,000 entries: `--cluster-snapshot-entries` (Rust), `Macbeth:Cluster:SnapshotEntries` (.NET). Upgrade all nodes together. Members change online, one at a time, on the leader: start the new node with `--cluster-join` (`Macbeth:Cluster:Join=true`) and the members as peers, then `CLUSTER ADD <node> <host:port>` (Rust) or `POST /cluster/nodes` / `ClusterNode.AddNode` (.NET, admin); `CLUSTER REMOVE <node>` / `DELETE /cluster/nodes/<node>`, then stop it. Replace a dead machine under a new name. Simulation-tested, never run across real machines. Details: `docs/manual/cluster.html`.
 
 ## Throughput (measured, one development machine, durable QoS 1 MQTT, 100 bytes)
 
@@ -42,7 +42,7 @@ Use for events that must stay in order per entity (key = customer, device, order
 
 - `Library` (default): broker inside the AppHost, nothing to install; development and tests only. `MACBETH_HTTP`, `MACBETH_API_KEY`.
 - `Server`: an existing server; set `Macbeth:MqttUrl`, `HttpUrl`, `ApiKey` or `Tcp`, `Token`, `MqttUser`, `MqttPassword`. Choose this for shared and production environments.
-- `Docker`: .NET server container with generated credentials. Written but never run.
+- `Docker`: .NET server container with generated credentials. Run by a test when `MACBETH_TEST_DOCKER=1`.
 - `Rust`: local Rust process, `MACBETH_TCP`, `MACBETH_TOKEN`.
 
 ## Designing an architecture on MACBETH
@@ -58,7 +58,7 @@ Good fit today (single node or cluster):
 | Ordered events per entity, parallel workers | Partitioned topic keyed by entity, one consumer group per service |
 | Protecting a saturated target | `SpillingPublisher` / overflow queue, then drain; rate limit only per client |
 
-Choose something else (for now) when you need compaction in a replicated cluster, scaling by adding nodes, AMQP, or a managed cloud service. See `docs/ROADMAP.md`.
+Choose something else (for now) when you need compaction in a replicated cluster, scaling queues by adding nodes, or a managed cloud service. See `docs/ROADMAP.md`.
 
 Which server: both have the HTTP admin API. The .NET broker (`src/Macbeth.Server`) adds embedding in an application; the Rust `macbeth-server` is the small standalone one. Both have MQTT QoS 2, persistent sessions, transactions and cluster mode.
 
@@ -67,7 +67,8 @@ Which server: both have the HTTP admin API. The .NET broker (`src/Macbeth.Server
 | You need | Use |
 |---|---|
 | A .NET service that publishes or subscribes | `Macbeth.Sdk` (`MacbethConnection`) |
-| A device or script that speaks MQTT | Any MQTT 3.1.1 client on port 1883 |
+| A device or script that speaks MQTT | Any MQTT 5 or 3.1.1 client on port 1883 |
+| Only one worker at a time (a job, a device command) | A distributed lock, `POST /api/v1/state/locks/{name}` |
 | Live service presence and health | `Macbeth.Sdk` (automatic) and `GET /api/v1/services` |
 | Admin actions (secrets, cluster, ACL, users) | The HTTP API under `/api/v1` |
 | A Rust service | `rust/crates/macbeth-core` and `macbeth-log`, or the text protocol of `macbeth-server` |
@@ -87,7 +88,7 @@ await mb.PublishAsync("shop/orders/created", new { id = 42 });
 
 ## Connect any other client (MQTT)
 
-- Protocol: MQTT 3.1.1, port `1883` by default.
+- Protocol: MQTT 5 and 3.1.1, port `1883` by default.
 - Topics: no wildcards in publish topics. Subscriptions may use `+` and `#`.
 - Retained messages are kept for late subscribers and survive a restart (.NET and Rust); in a cluster each node keeps its own, they are not replicated.
 - One connection per client id: a new CONNECT with the same id closes the older one. Give every device its own id.
@@ -95,9 +96,25 @@ await mb.PublishAsync("shop/orders/created", new { id = 42 });
 - Use QoS 1 for events you must not lose, QoS 2 when a repeat matters. Delivery uses the lower of publish and subscription QoS.
 - With clean session off, messages wait while a client is away and unacknowledged ones are sent again (1000 per client, oldest dropped).
 
+## MQTT 5 (.NET and Rust, from 0.2.1)
+
+Choose it when a message needs metadata (content type, response topic and correlation data for request/reply, user properties such as trace ids), an expiry, a session that ends after a set time, a delayed will, "no local", or a client that limits messages in flight. Works across both servers, restarts and clusters. Both servers also have shared subscriptions (`$share/group/filter`: one member gets each message), subscription identifiers, topic aliases both ways and SCRAM-SHA-256 enhanced authentication (verifier: `macbeth-server --hash-password --scram` or `PasswordHasher.HashScram`); these are not in the 0.2.1 packages yet. Do not rely on it for: properties when reading a stream or a queue (not kept in the log), or one shared group across several cluster nodes (connect the group to one node). `Macbeth.Sdk` and `MqttClient` speak 3.1.1: use a library such as MQTTnet for MQTT 5. Details: `docs/manual/mqtt5.html`.
+
+## Distributed locks (.NET and Rust, from 0.2.1)
+
+`POST /api/v1/state/locks/{name}` `{"tenant","owner","ttlSeconds"}` → 200 with `token`, or 409; the same request renews; `DELETE ...?tenant=&owner=` releases; `GET ...?tenant=` shows the holder. It is a lease: renew early, stop on 409, and pass the fencing `token` to the protected resource so that it refuses older ones. Use PostgreSQL (or Redis with persistence) when more than one server must agree; in memory it covers one server, and a cluster node without a database answers 503. Do not rely on it for: correctness without the token check, waiting in line (there is none). Details: `docs/manual/locks.html`.
+
+Also (in the sources, not in the 0.2.1 packages): `"waitMs"` up to 60000 waits in turn; line protocol `LOCK tenant name owner ttlMs [waitMs]` / `UNLOCK`; `MacbethRustClient.AcquireLockAsync` (renews itself, `Lost` token) and `macbeth_client::Client::lock`; a cluster without a database keeps the locks in its replicated log (ask the leader; keep node clocks in sync).
+
+## Compaction on a schedule (.NET and Rust, from 0.2.1)
+
+`Macbeth:Log:CompactionIntervalSeconds` (.NET; not set: with every retention check; 0: never) and `--compaction-interval-seconds` (Rust; default 0, off). Main log, one node only, not in a cluster. It removes older records of a key also when nobody has read them: use it for "latest state" topics, never for events that all matter and carry a key.
+
+Compaction is by topic and key; on .NET it never removes a message a queue has not acknowledged. In 0.2.1 and older it can: with keyed messages in .NET queues set `Macbeth:Log:CompactionIntervalSeconds=0`.
+
 ## Call the HTTP API
 
-The `/api/v1` endpoints are the same on both servers: messaging, streams, retained messages, ACL, services, tenant state (`/api/v1/state/...`), login, secrets, platform. On Rust: `--http-port 8080 --api-key-file admin.key` (sent as `X-Api-Key`); the database for accounts, secrets and tenant state is the customer's choice, PostgreSQL or Redis, on both servers: `--setup` (either server; the file is read by both), or `--secrets-postgres-file f --state-postgres-file f` / `--secrets-redis host:port --state-redis host:port` with `--master-key-file key` (32 bytes base64); .NET also takes `ConnectionStrings:postgres|redis` for tenant state. Without a database all of it is in memory and lost on restart. With the same master key the two servers can share one database (PostgreSQL tested for real, Redis with a stand-in). ACL changes over HTTP are kept and replicated (send them to the leader). Do not rely on: a login lockout shared between nodes (it is per address and per node), TLS to Redis from Rust (none). See `docs/manual/databases.html`. Details: `docs/manual/http.html`.
+The `/api/v1` endpoints are the same on both servers: messaging, streams, retained messages, ACL, services, tenant state (`/api/v1/state/...`), login, secrets, platform. On Rust: `--http-port 8080 --api-key-file admin.key` (sent as `X-Api-Key`); the database for accounts, secrets and tenant state is the customer's choice, PostgreSQL or Redis, on both servers: `--setup` (either server; the file is read by both), or `--secrets-postgres-file f --state-postgres-file f` / `--secrets-redis host:port --state-redis host:port` with `--master-key-file key` (32 bytes base64); .NET also takes `ConnectionStrings:postgres|redis` for tenant state. Without a database all of it is in memory and lost on restart. With the same master key the two servers can share one database (PostgreSQL tested for real, Redis with a stand-in). ACL changes over HTTP are kept and replicated (send them to the leader). The login lockout (5 wrong passwords per user and address) is kept in that database, so it holds across restarts and nodes. Do not rely on: TLS to Redis from Rust (none). See `docs/manual/databases.html`. Details: `docs/manual/http.html`.
 
 To log in (both servers):
 
@@ -135,7 +152,7 @@ Kept sessions (clean session off) stay forever unless `Macbeth:Mqtt:SessionExpir
 
 ## Queue limits (.NET and Rust)
 
-Per queue, set at creation: TTL (`QueueOptions.MessageTtl`, HTTP `messageTtlSeconds`, Rust `ttl=<ms>`), maximum waiting messages with drop-oldest-of-lowest-priority to dead letters (`MaxLength`, `maxLength`, `max=<n>`), dead-letter topic. No reject-publish overflow. .NET applies the length when a consumer asks. Details: `docs/manual/queues.html`.
+Per queue: TTL (`QueueOptions.MessageTtl`, HTTP `messageTtlSeconds`, `ttl=<ms>`), maximum waiting messages (`MaxLength`, `maxLength`, `max=<n>`; past it the oldest of the lowest priority is dead-lettered), dead-letter topic. In the sources, not in 0.2.1: `overflow=reject` (`RejectWhenFull`) makes a full queue refuse direct publishes (`ERR queue full`; routed messages are still taken), and `QSET` / `PUT /api/v1/queues/{name}` / `SetQueueOptions` change the options of a live queue. Details: `docs/manual/queues.html`.
 
 ## Queues, tenants and retry (.NET)
 
@@ -152,7 +169,7 @@ Per queue, set at creation: TTL (`QueueOptions.MessageTtl`, HTTP `messageTtlSeco
 
 ## Rust server (`macbeth-server`)
 
-Run `cargo run -p macbeth-server -- --data ./data` from `rust/`. It serves a line protocol (port 1884) and MQTT 3.1.1 (port 1883). The .NET server serves the same line protocol when `Macbeth__Line__Port` is set (`Macbeth__Line__Token` to listen on the network; `docs/manual/line-protocol.html`), so choose the server for its other features, not for the client. Details: `docs/manual/rust-server.html`.
+Run `cargo run -p macbeth-server -- --data ./data` from `rust/`. It serves a line protocol (port 1884) and MQTT 5 / 3.1.1 (port 1883). The .NET server serves the same line protocol when `Macbeth__Line__Port` is set (`Macbeth__Line__Token` to listen on the network; `docs/manual/line-protocol.html`), so choose the server for its other features, not for the client. Details: `docs/manual/rust-server.html`.
 
 Security: `--token-file` or `MACBETH_TOKEN` (line protocol, `AUTH`), `--tls-cert`/`--tls-key`/`--client-ca`; the server refuses network binding without authentication. .NET: `new RustConnectionOptions(token, UseTls: true)`; Rust: feature `tls`, `Client::connect_tls`.
 
@@ -164,7 +181,7 @@ Line protocol and .NET `MacbethRustClient`:
 |---|---|---|
 | Append and read | `PUB`, `READ`, `READ AT <ms>` | `PublishAsync`, `ReadAsync`, `ReadAtAsync` |
 | Bulk with progress | `BULK <topic> <count>` | `BulkPublishAsync` |
-| Work queues | `QCREATE <q> <max deliveries> <lease ms> [dead-letter topic] [ttl=<ms>] [max=<messages>]`, `QPUB`, `QDEQ`, `QACK`, `QNACK`, `QSTATS`, `QREPLAY` | `CreateQueueAsync`, `Queue*Async` |
+| Work queues | `QCREATE <q> <max deliveries> <lease ms> [dead-letter topic] [ttl=<ms>] [max=<messages>] [overflow=reject]`, `QSET` (same words), `QPUB`, `QDEQ`, `QACK`, `QNACK`, `QSTATS`, `QREPLAY` | `CreateQueueAsync`, `Queue*Async` |
 | Consumer groups | `GREAD`, `GCOMMIT`, `GLAG`, `GROUPS` | - |
 | Maintenance | `RETAIN`, `COMPACT` | - |
 | State | `DEDUP`, `PRESENCE`, `RATE` | - |
@@ -173,7 +190,7 @@ Queues are durable (journal per queue). `DEDUP` and `PRESENCE` are in memory and
 
 ## Administration pages (.NET and Rust)
 
-`/admin.html` on the HTTP port (Rust: `--http-port`): sign-in, dashboard (queues, rates, lag, CPU, memory) and configuration of queues, exchanges, streams, partitioned topics, access rules, secrets. Point people there for looking and manual changes; automate with the HTTP API, not the pages. `GET /api/v1/metrics/history` holds at most one hour of one node, in memory: use Prometheus (`/api/v1/metrics`) for monitoring and alerts. `MACBETH_ADMIN_PASSWORD` sets the first password of `admin` (needed to sign in from another machine).
+`/admin.html` on the HTTP port (Rust: `--http-port`): sign-in, dashboard (queues, rates, lag, CPU, memory) and configuration of queues, exchanges, streams, partitioned topics, access rules, secrets. Point people there for looking and manual changes; automate with the HTTP API, not the pages. `GET /api/v1/metrics/history` holds at most one hour of one node, in memory: use Prometheus (`/api/v1/metrics`) for monitoring and alerts. `MACBETH_ADMIN_PASSWORD` sets the first password of `admin` (needed to sign in from another machine). Charts have a refresh button. CPU and memory of the Rust server on macOS are implemented but have not been run on a Mac.
 
 ## RabbitMQ clients (AMQP 0-9-1)
 
@@ -195,7 +212,7 @@ cd rust && cargo build -p macbeth-server && cargo test --workspace
 
 - The line protocol differs in one way: queue offsets are main-log offsets on .NET and the queue's own on Rust.
 - The line protocol token gives full access: there are no per-topic permissions on port 1884 (MQTT has ACLs).
-- A cluster has one leader and one log by default: failover, not write scaling. No compaction.
+- A cluster has one leader and one log by default: failover, not write scaling. No compaction in a cluster.
 - Write scaling for partitioned topics only: start every node with partition groups (`--cluster-partition-groups N`, `Macbeth__Cluster__PartitionGroups=N`; same N everywhere, fixed at creation). Each partition then has its own leader (`CLUSTER PARTITIONS <topic>`, `GET /cluster/partitions/{topic}`); publish there, or without key to any node. Transactions then cannot include partitioned messages; consumer polls still go to the cluster leader. The speed-up has not been measured: do not quote one.
 - Only the publish figures above have been measured (no consume, no load over time).
 - Docker images have been run on one Docker host (amd64), not on Kubernetes or arm64.
@@ -203,4 +220,4 @@ cd rust && cargo build -p macbeth-server && cargo test --workspace
 
 ## Install and run
 
-NuGet `Macbeth.*` 0.2.0 (`dotnet add package Macbeth.Delivery`); crates.io `cargo install macbeth-server macbeth-cli`, `cargo add macbeth-client`; images `digitalsolutionsdotit/macbeth-server` (.NET) and `digitalsolutionsdotit/macbeth-server-rust`, tag `0.2.0`, amd64 only, each with its own Redis inside (not for sharing state between containers: give several nodes an external Redis, `ConnectionStrings__redis` on .NET or `MACBETH_REDIS` on Rust, from the first start). Ports: 8080 pages and API, 1883 MQTT (.NET, needs a user), 1884 line protocol (Rust). The first password of `admin` is in `docker logs`. Commands: `README.md`, Installation.
+NuGet `Macbeth.*` 0.2.1 (`dotnet add package Macbeth.Delivery`); crates.io `cargo install macbeth-server macbeth-cli`, `cargo add macbeth-client`; images `digitalsolutionsdotit/macbeth-server` (.NET) and `digitalsolutionsdotit/macbeth-server-rust`, tag `0.2.1`, amd64 only, each with its own Redis inside (not for sharing state between containers: give several nodes an external Redis, `ConnectionStrings__redis` on .NET or `MACBETH_REDIS` on Rust, from the first start). Ports: 8080 pages and API, 1883 MQTT (.NET, needs a user), 1884 line protocol (Rust). The first password of `admin` is in `docker logs`. Commands: `README.md`, Installation.

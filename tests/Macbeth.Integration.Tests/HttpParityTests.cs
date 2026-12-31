@@ -181,6 +181,13 @@ public sealed class HttpParityTests : IDisposable
         await Send(HttpMethod.Put, "state/shadow/d1/desired", new { tenant = "acme", json = "{\"t\":2}" });
         await Send(get, "state/shadow/d1?tenant=acme");
 
+        await Send(post, "state/locks/l1", new { tenant = "acme", owner = "a" });
+        await Send(post, "state/locks/l1", new { tenant = "acme", owner = "b", ttlSeconds = 30 });
+        await Send(get, "state/locks/l1?tenant=acme");
+        await Send(HttpMethod.Delete, "state/locks/l1?tenant=acme&owner=b");
+        await Send(HttpMethod.Delete, "state/locks/l1?tenant=acme&owner=a");
+        await Send(get, "state/locks/l1?tenant=acme");
+
         await Send(post, "queues", new { name = "short", rules = new[] { new { type = "Direct", pattern = "short" } } });
         await Send(post, "messages", new { topic = "short", payload = "s" });
         await Send(post, "queues/short/dequeue?leaseSeconds=1");
@@ -415,6 +422,7 @@ public sealed class HttpParityTests : IDisposable
         builder.Services.AddSingleton<Macbeth.Core.State.IPresenceStore>(store);
         builder.Services.AddSingleton<Macbeth.Core.State.IDeduplicationStore>(store);
         builder.Services.AddSingleton<Macbeth.Core.State.IRateLimiter>(store);
+        builder.Services.AddSingleton<Macbeth.Core.State.ILockStore>(store);
         builder.Services.AddSingleton<Macbeth.Core.State.IDeviceShadowStore>(store);
         await using var app = builder.Build();
         app.MapMacbethOrchestra();

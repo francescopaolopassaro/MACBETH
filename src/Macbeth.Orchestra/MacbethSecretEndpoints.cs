@@ -17,7 +17,7 @@ public static class MacbethSecretEndpoints
     public static RouteGroupBuilder MapMacbethSecrets(this RouteGroupBuilder api)
     {
         api.MapGet("/secrets", async ([FromServices] ISecretStore secrets, CancellationToken ct) =>
-            Results.Ok(new { names = await secrets.ListNamesAsync(ct) }));
+            Results.Ok(new { names = (await secrets.ListNamesAsync(ct)).Where(n => !n.StartsWith(Auth.LoginThrottle.StorePrefix, StringComparison.Ordinal) && !n.StartsWith(Auth.SecretSessionBackend.StorePrefix, StringComparison.Ordinal)) }));
 
         api.MapPut("/secrets/{name}", async ([FromServices] ISecretStore secrets, string name, SecretValueRequest request, CancellationToken ct) =>
         {

@@ -43,7 +43,7 @@ foreach (var lease in await client.QueueDequeueAsync("orders", max: 10))
 
 var stats = await client.QueueStatsAsync("orders");   // Ready, Delayed, Leased, Dead</pre>
 <p>Bulk publish: <code>BULK &lt;topic&gt; &lt;count&gt;</code> is followed by <code>count</code> base64 payload lines on the same connection. The server answers <code>READY</code>, sends <code>PROGRESS &lt;done&gt;</code> every 1000 lines, and ends with <code>OK &lt;stored&gt; &lt;rejected&gt; &lt;first offset&gt; &lt;last offset&gt;</code>. Every line is consumed, invalid ones included (they are counted as rejected), so the connection stays in step. At most 10 million lines per command. In .NET, <code>MacbethRustClient.BulkPublishAsync(topic, payloads, progress)</code> runs the same exchange and returns the stored, rejected and offset range.</p>
-<p>Protocol lines: <code>QCREATE &lt;queue&gt; &lt;max deliveries&gt; &lt;lease ms&gt; [dead-letter topic] [ttl=&lt;ms&gt;] [max=&lt;messages&gt;]</code> (see <a href="queues.html">expiry and length limit</a>), <code>QPUB</code>, <code>QDEQ</code> (one <code>L token offset attempt topic base64</code> line per lease, then <code>END</code>), <code>QACK</code>, <code>QNACK</code>, <code>QSTATS</code>, <code>QREPLAY</code>. Queue names: letters, digits, <code>-</code>, <code>_</code>, <code>.</code>, up to 64 characters.</p>
+<p>Protocol lines: <code>QCREATE &lt;queue&gt; &lt;max deliveries&gt; &lt;lease ms&gt; [dead-letter topic] [ttl=&lt;ms&gt;] [max=&lt;messages&gt;] [overflow=drop|reject]</code>, <code>QSET</code> with the same words (see <a href="queues.html">expiry and length limit</a>), <code>QPUB</code>, <code>QDEQ</code> (one <code>L token offset attempt topic base64</code> line per lease, then <code>END</code>), <code>QACK</code>, <code>QNACK</code>, <code>QSTATS</code>, <code>QREPLAY</code>. Queue names: letters, digits, <code>-</code>, <code>_</code>, <code>.</code>, up to 64 characters.</p>
 <p class="note">Queues are durable: see "Durable queues" below.</p>
 
 <h2>5. Running it in production</h2>
@@ -52,7 +52,7 @@ var stats = await client.QueueStatsAsync("orders");   // Ready, Delayed, Leased,
 <li><b>TLS</b>: <code>--tls-cert</code> and <code>--tls-key</code> for the line protocol, <code>--client-ca</code> to require client certificates; <code>--mqtt-tls-*</code> for MQTT. In Rust: the <code>tls</code> feature of <code>macbeth-client</code>, with <code>Client::connect_tls(address, server_name, tls_config(ca, client_certificate)?, token)</code>.</li>
 <li><b>Network guard</b>: with <code>--bind</code> set to a non-loopback address the server does not start unless the line protocol has a token (or client CA) and MQTT has users (or client CA). <code>--allow-anonymous</code> overrides.</li>
 <li><b>Durability</b>: the log is flushed to disk before a publish is acknowledged (bulk: at each progress line and at the end). <code>--no-fsync</code> is faster and loses the last records on power loss.</li>
-<li><b>Limits</b>: <code>--max-connections</code> (default 1024 per port); lines up to 2 MiB; MQTT packets up to 256 KiB; 1000 subscriptions per connection; 10 seconds to send CONNECT or AUTH; an MQTT client that falls 2048 packets behind is disconnected.</li>
+<li><b>Limits</b>: <code>--max-connections</code> (default 1024 per port); lines up to 2 MiB; MQTT packets up to 1 MiB; 1000 subscriptions per connection; 10 seconds to send CONNECT or AUTH; an MQTT client that falls 2048 packets behind is disconnected.</li>
 <li><b>Replication</b>: <a href="cluster.html">cluster mode</a> replicates messages, queues, exchanges, partitions, offsets and <a href="transactions.html">transactions</a>.</li>
 <li><b>Not there yet</b>: no tenants, no per-topic permissions on the line protocol (the token gives full access). <a href="monitoring.html">Metrics</a> are served on <code>--metrics-port</code>.</li>
 </ul>
@@ -67,8 +67,8 @@ var stats = await client.QueueStatsAsync("orders");   // Ready, Delayed, Leased,
 <tr><td><code>GROUPS</code></td><td><code>GROUP &lt;name&gt;</code> per group, then <code>END</code>.</td></tr>
 </table>
 <p>Offsets are stored in <code>&lt;data&gt;.groups/&lt;group&gt;.offset</code>, written atomically. They are kept beside the log directory so that compaction does not remove them.</p>
-<h2>MQTT 3.1.1</h2>
-<p>The Rust server also speaks MQTT 3.1.1 on port <code>1883</code> (set with <code>--mqtt-port</code>; <code>0</code> turns it off). Supported: CONNECT, PUBLISH at QoS 0, 1 and 2, SUBSCRIBE and UNSUBSCRIBE with <code>+</code> and <code>#</code> wildcards, PINGREQ and DISCONNECT. Every publish is appended to the durable log before it is delivered, so a publish is acknowledged only once it is stored.</p>
+<h2>MQTT</h2>
+<p>The Rust server also speaks MQTT 3.1.1 and <a href="mqtt5.html">MQTT 5</a> on port <code>1883</code> (set with <code>--mqtt-port</code>; <code>0</code> turns it off). Supported: CONNECT, PUBLISH at QoS 0, 1 and 2, SUBSCRIBE and UNSUBSCRIBE with <code>+</code> and <code>#</code> wildcards, PINGREQ and DISCONNECT. Every publish is appended to the durable log before it is delivered, so a publish is acknowledged only once it is stored.</p>
 <h3>Authentication</h3>
 <p>Start the server with <code>--mqtt-users users.txt</code>. Each line is <code>name:hash</code>, where the hash is a <code>pbkdf2-sha256$iterations$salt$hash</code> string, the same format as the .NET <code>PasswordHasher</code>. Create the hashes with that class; the Rust server only verifies them. Blank lines and lines starting with <code>#</code> are ignored. A CONNECT without a valid username and password gets CONNACK return code 4 and the connection closes. Without the option, anonymous clients are accepted, as before.</p>
 <p>Iterations below 10,000 are refused. Verification costs about the same as the hash that was made, so each connection pays for one PBKDF2 run.</p>
@@ -81,6 +81,7 @@ var stats = await client.QueueStatsAsync("orders");   // Ready, Delayed, Leased,
 <ul>
 <li><code>DEDUP &lt;key&gt; &lt;ttl ms&gt;</code> replies <code>OK 1</code> the first time a key is seen, and <code>OK 0</code> for a repeat within its time to live. Use it to ignore a message already processed (idempotent consumers).</li>
 <li><code>PRESENCE SET &lt;id&gt; &lt;ttl ms&gt; &lt;base64&gt;</code> stores a status for <code>ttl</code> milliseconds (a device heartbeat, for example). <code>PRESENCE GET &lt;id&gt;</code> replies <code>PRESENT &lt;base64&gt;</code> or <code>ABSENT</code>. <code>PRESENCE LIST</code> sends one <code>P &lt;id&gt; &lt;base64&gt;</code> line per live entry, then <code>END</code>. <code>PRESENCE CLEAR &lt;id&gt;</code> removes an entry at once.</li>
+<li><code>LOCK tenant name owner ttlMs [waitMs]</code> and <code>UNLOCK tenant name owner</code>: <a href="locks.html">distributed locks</a>.</li>
 <li><code>RATE &lt;per second&gt; &lt;burst&gt;</code> limits this connection only: over the limit the server waits, it does not refuse. <code>RATE OFF</code> removes the limit. Between services, use a queue rather than a shared limit.</li>
 </ul>
 <h3>Dead-letter topic</h3>

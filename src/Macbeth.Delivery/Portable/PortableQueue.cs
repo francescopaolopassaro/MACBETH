@@ -23,10 +23,26 @@ internal sealed class PortableQueue(int maxDeliveries, long leaseMs)
     private ulong _nextOffset;
     private ulong _tokenSequence;
 
-    public int MaxDeliveries { get; } = maxDeliveries;
-    public long LeaseMs { get; } = leaseMs;
+    public int MaxDeliveries { get; set; } = maxDeliveries;
+    public long LeaseMs { get; set; } = leaseMs;
     public long? TtlMs { get; set; }
     public int? MaxLength { get; set; }
+
+    /// <summary>A full queue refuses what is put into it instead of dead-lettering its oldest.</summary>
+    public bool RejectWhenFull { get; set; }
+
+    public bool IsFull => RejectWhenFull && _ready.Count >= MaxLength;
+
+    /// <summary>The length limit as it is written in commands and snapshots: <c>!n</c> refuses, <c>n</c> drops.</summary>
+    public void SetLength(string field)
+    {
+        RejectWhenFull = field.StartsWith('!');
+        MaxLength = int.TryParse(field.AsSpan(RejectWhenFull ? 1 : 0), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : null;
+        if (MaxLength is null) RejectWhenFull = false;
+    }
+
+    /// <summary>Takes a new length limit and applies it.</summary>
+    public void Shorten() => Trim();
 
     /// <summary>Kept with the queue for whoever serves it (the AMQP server).</summary>
     public string? ClientData { get; set; }
@@ -57,7 +73,7 @@ internal sealed class PortableQueue(int maxDeliveries, long leaseMs)
 
     private void Trim()
     {
-        if (MaxLength is not { } max) return;
+        if (RejectWhenFull || MaxLength is not { } max) return;
         while (_ready.Count > max)
         {
             var at = 0;
@@ -263,7 +279,7 @@ internal sealed class PortableQueue(int maxDeliveries, long leaseMs)
     public void Export(string name, List<string> lines)
     {
         lines.Add(FormattableString.Invariant(
-            $"RQ {name} {MaxDeliveries} {LeaseMs} {_nextOffset} {_tokenSequence} {TtlMs?.ToString() ?? "-"} {(DeadLetterTopic is null ? "-" : Base64(DeadLetterTopic))} {MaxLength?.ToString() ?? "-"}"));
+            $"RQ {name} {MaxDeliveries} {LeaseMs} {_nextOffset} {_tokenSequence} {TtlMs?.ToString() ?? "-"} {(DeadLetterTopic is null ? "-" : Base64(DeadLetterTopic))} {(RejectWhenFull ? "!" : "")}{MaxLength?.ToString() ?? "-"}"));
         if (ClientData is not null) lines.Add($"RC {name} {Base64(ClientData)}");
         lines.AddRange(_ready.Select(m => $"RR {name} {Fields(m)}"));
         lines.AddRange(_delayed.Select(d => FormattableString.Invariant($"RY {name} {d.VisibleAtMs} {d.Attempts} {Fields(d.Message)}")));
@@ -281,8 +297,8 @@ internal sealed class PortableQueue(int maxDeliveries, long leaseMs)
         {
             TtlMs = f[6] == "-" ? null : Number<long>(f[6]),
             DeadLetterTopic = f[7] == "-" ? null : Text(f[7]),
-            MaxLength = f.Length > 8 && f[8] != "-" ? Number<int>(f[8]) : null,
         };
+        if (f.Length > 8) queue.SetLength(f[8]);
         queue._nextOffset = Number<ulong>(f[4]);
         queue._tokenSequence = Number<ulong>(f[5]);
         return queue;

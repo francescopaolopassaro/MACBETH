@@ -395,6 +395,13 @@ impl Settings {
 
 /// One change of the queues or exchanges made over AMQP. In a cluster it is an entry of the replicated log, applied by
 /// every node; the line protocol does not reach it.
+/// The limit of a queue from its field in an operation: `!n` refuses, `n` drops, `-` none.
+fn set_length(queue: &mut WorkQueue, field: &str) {
+    let (max_length, reject) = crate::parse_length(field);
+    queue.set_max_length(max_length);
+    queue.set_reject_when_full(reject);
+}
+
 pub(crate) fn apply(state: &State, operation: &str) -> io::Result<String> {
     let words: Vec<&str> = operation.split(' ').collect();
     let bytes = |text: &str| b64_decode(text).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad AMQP operation"));
@@ -421,7 +428,7 @@ pub(crate) fn apply(state: &State, operation: &str) -> io::Result<String> {
             let options = QueueOptions { max_deliveries: number(deliveries)? as u32, lease_ms: 30_000 };
             let Ok(mut queue) = WorkQueue::new(options) else { return Ok("BAD".to_string()) };
             queue.set_ttl(ttl.parse().ok());
-            queue.set_max_length(max_length.parse().ok());
+            set_length(&mut queue, max_length);
             queue.set_client_data(Some(string(settings)?));
             journal(name, format!("Q {} {}", options.max_deliveries, options.lease_ms))?;
             if ttl != "-" || max_length != "-" {
@@ -444,7 +451,7 @@ pub(crate) fn apply(state: &State, operation: &str) -> io::Result<String> {
                     let options = QueueOptions { max_deliveries: number(deliveries)? as u32, lease_ms: number(lease)? };
                     let Ok(mut queue) = WorkQueue::new(options) else { return Ok("BAD".to_string()) };
                     queue.set_ttl(ttl.parse().ok());
-                    queue.set_max_length(max_length.parse().ok());
+                    set_length(&mut queue, max_length);
                     queue.set_client_data(text(settings)?);
                     journal(name, format!("Q {} {}", options.max_deliveries, options.lease_ms))?;
                     if let Some(topic) = text(dead_letter)? {
@@ -472,6 +479,9 @@ pub(crate) fn apply(state: &State, operation: &str) -> io::Result<String> {
         }
         ["put", name, priority, topic, key, payload] => {
             let key = if key == "-" { None } else { Some(string(key)?) };
+            if state.queues.lock().unwrap().get(name).is_some_and(|q| q.is_full()) {
+                return Ok("FULL".to_string());
+            }
             match enqueue(state, name, &string(topic)?, &bytes(payload)?, number(priority)? as u8, key.as_deref())? {
                 Some(offset) => format!("OK {offset}"),
                 None => "GONE".to_string(),

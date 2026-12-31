@@ -38,6 +38,7 @@ foreach (var lease in await queue.DequeueAsync("orders", max: 10))
 <table>
 <tr><th>Method and path</th><th>Purpose</th></tr>
 <tr><td><code>POST /api/v1/queues</code></td><td>Create a queue (admin).</td></tr>
+<tr><td><code>PUT /api/v1/queues/{name}</code></td><td>Change its options (admin).</td></tr>
 <tr><td><code>POST /api/v1/messages</code></td><td>Enqueue through the routing rules (admin).</td></tr>
 <tr><td><code>POST /api/v1/queues/{name}/dequeue?max=&amp;leaseSeconds=&amp;waitSeconds=</code></td><td>Lease messages (admin).</td></tr>
 <tr><td><code>POST /api/v1/queues/{name}/ack</code> / <code>nack</code></td><td>Confirm or reject a lease (admin).</td></tr>
@@ -68,7 +69,12 @@ await drainer.RunAsync(batch: 50, idle: TimeSpan.FromSeconds(1), ct: stopToken);
 <tr><td>Dead-letter topic: each dead message is also published there, so another queue can take it</td><td><code>QueueOptions.DeadLetterTopic</code></td><td>a topic name</td></tr>
 </table>
 <pre>QCREATE orders 5 30000 orders.failed ttl=60000 max=10000</pre>
-<p>The options are fixed when the queue is created. The length counts the messages that wait, not those leased or delayed. .NET applies it when a consumer next asks, so the count can be higher in between; the Rust server applies it at once. There is no option to refuse the publish instead.</p>
+<p>The length counts the messages that wait, not those leased or delayed. It applies as soon as a message is put straight into the queue; what routing rules bring to a .NET queue is counted when the broker next looks, at most a second later on the server.</p>
+<h2>Refuse instead of dropping</h2>
+<p>With <code>overflow=reject</code> (<code>QueueOptions.RejectWhenFull</code>, HTTP <code>"overflow":"reject"</code>) a full queue refuses what is put straight into it: <code>QPUB</code> answers <code>ERR queue full</code> and <code>EnqueueWithPriority</code> throws <code>QueueFullException</code>. It needs a maximum length. What routing rules and exchanges bring is shared with others and is taken anyway, so it can go past the limit. An AMQP queue declared with <code>x-overflow: reject-publish</code> also refuses what an exchange would route to it.</p>
+<h2>Changing the options</h2>
+<p><code>QSET</code> takes the same words as <code>QCREATE</code> and replaces the options of a queue that exists; the messages stay, and what is left out goes back to its default. A shorter limit that drops applies at once. Over HTTP, <code>PUT /api/v1/queues/{name}</code> takes the body of the creation (rules are not changed, the dead-letter topic is kept). In .NET, <code>broker.SetQueueOptions</code>; in the SDKs, <code>SetQueueOptionsAsync</code> and <code>queue_set</code>. It works in clusters, mixed ones included: update every node first.</p>
+<p>Refusing and changing are in the sources, not yet in the published packages.</p>
 <h2>Limits</h2>
 <ul>
 <li>Delivery is at least once: a worker must be safe to run the same message twice.</li>

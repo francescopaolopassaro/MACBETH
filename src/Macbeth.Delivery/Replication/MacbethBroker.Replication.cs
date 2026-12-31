@@ -261,9 +261,17 @@ public sealed partial class MacbethBroker
                 return ChangeAcl(new AclChange(false, a[0]!, Enum.Parse<Macbeth.Core.Security.AclAction>(a[1]!), a[2]!, false));
             case "stream.create":
                 return CreateStream(a[0]!, JsonSerializer.Deserialize<List<RoutingRule>>(a[1]!));
+            case "queue.options":
+                return SetQueueOptions(a[0]!, JsonSerializer.Deserialize<QueueOptions>(a[1]!)!);
+            case "locks":
+                return ApplyLock(a[0]!.Split(' '));
             case "retain":
-                // a: topic, payload, time, key, delivery QoS
-                lock (_gate) Retained(new MessageEnvelope(a[0]!, Convert.FromBase64String(a[1]!), Long(2), a[3]) { DeliveryQos = byte.Parse(a[4]!, CultureInfo.InvariantCulture) });
+                // a: topic, payload, time, key, delivery QoS and, for MQTT 5, the properties
+                lock (_gate) Retained(new MessageEnvelope(a[0]!, Convert.FromBase64String(a[1]!), Long(2), a[3])
+                {
+                    DeliveryQos = byte.Parse(a[4]!, CultureInfo.InvariantCulture),
+                    Properties = a.Length > 5 ? Convert.FromBase64String(a[5]!) : default(ReadOnlyMemory<byte>),
+                });
                 return true;
             case "stream.commit":
                 Stream().Commit(a[1]!, Long(2));

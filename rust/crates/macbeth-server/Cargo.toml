@@ -1,6 +1,6 @@
 [package]
 name = "macbeth-server"
-version = "0.2.0"
+version = "0.2.1"
 description = "Small MACBETH server for Linux and Windows: TCP text protocol over the Rust append-only log"
 edition.workspace = true
 license.workspace = true
@@ -10,8 +10,8 @@ rust-version.workspace = true
 readme = "README.md"
 
 [dependencies]
-macbeth-core = { version = "0.2.0", path = "../macbeth-core" }
-macbeth-log = { version = "0.2.0", path = "../macbeth-log" }
+macbeth-core = { version = "0.2.1", path = "../macbeth-core" }
+macbeth-log = { version = "0.2.1", path = "../macbeth-log" }
 # TLS for the MQTT listener only. macbeth-core and macbeth-log stay standard-library only.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # AES-256-GCM and random numbers for the secrets; already under rustls.

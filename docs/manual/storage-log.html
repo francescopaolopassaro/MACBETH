@@ -43,9 +43,19 @@
 </ul>
 <h2>Compaction by key</h2>
 <p>Rust: the server exposes it as <code>COMPACT</code> on the live log (see the Rust server page); the crate function <code>compact</code> works on a directory that no process has open.</p>
-<p><code>Compact()</code> keeps the latest record of each key and removes keys whose latest record is a tombstone (an empty payload). Records without a key are kept. Offsets are preserved. The log is read in batches, and only the keys are held in memory. The new log is built in a sibling directory and then swapped in.</p>
+<p><code>Compact()</code> keeps the latest record of each key of each topic and removes keys whose latest record is a tombstone (an empty payload). On the main log of a .NET broker it keeps everything from the oldest message a queue may still deliver. Records without a key are kept. Offsets are preserved. The log is read in batches, and only the keys are held in memory. The new log is built in a sibling directory and then swapped in.</p>
+<h2>Compaction on a schedule</h2>
+<p>For the main log of a server that is not in a cluster. From version 0.2.1.</p>
+<table>
+<tr><th>Server</th><th>Setting</th><th>Not set</th><th>0</th></tr>
+<tr><td>.NET</td><td><code>Macbeth:Log:CompactionIntervalSeconds</code></td><td>compacts with every retention check (600 s), as before</td><td>never on its own</td></tr>
+<tr><td>Rust</td><td><code>--compaction-interval-seconds</code></td><td>never on its own, as before</td><td>never on its own</td></tr>
+</table>
+<p>The defaults differ: compaction removes records, so an upgrade does not turn it on in the Rust server. Set the value on both to have the same behaviour. A cluster node refuses a value above 0. Publishing waits while the log is compacted, and the whole log is rewritten each time: choose an interval that fits its size (the cost has not been measured).</p>
 <h2>Limits</h2>
 <ul>
+<li>A stream that lags sees only the latest record of each key: that is what compaction is for. A queue keeps every message until it is acknowledged; one queue that nobody reads therefore keeps the log from being compacted past it.</li>
+<li><b>Version 0.2.1 and older</b> can remove a keyed message still waiting in a .NET queue, and treat the same key in two topics as one. There, set <code>Macbeth:Log:CompactionIntervalSeconds=0</code> if queued or published messages carry keys.</li>
 <li>Compaction is an offline operation: do not run it while consumers are reading the same log. Queue and stream positions are not rewritten.</li>
 <li>Rust (<code>macbeth-log</code>) has <code>retain_bytes</code>, <code>retain_age</code> and <code>compact(dir, segmentMaxBytes)</code> with the same rules. The server runs them as described above and with the <code>RETAIN</code> command.</li>
 <li>The index is sparse: one entry every <code>IndexIntervalBytes</code> bytes (default 4096).</li>

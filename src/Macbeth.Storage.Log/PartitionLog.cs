@@ -474,14 +474,17 @@ public sealed partial class PartitionLog : IDisposable
     /// The new log is built in a sibling directory and swapped in; a crash leaves <c>.compacting</c> or
     /// <c>.old</c> siblings that must be inspected manually before the original is removed.
     /// </summary>
-    public void Compact()
+    public void Compact() => Compact(long.MaxValue);
+
+    /// <summary>As <see cref="Compact()"/>, keeping every record from <paramref name="keepFrom"/> on.</summary>
+    public void Compact(long keepFrom)
     {
         lock (_gate)
         {
             ThrowIfDisposed();
 
-            // First pass: the latest offset of each key (only keys are kept in memory, not payloads).
-            var latest = new Dictionary<string, long>(StringComparer.Ordinal);
+            // First pass: the latest offset of each key of each topic (only they are kept in memory, not payloads).
+            var latest = new Dictionary<(string Topic, string Key), long>();
             for (long from = 0; ;)
             {
                 var batch = Read(from, 4096);
@@ -490,7 +493,7 @@ public sealed partial class PartitionLog : IDisposable
                 {
                     if (record.Envelope.Key is { } key)
                     {
-                        latest[key] = record.Offset;
+                        latest[(record.Envelope.Topic, key)] = record.Offset;
                     }
                 }
 
@@ -506,7 +509,8 @@ public sealed partial class PartitionLog : IDisposable
                     if (batch.Count == 0) yield break;
                     foreach (var r in batch)
                     {
-                        if (r.Envelope.Key is null || (latest[r.Envelope.Key] == r.Offset && r.Envelope.Payload.Length > 0))
+                        if (r.Offset >= keepFrom || r.Envelope.Key is null
+                            || (latest[(r.Envelope.Topic, r.Envelope.Key)] == r.Offset && r.Envelope.Payload.Length > 0))
                         {
                             yield return r;
                         }

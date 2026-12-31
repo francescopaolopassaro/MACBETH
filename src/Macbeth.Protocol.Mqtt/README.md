@@ -1,6 +1,6 @@
 # Macbeth.Protocol.Mqtt
 
-**MQTT 3.1.1 server and client, with TLS and mutual TLS.**
+**MQTT 3.1.1 and 5 server, and a 3.1.1 client, with TLS and mutual TLS.**
 
 Puts an MQTT listener in front of a MACBETH broker, and includes a small MQTT client.
 
@@ -21,6 +21,7 @@ IoT devices or MQTT clients must publish and subscribe.
 ## Features
 
 - QoS 0, 1 and 2, wildcards, retained messages, last will, persistent sessions.
+- MQTT 5: reason codes, message properties, session and message expiry, will delay, subscription options and identifiers, shared subscriptions, topic aliases, receive maximum, maximum packet size, SCRAM-SHA-256.
 - Users with hashed passwords, topic ACL, TLS and client certificates.
 
 ## Example
@@ -48,7 +49,7 @@ Console.WriteLine(message.Topic);
 
 ## Limits
 
-- MQTT 5 is not implemented.
+- MQTT 5: no server redirection; a shared subscription is per node. `MqttClient` speaks 3.1.1; for MQTT 5 use a library such as MQTTnet.
 - Set users or certificates before listening on a network address.
 
 ## Related packages
@@ -58,7 +59,7 @@ Console.WriteLine(message.Topic);
 
 ## Project status
 
-Version 0.2.0 is an early release. The behaviour described here is covered by the automated tests of the repository.
+Version 0.2.1 is an early release. The behaviour described here is covered by the automated tests of the repository.
 Performance has been measured only on one development machine, and Kafka and RabbitMQ have **not** been measured
 against it. Read the [roadmap](https://github.com/francescopaolopassaro/MACBETH/blob/main/docs/ROADMAP.md) before relying on MACBETH in production.
 
@@ -66,5 +67,5 @@ against it. Read the [roadmap](https://github.com/francescopaolopassaro/MACBETH/
 
 - Website: https://macbeth.digitalsolutions.it/
 - Source code: https://github.com/francescopaolopassaro/MACBETH
-- Manual for this package: https://github.com/francescopaolopassaro/MACBETH/blob/main/docs/manual/mqtt.html
+- Manual for this package: https://github.com/francescopaolopassaro/MACBETH/blob/main/docs/manual/mqtt-broker.html
 - License: MIT, free for private and commercial use. Copyright (c) 2026 Francesco Paolo Passaro.

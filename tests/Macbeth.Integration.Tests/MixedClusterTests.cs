@@ -153,6 +153,136 @@ public sealed class MixedClusterTests : IAsyncLifetime
         throw new InvalidOperationException("the wanted leader was never elected");
     }
 
+    private static async Task<(MQTTnet.IMqttClient Client, System.Threading.Channels.ChannelReader<MQTTnet.MqttApplicationMessage> Got)> Mqtt5Async(int port, string id, string? filter = null)
+    {
+        var client = new MQTTnet.MqttClientFactory().CreateMqttClient();
+        var got = System.Threading.Channels.Channel.CreateUnbounded<MQTTnet.MqttApplicationMessage>();
+        client.ApplicationMessageReceivedAsync += e => { got.Writer.TryWrite(e.ApplicationMessage); return Task.CompletedTask; };
+        await client.ConnectAsync(new MQTTnet.MqttClientOptionsBuilder().WithTcpServer("127.0.0.1", port)
+            .WithProtocolVersion(MQTTnet.Formatter.MqttProtocolVersion.V500).WithClientId(id).Build());
+        if (filter is not null)
+        {
+            await client.SubscribeAsync(new MQTTnet.MqttClientSubscribeOptions
+            {
+                TopicFilters = [new MQTTnet.MqttTopicFilterBuilder().WithTopic(filter).WithAtLeastOnceQoS().Build()],
+            });
+        }
+
+        return (client, got.Reader);
+    }
+
+    private static async Task ExpectAsync(System.Threading.Channels.ChannelReader<MQTTnet.MqttApplicationMessage> got, string topic,
+        [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+    {
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var message = await got.ReadAsync(limit.Token);
+        Assert.Equal(topic, message.Topic);
+        Assert.True(message.ContentType == "text/plain", $"{topic}: content type '{message.ContentType}', retain {message.Retain}, qos {message.QualityOfServiceLevel}, caller line {line}");
+        Assert.Equal("trace", Assert.Single(message.UserProperties).Name);
+    }
+
+    /// <summary>The options of a queue, changed whoever leads, hold whoever leads next.</summary>
+    [Fact]
+    public async Task Queue_options_change_across_leaders_of_both_implementations()
+    {
+        if (!File.Exists(_exe)) return; // build it first: cargo build -p macbeth-server
+
+        await StartRustAsync(1);
+        await StartRustAsync(2);
+        StartDotnet();
+
+        await LeadWithAsync(dotnet: true);
+        var queue = _broker!.CreateQueue("limited", [new RoutingRule(ExchangeType.Direct, "")], new QueueOptions { MaxLength = 1, RejectWhenFull = true });
+        queue.EnqueueWithPriority(Message("t", "one"), 0);
+        Assert.Throws<QueueFullException>(() => queue.EnqueueWithPriority(Message("t", "two"), 0));
+
+        var leader = await LeadWithAsync(dotnet: false);
+        var full = await Assert.ThrowsAsync<InvalidOperationException>(() => _clients[leader]!.QueueEnqueueAsync("limited", "t", Bytes("two")));
+        Assert.Contains("queue full", full.Message);
+        Assert.True(await _clients[leader]!.SetQueueOptionsAsync("limited", new RustQueueOptions(MaxDeliveries: 7, MaxLength: 2, RejectWhenFull: true)));
+        await _clients[leader]!.QueueEnqueueAsync("limited", "t", Bytes("two"));
+        // Enough entries for snapshots: a node that comes back must have the options too.
+        for (var i = 0; i < 30; i++) await _clients[leader]!.TryLockAsync("acme", "noise" + i, "n", TimeSpan.FromMinutes(5));
+
+        await LeadWithAsync(dotnet: true);
+        queue = _broker!.GetQueue("limited")!;
+        Assert.Equal(7, queue.Options.MaxDeliveries);
+        Assert.Throws<QueueFullException>(() => queue.EnqueueWithPriority(Message("t", "three"), 0));
+        Assert.True(_broker.SetQueueOptions("limited", new QueueOptions { MaxLength = 1 }));
+        Assert.True(Has("limited", ready: 1, leased: 0));
+
+        leader = await LeadWithAsync(dotnet: false);
+        await _clients[leader]!.QueueEnqueueAsync("limited", "t", Bytes("four"));
+        Assert.Equal(1, (await _clients[leader]!.QueueStatsAsync("limited")).Ready);
+    }
+
+    /// <summary>A lock taken whoever leads is held whoever leads next.</summary>
+    [Fact]
+    public async Task Locks_are_kept_across_leaders_of_both_implementations()
+    {
+        if (!File.Exists(_exe)) return; // build it first: cargo build -p macbeth-server
+        var ttl = TimeSpan.FromMinutes(5);
+
+        await StartRustAsync(1);
+        await StartRustAsync(2);
+        StartDotnet();
+
+        await LeadWithAsync(dotnet: true);
+        var first = await _broker!.ClusterLocks.TryLockAsync("acme", "from-net", "one", ttl);
+        Assert.NotNull(first);
+
+        var leader = await LeadWithAsync(dotnet: false);
+        Assert.Null(await _clients[leader]!.TryLockAsync("acme", "from-net", "two", ttl));
+        var second = await _clients[leader]!.TryLockAsync("acme", "from-rust", "three", ttl);
+        Assert.True(second > first);
+        // Enough entries for snapshots: a node that comes back must have the locks too.
+        for (var i = 0; i < 30; i++) await _clients[leader]!.TryLockAsync("acme", "noise" + i, "n", ttl);
+
+        await LeadWithAsync(dotnet: true);
+        Assert.Null(await _broker!.ClusterLocks.TryLockAsync("acme", "from-rust", "four", ttl));
+        Assert.Equal(("three", second!.Value), await HolderAsync("from-rust"));
+        Assert.Equal(("one", first!.Value), await HolderAsync("from-net"));
+
+        async Task<(string, long)> HolderAsync(string name) =>
+            await _broker!.ClusterLocks.GetLockAsync("acme", name) is { } held ? (held.Owner, held.Token) : ("", 0);
+    }
+
+    [Fact]
+    public async Task Mqtt5_properties_cross_the_cluster_both_ways()
+    {
+        if (!File.Exists(_exe)) return; // build it first: cargo build -p macbeth-server
+
+        await StartRustAsync(1);
+        await StartRustAsync(2);
+        StartDotnet();
+        await using var server = new Macbeth.Protocol.Mqtt.MqttServer(_broker!, new Macbeth.Protocol.Mqtt.MqttServerOptions { Port = 0, IpAddress = "127.0.0.1" });
+        await server.StartAsync();
+
+        static MQTTnet.MqttApplicationMessage Published(string topic) => new MQTTnet.MqttApplicationMessageBuilder()
+            .WithTopic(topic).WithPayload("x").WithContentType("text/plain").WithUserProperty("trace", Bytes("1"))
+            .WithQualityOfServiceLevel(MQTTnet.Protocol.MqttQualityOfServiceLevel.AtLeastOnce).WithRetainFlag().Build();
+
+        // The .NET node leads: what is published to it reaches a subscriber of a Rust node.
+        await LeadWithAsync(dotnet: true);
+        var onRust = await Mqtt5Async(19931, "on-rust", "c/#");
+        var here = await Mqtt5Async(server.LocalPort, "net-publisher");
+        await here.Client.PublishAsync(Published("c/from-net"));
+        await ExpectAsync(onRust.Got, "c/from-net");
+
+        // A Rust node leads: and the other way round, also for what is retained.
+        var leader = await LeadWithAsync(dotnet: false);
+        await using var again = new Macbeth.Protocol.Mqtt.MqttServer(_broker!, new Macbeth.Protocol.Mqtt.MqttServerOptions { Port = 0, IpAddress = "127.0.0.1" });
+        await again.StartAsync();
+        var onNet = await Mqtt5Async(again.LocalPort, "on-net", "d/#");
+        var there = await Mqtt5Async(19930 + leader, "rust-publisher");
+        await there.Client.PublishAsync(Published("d/from-rust"));
+        await ExpectAsync(onNet.Got, "d/from-rust");
+        var late = await Mqtt5Async(again.LocalPort, "late", "d/#");
+        await ExpectAsync(late.Got, "d/from-rust");
+
+        foreach (var client in new[] { onRust.Client, here.Client, onNet.Client, there.Client, late.Client }) client.Dispose();
+    }
+
     private static string Text(MessageEnvelope e) => Encoding.UTF8.GetString(e.Payload.Span);
 
     private static byte[] Bytes(string text) => Encoding.UTF8.GetBytes(text);

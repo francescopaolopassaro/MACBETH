@@ -22,6 +22,12 @@ public sealed record QueueOptions
     public int? MaxLength { get; init; }
 
     /// <summary>
+    /// With <see cref="MaxLength"/>: a full queue refuses what is put straight into it (<see cref="QueueFullException"/>)
+    /// instead of dead-lettering its oldest. What routing rules and exchanges bring is taken anyway.
+    /// </summary>
+    public bool RejectWhenFull { get; init; }
+
+    /// <summary>
     /// A new queue takes only what is published from now on. Without it, it starts at the oldest record still in the
     /// log and takes everything its rules match.
     /// </summary>
@@ -39,6 +45,9 @@ public sealed record QueueOptions
     /// </summary>
     public string? ClientData { get; init; }
 }
+
+/// <summary>A queue that refuses when full is full.</summary>
+public sealed class QueueFullException(string queue) : InvalidOperationException($"Queue '{queue}' is full.");
 
 /// <summary>An exclusive checkout of one message. The token is required for <see cref="QueueLeaseEngine.Ack"/> and <see cref="QueueLeaseEngine.Nack"/>.</summary>
 public sealed record Lease(string Token, long Offset, MessageEnvelope Message, long ExpiresAtMs, int Attempt);
@@ -115,8 +124,8 @@ public sealed class QueueLeaseEngine : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _deadLetterLog = deadLetterLog;
-        Options = options ?? new QueueOptions();
-        if (Options.MaxLength is < 1) throw new ArgumentOutOfRangeException(nameof(options), "MaxLength is at least 1.");
+        _options = options ?? new QueueOptions();
+        Validate(_options);
         Name = name;
         Rules = rules ?? [];
         _clockMs = clockMs ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
@@ -148,15 +157,6 @@ public sealed class QueueLeaseEngine : IDisposable
         _journal = null!;
         _clockMs = () => Replicating.Now;
         Name = name;
-        Options = new QueueOptions
-        {
-            MaxDeliveries = portable.MaxDeliveries,
-            DefaultLeaseDuration = TimeSpan.FromMilliseconds(portable.LeaseMs),
-            MessageTtl = portable.TtlMs is { } ttl ? TimeSpan.FromMilliseconds(ttl) : null,
-            MaxLength = portable.MaxLength,
-            DeadLetterTopic = portable.DeadLetterTopic,
-            ClientData = portable.ClientData,
-        };
         Rules = [];
     }
 
@@ -179,7 +179,38 @@ public sealed class QueueLeaseEngine : IDisposable
 
     private readonly IReadOnlyList<RoutingRule> _rules = [];
 
-    public QueueOptions Options { get; }
+    public QueueOptions Options => _portable is null ? _options : new QueueOptions
+    {
+        MaxDeliveries = _portable.MaxDeliveries,
+        DefaultLeaseDuration = TimeSpan.FromMilliseconds(_portable.LeaseMs),
+        MessageTtl = _portable.TtlMs is { } ttl ? TimeSpan.FromMilliseconds(ttl) : null,
+        MaxLength = _portable.MaxLength,
+        RejectWhenFull = _portable.RejectWhenFull,
+        DeadLetterTopic = _portable.DeadLetterTopic,
+        ClientData = _portable.ClientData,
+    };
+
+    private QueueOptions _options = new();
+
+    internal static void Validate(QueueOptions options)
+    {
+        if (options.MaxLength is < 1) throw new ArgumentOutOfRangeException(nameof(options), "MaxLength is at least 1.");
+        if (options.RejectWhenFull && options.MaxLength is null) throw new ArgumentException("RejectWhenFull needs a MaxLength.", nameof(options));
+    }
+
+    /// <summary>Takes the new options and applies the length limit at once. Not for a queue of a mixed cluster.</summary>
+    internal void ChangeOptions(QueueOptions options)
+    {
+        Validate(options);
+        lock (_gate)
+        {
+            ThrowIfDisposed();
+            _options = options;
+            TrimUnlocked();
+        }
+
+        Announce();
+    }
 
     /// <summary>Leases up to <paramref name="maxCount"/> messages. Expired leases and due delayed messages are handled first.</summary>
     public IReadOnlyList<Lease> Dequeue(int maxCount, TimeSpan? leaseDuration = null)
@@ -320,9 +351,16 @@ public sealed class QueueLeaseEngine : IDisposable
             return _owner.Replicate<long>("queue.enqueue", [Name, MacbethBroker.Number(priority), .. MacbethBroker.Arguments(envelope)]);
         }
 
+        long added;
         lock (_gate)
         {
             ThrowIfDisposed();
+            if (Options is { RejectWhenFull: true, MaxLength: { } max })
+            {
+                ScanUnlocked(toTheEnd: true); // what was published to it and not read yet counts
+                if (_ready.Count >= max) throw new QueueFullException(Name);
+            }
+
             var offset = _log.Append(envelope with { Topic = $"{ExchangeRegistry.QueuePrefix}{Name}/{envelope.Topic}" });
             var clamped = Math.Clamp(priority, 0, 9);
             // Journal before applying: after a restart this line is what says that the message is in this queue
@@ -332,8 +370,12 @@ public sealed class QueueLeaseEngine : IDisposable
             _preQueued.Add(offset);
             _priorities[offset] = clamped;
             _ready.Enqueue(offset, clamped);
-            return offset;
+            added = offset;
+            TrimUnlocked();
         }
+
+        Announce();
+        return added;
     }
 
     public bool Ack(string token)
@@ -673,7 +715,7 @@ public sealed class QueueLeaseEngine : IDisposable
     /// <summary>With a maximum length, dead-letters what is beyond it.</summary>
     private void TrimUnlocked()
     {
-        if (Options.MaxLength is not { } max) return;
+        if (Options.RejectWhenFull || Options.MaxLength is not { } max) return;
         ScanUnlocked(toTheEnd: true);
         foreach (var offset in _ready.RemoveOldestLowest(_ready.Count - max))
         {
@@ -773,6 +815,18 @@ public sealed class QueueLeaseEngine : IDisposable
         _watermark = min;
         _done.RemoveWhere(o => o < _watermark);
         return true;
+    }
+
+    /// <summary>The first offset of the log this queue may still read: what waits, is leased or delayed, or is unread.</summary>
+    internal long LowestNeeded()
+    {
+        if (_portable is not null) return long.MaxValue; // it keeps its own copies
+        lock (_gate)
+        {
+            // Read to the end, so that records of other topics do not count as unread.
+            ScanUnlocked(toTheEnd: true);
+            return _ready.InOrder().Select(r => r.Offset).Concat(_inFlight.Keys).Concat(_delayed.Keys).Append(_cursor).Min();
+        }
     }
 
     private LogRecord? ReadRecordUnlocked(long offset)

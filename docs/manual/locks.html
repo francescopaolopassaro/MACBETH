@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Distributed locks - MACBETH manual</title><link rel="stylesheet" href="style.css"></head>
+<body><header><a href="index.html"><img src="../logo-navbar.png" alt="MACBETH" style="height:90px"></a></header><main>
+<h1>Distributed locks</h1>
+<p>A lock lets one of several services do something at a time. It is a lease with a time limit, over the <a href="http.html">HTTP API</a> and the <a href="line-protocol.html">line protocol</a>, the same on both servers. From version 0.2.1; waiting, the line commands, the SDK helpers and locks in a cluster without a database are in the sources, not yet in the published packages.</p>
+<table>
+<tr><th>Request</th><th>Answer</th></tr>
+<tr><td><code>POST /api/v1/state/locks/{name}</code> with <code>{"tenant":"acme","owner":"worker-1","ttlSeconds":30}</code></td><td><b>200</b> <code>{"name","acquired":true,"owner","token"}</code>, or <b>409</b> <code>{"name","acquired":false}</code> when another owner holds it. The same owner renews with the same request and keeps the token. Default ttl: 30 s. With <code>"waitMs"</code> (at most 60000) the request waits for the lock; callers of one server are served in the order they came.</td></tr>
+<tr><td><code>DELETE /api/v1/state/locks/{name}?tenant=acme&amp;owner=worker-1</code></td><td><b>200</b> released, or <b>409</b> when this owner does not hold it.</td></tr>
+<tr><td><code>GET /api/v1/state/locks/{name}?tenant=acme</code></td><td><code>{"name","held","owner","token"}</code></td></tr>
+</table>
+<h2>Use</h2>
+<pre><code>curl -X POST http://localhost:8080/api/v1/state/locks/nightly-report \
+  -H "X-Api-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"tenant":"acme","owner":"worker-1","ttlSeconds":30}'</code></pre>
+<p>Renew well before the time runs out (for example every third of it), and stop working if a renewal answers 409. Give each process its own owner name. Taking again with the same owner renews: there is no count, one release frees it.</p>
+<h2>From a program</h2>
+<p>Line protocol: <code>LOCK tenant name owner ttlMs [waitMs]</code> answers <code>OK &lt;token&gt;</code> or <code>BUSY</code>; <code>UNLOCK tenant name owner</code> answers <code>OK</code> or <code>ERR not held</code>. Names are single words.</p>
+<pre><code>// .NET (Macbeth.Sdk), either server: renewed until disposed
+await using var client = await MacbethRustClient.ConnectAsync("localhost", 1884);
+await using var held = await client.AcquireLockAsync("acme", "nightly-report",
+    TimeSpan.FromSeconds(30), wait: TimeSpan.FromSeconds(10));
+if (held is null) return;                       // another has it
+await store.WriteAsync(report, held.Token, held.Lost);
+
+// Rust (macbeth-client)
+let token = client.lock("acme", "nightly-report", "worker-1", ttl, wait)?;
+client.unlock("acme", "nightly-report", "worker-1")?;</code></pre>
+<p>The .NET handle cancels <code>Lost</code> when a renewal fails. While a call waits, its connection is busy: use one connection for waiting and another for work.</p>
+<h2>The fencing token</h2>
+<p>A process can stall (a long pause, a lost network) past the end of its lease and go on believing it holds the lock. The <code>token</code> grows with every new acquisition: send it with each write to the protected resource and have the resource refuse a token lower than one it has already seen. Without that check the lock is only advisory.</p>
+<h2>Where the locks are</h2>
+<table>
+<tr><th>State</th><th>Locks</th></tr>
+<tr><td>PostgreSQL (table <code>macbeth_locks</code>)</td><td>Shared by every server on the database; they and their tokens survive restarts.</td></tr>
+<tr><td>Redis (<code>macbeth:{tenant}:lock:{name}</code>, <code>macbeth:{tenant}:fence:{name}</code>)</td><td>Shared by every server on the Redis. They survive as much as Redis does: with its persistence off, or after a failover to a replica that was behind, a lock or a token can be lost.</td></tr>
+<tr><td>Memory, one server</td><td>Lost on restart.</td></tr>
+<tr><td>Memory, <a href="cluster.html">cluster</a></td><td>In the replicated log: every node has them, and they and their tokens outlive the leader, also in a cluster that mixes .NET (<code>Portable</code>) and Rust. Ask the leader; other nodes answer <b>503</b>. The time to live is measured by the clock of the leader, so keep the clocks of the nodes synchronised. From .NET code: <code>broker.ClusterLocks</code>.</td></tr>
+</table>
+<p>Several separate servers without a cluster and without a shared database each have their own locks.</p>
+<h2>Limits</h2>
+<p>Callers waiting on different servers that share a database are not ordered among themselves. Tested on both servers, with one real Redis and one real PostgreSQL shared by the two, three-node clusters and a mixed cluster (<code>LockTests</code>, <code>MixedClusterTests</code>); not tested under network partitions of the database.</p>
+</main></body>
+</html>

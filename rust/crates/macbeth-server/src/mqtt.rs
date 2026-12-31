@@ -1,11 +1,14 @@
-//! MQTT 3.1.1 broker for the Rust server (QoS 0 and 1). Every publish is also appended to the durable log.
-//! Supported: CONNECT, PUBLISH (QoS 0, 1), PUBACK, SUBSCRIBE and UNSUBSCRIBE with wildcards, PINGREQ, DISCONNECT.
+//! MQTT 3.1.1 and 5 broker for the Rust server. Every publish is also appended to the durable log.
+//! MQTT 5: reason codes, message properties, session and message expiry, will delay, subscription options, topic
+//! aliases both ways, receive maximum and maximum packet size, shared subscriptions, subscription identifiers and
+//! SCRAM-SHA-256. Not: server redirection.
 //! Authentication: when a users file is configured, CONNECT must carry a username and a password that match a
-//! `pbkdf2-sha256` hash in it (the same format as the .NET `PasswordHasher`). Without a users file, anonymous
+//! `pbkdf2-sha256` hash or a `scram-sha-256` verifier in it (the same formats as the .NET `PasswordHasher`). Without a users file, anonymous
 //! clients are accepted, as before.
-//! Not yet: QoS 2, retained messages, last will delivery, session persistence, topic ACLs.
 
+use macbeth_core::password::ScramExchange;
 use crate::admin::Kept;
+use crate::mqtt_props as props;
 use crate::mqtt_tls::{Link, LinkReader};
 use crate::State;
 use rustls::ServerConfig;
@@ -13,7 +16,7 @@ use macbeth_core::acl::{Acl, Action};
 use macbeth_core::{is_valid_filter, is_valid_topic_name, matches, Envelope};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use crate::Slot;
 use std::net::{TcpListener, TcpStream};
@@ -32,8 +35,14 @@ const SUBSCRIBE: u8 = 8;
 const UNSUBSCRIBE: u8 = 10;
 const PINGREQ: u8 = 12;
 const DISCONNECT: u8 = 14;
+const AUTH: u8 = 15;
+const SCRAM: &str = "SCRAM-SHA-256";
 
-const MAX_PACKET: usize = 256 * 1024;
+const MAX_PACKET: usize = 1024 * 1024;
+/// QoS 2 publishes of one client waiting for PUBREL (announced to MQTT 5 clients as their receive maximum).
+const MAX_INBOUND_QOS2: usize = 100;
+/// Topic aliases an MQTT 5 client may use.
+const TOPIC_ALIAS_MAXIMUM: u16 = 16;
 
 /// Encodes the MQTT "remaining length" variable-length integer.
 pub fn encode_remaining(mut len: usize) -> Vec<u8> {
@@ -70,6 +79,30 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
+/// An error with the reason code an MQTT 5 client is told before the connection closes.
+#[derive(Debug)]
+struct Refusal(u8, &'static str);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.1)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn refusal(reason: u8, message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, Refusal(reason, message))
+}
+
+/// The reason code for a failed read or packet: what the error says, keep alive timeout, or protocol error.
+fn reason_of(error: &io::Error) -> u8 {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => 0x8D,
+        _ => error.get_ref().and_then(|e| e.downcast_ref::<Refusal>()).map_or(0x82, |r| r.0),
+    }
+}
+
 /// One complete control packet: type (high nibble of the first byte), flags (low nibble) and body.
 pub struct Packet {
     pub kind: u8,
@@ -82,7 +115,7 @@ pub fn read_packet(r: &mut impl Read) -> io::Result<Packet> {
     r.read_exact(&mut first)?;
     let len = read_remaining(r)?;
     if len > MAX_PACKET {
-        return Err(invalid("packet too large"));
+        return Err(refusal(0x95, "packet too large"));
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body)?;
@@ -140,6 +173,19 @@ impl<'a> Cursor<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|_| invalid("string is not UTF-8"))
     }
 
+    /// An MQTT 5 property list: its length as a variable integer, then the properties.
+    fn properties(&mut self) -> io::Result<&'a [u8]> {
+        let mut length = 0usize;
+        for shift in [0, 7, 14, 21] {
+            let byte = self.u8()?;
+            length |= usize::from(byte & 0x7F) << shift;
+            if byte & 0x80 == 0 {
+                return self.take(length);
+            }
+        }
+        Err(invalid("malformed property length"))
+    }
+
     fn rest(&mut self) -> &'a [u8] {
         let slice = &self.data[self.pos..];
         self.pos = self.data.len();
@@ -167,6 +213,11 @@ pub struct Connect {
     pub password: Option<String>,
     pub will: Option<Will>,
     pub clean_session: bool,
+    /// Protocol level: 4 (3.1.1) or 5.
+    pub level: u8,
+    /// MQTT 5: the properties of CONNECT and of the will, as on the wire.
+    pub properties: Vec<u8>,
+    pub will_properties: Vec<u8>,
 }
 
 pub fn parse_connect(body: &[u8]) -> io::Result<Connect> {
@@ -174,16 +225,22 @@ pub fn parse_connect(body: &[u8]) -> io::Result<Connect> {
     if c.string()? != "MQTT" {
         return Err(invalid("protocol name must be MQTT"));
     }
-    if c.u8()? != 4 {
-        return Err(invalid("only MQTT 3.1.1 (level 4) is supported"));
+    let level = c.u8()?;
+    if level != 4 && level != 5 {
+        return Err(invalid("only MQTT 3.1.1 (level 4) and 5 are supported"));
     }
     let flags = c.u8()?;
     if flags & 0x01 != 0 {
         return Err(invalid("reserved connect flag set"));
     }
     let keep_alive = c.u16()?;
+    let properties = if level == 5 { c.properties()?.to_vec() } else { Vec::new() };
     let client_id = c.string()?;
+    let mut will_properties = Vec::new();
     let will = if flags & 0x04 != 0 {
+        if level == 5 {
+            will_properties = c.properties()?.to_vec();
+        }
         let topic = c.string()?;
         let payload = c.lp_bytes()?.to_vec();
         let qos = (flags >> 3) & 0x03;
@@ -203,7 +260,7 @@ pub fn parse_connect(body: &[u8]) -> io::Result<Connect> {
     } else {
         None
     };
-    Ok(Connect { client_id, keep_alive, username, password, will, clean_session: flags & 0x02 != 0 })
+    Ok(Connect { client_id, keep_alive, username, password, will, clean_session: flags & 0x02 != 0, level, properties, will_properties })
 }
 
 /// Where a connection's bytes go: the plain socket, or the TLS link that encrypts them.
@@ -235,23 +292,94 @@ pub struct Conn {
     pub id: String,
     /// Authenticated user name, empty for anonymous clients. ACL rules are checked against it.
     pub user: String,
+    /// An empty entry tells the writer to close the connection once the rest is written.
     outbound: SyncSender<Vec<u8>>,
     packet_ids: AtomicU64,
     /// Last will still pending. Cleared by DISCONNECT.
     will: Mutex<Option<Will>>,
+    will_properties: Vec<u8>,
     /// QoS 2 packet ids received but not yet released by PUBREL: a repeat with the same id is not delivered again.
     inbound_qos2: Mutex<std::collections::HashSet<u16>>,
-    /// CONNECT clean session flag. A persistent session (false) outlives the connection.
-    clean_session: bool,
+    /// Protocol level: 4 or 5.
+    level: u8,
+    /// True when a session is kept for this connection. Set when it is opened.
+    persistent: AtomicBool,
+    /// MQTT 5 session expiry interval, in seconds.
+    expiry: AtomicU32,
+    /// The limits of an MQTT 5 client: messages above QoS 0 not yet acknowledged, and bytes of one packet.
+    receive_maximum: usize,
+    max_packet: usize,
+    flight: Mutex<Flight>,
+    /// MQTT 5 topic aliases the client has set.
+    aliases: Mutex<HashMap<u16, String>>,
+    /// Set when the connection authenticated with SCRAM; then the exchange of a re-authentication under way.
+    scram: bool,
+    reauthentication: Mutex<Option<ScramExchange>>,
     /// Used to close this connection when another one takes over its client id.
     socket: TcpStream,
 }
 
+/// Flow control towards a client that limits what it takes: ids sent, and messages waiting for room.
+#[derive(Default)]
+struct Flight {
+    sent: std::collections::HashSet<u16>,
+    waiting: std::collections::VecDeque<(u16, Vec<u8>)>,
+}
+
 impl Conn {
+    fn v5(&self) -> bool {
+        self.level == 5
+    }
+
+    fn persistent(&self) -> bool {
+        self.persistent.load(Ordering::Relaxed)
+    }
+
     /// Queues a delivery from another thread without waiting. A full queue means a slow consumer: it is disconnected.
     fn offer(&self, bytes: Vec<u8>) {
         if let Err(TrySendError::Full(_)) = self.outbound.try_send(bytes) {
             let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Sends a message above QoS 0, holding it back while the client has as many as it accepts.
+    fn offer_publish(&self, id: u16, bytes: Vec<u8>) {
+        self.publish_in_flight(id, bytes, false);
+    }
+
+    /// As `offer_publish`; `wait` (only on this connection's own thread) waits for room instead of giving up.
+    fn publish_in_flight(&self, id: u16, bytes: Vec<u8>, wait: bool) {
+        let go = |bytes: Vec<u8>| {
+            if wait {
+                let _ = self.outbound.send(bytes);
+            } else {
+                self.offer(bytes);
+            }
+        };
+        if self.receive_maximum >= usize::from(u16::MAX) {
+            return go(bytes);
+        }
+        let mut flight = self.flight.lock().unwrap();
+        if flight.sent.len() < self.receive_maximum {
+            flight.sent.insert(id);
+            drop(flight);
+            go(bytes);
+        } else {
+            if flight.waiting.len() >= MAX_PENDING_PER_SESSION {
+                flight.waiting.pop_front();
+            }
+            flight.waiting.push_back((id, bytes));
+        }
+    }
+
+    /// The client is done with this id: the next message waiting goes out.
+    fn completed(&self, id: u16) {
+        let mut flight = self.flight.lock().unwrap();
+        if flight.sent.remove(&id) {
+            if let Some((next, bytes)) = flight.waiting.pop_front() {
+                flight.sent.insert(next);
+                self.offer(bytes);
+            }
         }
     }
 
@@ -260,8 +388,40 @@ impl Conn {
         self.outbound.send(bytes.to_vec()).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection is closed"))
     }
 
+    /// Closes the connection, telling an MQTT 5 client why.
+    fn end(&self, reason: u8) {
+        let told = self.v5() && self.outbound.try_send(packet(DISCONNECT << 4, &[reason])).is_ok() && self.outbound.try_send(Vec::new()).is_ok();
+        if !told {
+            let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        } else if let Ok(socket) = self.socket.try_clone() {
+            // For a client that does not read.
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(2));
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            });
+        }
+    }
+
     fn next_packet_id(&self) -> u16 {
         ((self.packet_ids.fetch_add(1, Ordering::Relaxed) % 65_535) + 1) as u16
+    }
+
+    /// The PUBLISH of a message for this client; None when it expired or is larger than the client takes.
+    fn publish_packet(&self, message: &Queued, qos: u8, id: u16, duplicate: bool) -> Option<Vec<u8>> {
+        let properties = props::for_delivery(&message.properties, message.at_ms, crate::now_ms())?;
+        let mut body = Vec::new();
+        put_string(&mut body, &message.topic);
+        if qos > 0 {
+            body.extend(id.to_be_bytes());
+        }
+        if self.v5() {
+            body.extend(encode_remaining(properties.len()));
+            body.extend(properties);
+        }
+        body.extend_from_slice(&message.payload);
+        let first = (PUBLISH << 4) | (qos << 1) | u8::from(message.retain) | if duplicate { 0x08 } else { 0 };
+        let bytes = packet(first, &body);
+        (bytes.len() <= self.max_packet).then_some(bytes)
     }
 }
 
@@ -269,6 +429,70 @@ struct Subscription {
     conn: Arc<Conn>,
     filter: String,
     qos: u8,
+    /// MQTT 5 subscription options (no local, retain as published, retain handling); 0 for 3.1.1.
+    options: u8,
+    /// MQTT 5 subscription identifier; 0 for none.
+    identifier: u32,
+}
+
+const NO_LOCAL: u8 = 0x04;
+/// Prefix of a shared subscription: `$share/group/filter`.
+const SHARE_PREFIX: &str = "$share/";
+
+/// The filter inside a shared subscription; None when the group or the filter is missing.
+fn shared_filter(subscription: &str) -> Option<&str> {
+    let (group, filter) = subscription.strip_prefix(SHARE_PREFIX)?.split_once('/')?;
+    (!group.is_empty() && !group.contains(['+', '#']) && !filter.is_empty()).then_some(filter)
+}
+
+/// The topic aliases the server gives to a client, applied as the packets are written: the first topics sent take
+/// them, and later packets of the same topic carry the alias alone.
+fn alias_publish(bytes: Vec<u8>, aliases: &mut HashMap<Vec<u8>, u16>, maximum: u16, max_packet: usize) -> Vec<u8> {
+    if maximum == 0 || bytes.first().is_none_or(|first| first >> 4 != PUBLISH) {
+        return bytes;
+    }
+    let rewritten = (|| -> Option<(Vec<u8>, Vec<u8>, u16, bool)> {
+        let mut c = Cursor::new(&bytes[1..]);
+        while c.u8().ok()? & 0x80 != 0 {}
+        let topic = c.lp_bytes().ok()?.to_vec();
+        let id = if (bytes[0] >> 1) & 0x03 > 0 { Some(c.u16().ok()?) } else { None };
+        let properties = c.properties().ok()?;
+        let (alias, known) = match aliases.get(&topic) {
+            Some(alias) => (*alias, true),
+            None if aliases.len() < usize::from(maximum) => (aliases.len() as u16 + 1, false),
+            None => return None,
+        };
+        let mut body = Vec::new();
+        let name: &[u8] = if known { &[] } else { &topic };
+        body.extend((name.len() as u16).to_be_bytes());
+        body.extend_from_slice(name);
+        if let Some(id) = id {
+            body.extend(id.to_be_bytes());
+        }
+        let mut with_alias = properties.to_vec();
+        props::put(&mut with_alias, props::TOPIC_ALIAS, &alias.to_be_bytes());
+        body.extend(encode_remaining(with_alias.len()));
+        body.extend(with_alias);
+        body.extend_from_slice(c.rest());
+        Some((packet(bytes[0], &body), topic, alias, known))
+    })();
+    match rewritten {
+        // Adding the alias must not make the packet larger than the client takes.
+        Some((packet, topic, alias, known)) if packet.len() <= max_packet => {
+            if !known {
+                aliases.insert(topic, alias);
+            }
+            packet
+        }
+        _ => bytes,
+    }
+}
+const AS_PUBLISHED: u8 = 0x08;
+
+/// A will waiting for its delay.
+struct PendingWill {
+    will: Will,
+    properties: Vec<u8>,
 }
 
 pub struct Broker {
@@ -287,19 +511,52 @@ pub struct Broker {
     appended: AtomicU64,
     /// The current connection of each client id. Locked before `subs` and `sessions`.
     live: Mutex<HashMap<String, Arc<Conn>>>,
+    /// MQTT 5 wills waiting for their delay, by client id.
+    wills: Mutex<HashMap<String, (u64, PendingWill)>>,
+    will_numbers: AtomicU64,
+    /// What unknown SCRAM users are challenged with.
+    scram_secret: [u8; 32],
+    /// Whose turn it is in each shared subscription.
+    turns: Mutex<HashMap<String, u64>>,
 }
 
-/// Per client id, for clean_session = 0: subscriptions kept across connections, and messages (QoS 1 and 2)
-/// waiting for the client while it is offline. The queue is bounded: the oldest message is dropped first.
+/// A message for a client: as published, with the QoS and the retain flag it is delivered with.
+#[derive(Clone)]
+struct Queued {
+    topic: String,
+    payload: Vec<u8>,
+    qos: u8,
+    retain: bool,
+    /// What travels with an MQTT 5 message, and when it was published (for its expiry).
+    properties: Vec<u8>,
+    at_ms: u64,
+}
+
+impl Queued {
+    /// The end of its line in the sessions file.
+    fn more(&self) -> String {
+        if !self.retain && self.properties.is_empty() {
+            return String::new();
+        }
+        format!(" {} {} {}", u8::from(self.retain), crate::b64_encode(&self.properties), self.at_ms)
+    }
+}
+
+/// What is kept per client id (clean_session = 0, or an MQTT 5 session expiry above 0): subscriptions across
+/// connections, and messages (QoS 1 and 2) waiting for the client while it is offline. The queue is bounded: the
+/// oldest message is dropped first.
 #[derive(Default)]
 struct Session {
     /// User that created the session: another user with the same client id starts a new one.
     user: String,
-    subs: Vec<(String, u8)>,
-    pending: std::collections::VecDeque<(String, Vec<u8>, u8)>,
+    /// Filter, granted QoS, subscription options, subscription identifier.
+    subs: Vec<(String, u8, u8, u32)>,
+    pending: std::collections::VecDeque<Queued>,
     online: bool,
     /// When the client went away, in Unix milliseconds; 0 while it is connected.
     offline_since: u64,
+    /// MQTT 5 session expiry interval in seconds; None for a 3.1.1 session.
+    expiry: Option<u32>,
     /// Sent with QoS 1 or 2 and not acknowledged yet: sent again at the next connection (MQTT 3.1.1, 4.4).
     inflight: Vec<InFlight>,
 }
@@ -307,41 +564,45 @@ struct Session {
 #[derive(Clone)]
 struct InFlight {
     id: u16,
-    qos: u8,
     /// PUBREC received: only PUBREL is left to do.
     released: bool,
-    topic: String,
-    payload: Vec<u8>,
+    /// Held back by the receive maximum when the connection ended: the next send is the first one.
+    unsent: bool,
+    message: Queued,
 }
 
 impl InFlight {
-    fn packet(&self, duplicate: bool) -> Vec<u8> {
+    fn packet(&self, conn: &Conn, duplicate: bool) -> Option<Vec<u8>> {
         if self.released {
-            return packet((PUBREL << 4) | 0x02, &self.id.to_be_bytes());
+            return Some(packet((PUBREL << 4) | 0x02, &self.id.to_be_bytes()));
         }
-        let mut body = Vec::new();
-        put_string(&mut body, &self.topic);
-        body.extend(self.id.to_be_bytes());
-        body.extend_from_slice(&self.payload);
-        packet(0x30 | (self.qos << 1) | if duplicate { 0x08 } else { 0 }, &body)
+        conn.publish_packet(&self.message, self.message.qos, self.id, duplicate && !self.unsent)
     }
 
     fn line(&self, client: &str) -> String {
         format!(
-            "F {} {} {} {} {}\n{}",
+            "F {} {} {} {} {}{}\n{}",
             crate::b64_encode(client.as_bytes()),
             self.id,
-            self.qos,
-            crate::b64_encode(self.topic.as_bytes()),
-            crate::b64_encode(&self.payload),
+            self.message.qos,
+            crate::b64_encode(self.message.topic.as_bytes()),
+            crate::b64_encode(&self.message.payload),
+            self.message.more(),
             if self.released { format!("R {} {}\n", crate::b64_encode(client.as_bytes()), self.id) } else { String::new() }
         )
     }
 }
 
 impl Session {
+    /// How long the session is kept after its client left, in milliseconds; None for ever.
+    fn expiry_ms(&self, cap_ms: u64) -> Option<u64> {
+        let own = self.expiry.filter(|s| *s != u32::MAX).map(|s| u64::from(s) * 1000);
+        let cap = (cap_ms > 0).then_some(cap_ms);
+        own.into_iter().chain(cap).min()
+    }
+
     /// Records a message about to be sent, with a packet id not used by another one in flight.
-    fn track(&mut self, conn: &Conn, topic: &str, payload: &[u8], qos: u8) -> InFlight {
+    fn track(&mut self, conn: &Conn, message: Queued) -> InFlight {
         let mut id = conn.next_packet_id();
         while self.inflight.iter().any(|f| f.id == id) {
             id = conn.next_packet_id();
@@ -349,7 +610,7 @@ impl Session {
         if self.inflight.len() >= MAX_PENDING_PER_SESSION {
             self.inflight.remove(0);
         }
-        let message = InFlight { id, qos, released: false, topic: topic.to_string(), payload: payload.to_vec() };
+        let message = InFlight { id, released: false, unsent: false, message };
         self.inflight.push(message.clone());
         message
     }
@@ -357,19 +618,26 @@ impl Session {
 
 const MAX_PENDING_PER_SESSION: usize = 1000;
 
-/// Sends one message to one connection, with a packet id when the QoS is above 0.
-fn deliver(conn: &Conn, topic: &str, payload: &[u8], granted: u8) {
-    let mut body = Vec::new();
-    put_string(&mut body, topic);
-    let first = if granted == 0 {
-        0x30
-    } else {
-        body.extend(conn.next_packet_id().to_be_bytes());
-        0x30 | (granted << 1)
-    };
-    body.extend_from_slice(payload);
+/// A member of a shared subscription; without a connection when it is away.
+struct Member {
+    client: String,
+    conn: Option<Arc<Conn>>,
+    qos: u8,
+    options: u8,
+    identifier: u32,
+}
+
+/// Sends one message to one connection that keeps no session.
+fn deliver(conn: &Conn, message: &Queued) {
+    let id = if message.qos == 0 { 0 } else { conn.next_packet_id() };
     // A client that has gone away must not stop the others.
-    conn.offer(packet(first, &body));
+    if let Some(bytes) = conn.publish_packet(message, message.qos, id, false) {
+        if message.qos == 0 {
+            conn.offer(bytes);
+        } else {
+            conn.offer_publish(id, bytes);
+        }
+    }
 }
 
 /// Loads a users file: one `name:hash` per line; blank lines and lines starting with `#` are ignored.
@@ -383,8 +651,8 @@ pub fn load_users(text: &str) -> io::Result<HashMap<String, String>> {
         let Some((name, hash)) = line.split_once(':') else {
             return Err(invalid(&format!("users file line {}: expected name:hash", n + 1)));
         };
-        if name.is_empty() || !hash.starts_with("pbkdf2-sha256$") {
-            return Err(invalid(&format!("users file line {}: hash must be pbkdf2-sha256", n + 1)));
+        if name.is_empty() || !macbeth_core::password::is_hash(hash) {
+            return Err(invalid(&format!("users file line {}: hash must be pbkdf2-sha256 or scram-sha-256", n + 1)));
         }
         users.insert(name.to_string(), hash.to_string());
     }
@@ -401,20 +669,67 @@ impl Broker {
             tls,
             sessions: Mutex::new(load_sessions(&state.sessions_file)),
             live: Mutex::new(HashMap::new()),
+            wills: Mutex::default(),
+            will_numbers: AtomicU64::new(0),
+            turns: Mutex::default(),
+            scram_secret: random(),
             appended: AtomicU64::new(0),
             state,
         }
     }
 
-    /// Publishes the last will of a connection that ended without DISCONNECT. The will is taken once.
-    fn publish_will(&self, conn: &Conn) {
+    /// The last will of a connection that ended without DISCONNECT (or, in MQTT 5, with one that asks for it). The
+    /// will is taken once. MQTT 5 can delay it, and a client back in time cancels it.
+    fn publish_will(self: &Arc<Self>, conn: &Arc<Conn>) {
         let Some(will) = conn.will.lock().unwrap().take() else { return };
         if !self.state.acl.read().unwrap().is_allowed(&conn.user, Action::Publish, &will.topic) {
             return;
         }
-        if self.publish(&will.topic, &will.payload, will.qos).is_ok() && will.retain {
-            let _ = self.state.set_retained(&will.topic, &will.payload, None);
+        let list = props::read(&conn.will_properties).unwrap_or_default();
+        let delay = props::number(&list, props::WILL_DELAY).unwrap_or(0).min(conn.expiry.load(Ordering::Relaxed));
+        let pending = PendingWill { properties: props::travelling(&list, will.retain, self.origin(conn), will.qos), will };
+        if delay == 0 {
+            return self.send_will(pending);
         }
+        if self.live.lock().unwrap().get(&conn.id).is_some_and(|c| !Arc::ptr_eq(c, conn)) {
+            return; // the client is back already
+        }
+        let number = self.will_numbers.fetch_add(1, Ordering::Relaxed);
+        self.wills.lock().unwrap().insert(conn.id.clone(), (number, pending));
+        let (weak, client) = (Arc::downgrade(self), conn.id.clone());
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(u64::from(delay)));
+            let Some(broker) = weak.upgrade() else { return };
+            let due = {
+                let mut wills = broker.wills.lock().unwrap();
+                wills.get(&client).is_some_and(|w| w.0 == number).then(|| wills.remove(&client)).flatten()
+            };
+            if let Some((_, pending)) = due {
+                broker.send_will(pending);
+            }
+        });
+    }
+
+    /// The client is back: with its session the will is dropped, with a new one it is published now.
+    fn cancel_will(&self, client: &str, publish_now: bool) {
+        let waiting = self.wills.lock().unwrap().remove(client);
+        if let Some((_, pending)) = waiting.filter(|_| publish_now) {
+            self.send_will(pending);
+        }
+    }
+
+    fn send_will(&self, pending: PendingWill) {
+        let PendingWill { will, properties } = pending;
+        // A cluster follower cannot publish: the will is lost.
+        if self.publish(&will.topic, &will.payload, will.qos, &properties).is_ok() && will.retain {
+            let _ = self.state.set_retained_with(&will.topic, &will.payload, None, &properties);
+        }
+    }
+
+    /// The client id of the publisher, when it has a subscription that must not receive its own messages.
+    fn origin<'a>(&self, conn: &'a Arc<Conn>) -> Option<&'a str> {
+        let mine = self.subs.lock().unwrap().iter().any(|s| Arc::ptr_eq(&s.conn, conn) && s.options & NO_LOCAL != 0);
+        mine.then_some(conn.id.as_str())
     }
 
     /// True when the CONNECT credentials are accepted.
@@ -426,58 +741,115 @@ impl Broker {
         }
     }
 
-    fn publish(&self, topic: &str, payload: &[u8], qos: u8) -> io::Result<()> {
+    fn publish(&self, topic: &str, payload: &[u8], qos: u8, properties: &[u8]) -> io::Result<()> {
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
         let envelope = Envelope::new(topic, payload.to_vec(), ts);
         // In a cluster the leader replicates it, and every node delivers it when it is committed. A follower
         // refuses, which closes the connection: MQTT 3.1.1 has no way to redirect.
         if let Some(cluster) = self.state.cluster.get() {
-            return cluster.publish(&envelope, qos).map(|_| ()).map_err(|e| io::Error::other(e.reply()));
+            return cluster.publish_with(&envelope, qos, properties).map(|_| ()).map_err(|e| io::Error::other(e.reply()));
         }
         // Durable first: a publish is acknowledged only once it is in the log.
         self.state.append(&envelope)?;
         self.state.feed(&envelope)?;
-        self.fan_out(topic, payload, qos)
+        self.fan_out(topic, payload, qos, properties)
     }
 
     /// Delivers a message that is already in the log.
-    fn fan_out(&self, topic: &str, payload: &[u8], qos: u8) -> io::Result<()> {
-
-        // One delivery per client, at the highest QoS among its matching subscriptions.
-        let mut targets: HashMap<String, (Arc<Conn>, u8)> = HashMap::new();
-        for s in self.subs.lock().unwrap().iter() {
-            if matches(&s.filter, topic) {
-                let granted = qos.min(s.qos);
-                targets
-                    .entry(s.conn.id.clone())
-                    .and_modify(|(_, q)| *q = (*q).max(granted))
-                    .or_insert((Arc::clone(&s.conn), granted));
-            }
+    fn fan_out(&self, topic: &str, payload: &[u8], qos: u8, properties: &[u8]) -> io::Result<()> {
+        let (retained, origin) = props::marks(properties);
+        let at_ms = crate::now_ms();
+        if props::for_delivery(properties, at_ms, at_ms).is_none() {
+            return Ok(()); // an expiry of 0: nothing to deliver
         }
-        for (conn, granted) in targets.values() {
-            if *granted > 0 && !conn.clean_session {
-                // Recorded before it is sent, so that it is sent again if no acknowledgement comes.
-                let mut sessions = self.sessions.lock().unwrap();
-                if let Some(session) = sessions.get_mut(&conn.id) {
-                    let message = session.track(conn, topic, payload, *granted);
-                    self.append_session_lines(&sessions, &message.line(&conn.id), true)?;
-                    conn.offer(message.packet(false));
-                    continue;
+        let wanted = |client: &str, filter: &str, options: u8| matches(filter, topic) && !(options & NO_LOCAL != 0 && origin == Some(client));
+        let message = |qos: u8, as_published: bool| Queued {
+            topic: topic.to_string(),
+            payload: payload.to_vec(),
+            qos,
+            retain: as_published && retained,
+            properties: properties.to_vec(),
+            at_ms,
+        };
+
+        // One delivery per client, at the highest QoS among its matching subscriptions; shared ones apart.
+        let mut targets: HashMap<String, (Arc<Conn>, u8, bool, Vec<u32>)> = HashMap::new();
+        // For each shared subscription that matches, the members connected now.
+        let mut groups: HashMap<String, Vec<Member>> = HashMap::new();
+        for s in self.subs.lock().unwrap().iter() {
+            if s.filter.starts_with(SHARE_PREFIX) {
+                if shared_filter(&s.filter).is_some_and(|inner| matches(inner, topic)) {
+                    let member = Member { client: s.conn.id.clone(), conn: Some(Arc::clone(&s.conn)), qos: s.qos, options: s.options, identifier: s.identifier };
+                    groups.entry(s.filter.clone()).or_default().push(member);
+                }
+            } else if wanted(&s.conn.id, &s.filter, s.options) {
+                let target = targets.entry(s.conn.id.clone()).or_insert_with(|| (Arc::clone(&s.conn), 0, false, Vec::new()));
+                target.1 = target.1.max(qos.min(s.qos));
+                target.2 |= s.options & AS_PUBLISHED != 0;
+                if s.identifier != 0 {
+                    target.3.push(s.identifier);
                 }
             }
-            deliver(conn, topic, payload, *granted);
+        }
+        // A group with nobody connected keeps the message for a member that is away.
+        for (client, session) in self.sessions.lock().unwrap().iter().filter(|(_, s)| !s.online) {
+            for (filter, member_qos, options, identifier) in &session.subs {
+                if shared_filter(filter).is_some_and(|inner| matches(inner, topic)) {
+                    let members = groups.entry(filter.clone()).or_default();
+                    if members.iter().all(|m| m.conn.is_none()) {
+                        members.push(Member { client: client.clone(), conn: None, qos: *member_qos, options: *options, identifier: *identifier });
+                    }
+                }
+            }
+        }
+
+        for (conn, granted, as_published, identifiers) in targets.values() {
+            let mut message = message(*granted, *as_published);
+            props::put_identifiers(&mut message.properties, identifiers);
+            self.send_to(conn, message, false)?;
+        }
+
+        let mut waiting: Vec<(String, Queued)> = Vec::new();
+        for (filter, mut members) in groups {
+            members.sort_by(|a, b| a.client.cmp(&b.client));
+            let turn = {
+                let mut turns = self.turns.lock().unwrap();
+                let turn = turns.entry(filter).or_default();
+                *turn += 1;
+                *turn - 1
+            };
+            let member = &members[(turn % members.len() as u64) as usize];
+            let mut message = message(qos.min(member.qos), member.options & AS_PUBLISHED != 0);
+            if member.identifier != 0 {
+                props::put_identifiers(&mut message.properties, &[member.identifier]);
+            }
+            match &member.conn {
+                Some(conn) => self.send_to(conn, message, false)?,
+                None if message.qos > 0 => waiting.push((member.client.clone(), message)),
+                None => {}
+            }
         }
 
         // Offline persistent sessions keep QoS 1 and 2 messages for their next connection.
         let mut sessions = self.sessions.lock().unwrap();
         let mut changed = false;
-        for (_, session) in sessions.iter_mut().filter(|(client, s)| !s.online && !targets.contains_key(*client)) {
-            let matched = session.subs.iter().filter(|(f, _)| matches(f, topic)).map(|(_, q)| qos.min(*q)).max();
-            if let Some(granted) = matched.filter(|g| *g > 0) {
+        for (client, session) in sessions.iter_mut().filter(|(client, s)| !s.online && !targets.contains_key(*client)) {
+            let matching: Vec<(u8, u8, u32)> =
+                session.subs.iter().filter(|(f, _, o, _)| !f.starts_with(SHARE_PREFIX) && wanted(client, f, *o)).map(|(_, q, o, i)| (qos.min(*q), *o, *i)).collect();
+            let granted = matching.iter().map(|m| m.0).max().unwrap_or(0);
+            if granted > 0 {
+                let mut message = message(granted, matching.iter().any(|m| m.1 & AS_PUBLISHED != 0));
+                let identifiers: Vec<u32> = matching.iter().map(|m| m.2).filter(|i| *i != 0).collect();
+                props::put_identifiers(&mut message.properties, &identifiers);
+                waiting.push((client.clone(), message));
+            }
+        }
+        for (client, message) in waiting {
+            if let Some(session) = sessions.get_mut(&client) {
                 if session.pending.len() >= MAX_PENDING_PER_SESSION {
                     session.pending.pop_front();
                 }
-                session.pending.push_back((topic.to_string(), payload.to_vec(), granted));
+                session.pending.push_back(message);
                 changed = true;
             }
         }
@@ -487,47 +859,97 @@ impl Broker {
         Ok(())
     }
 
-    /// Attaches a connection to its persistent session. Returns whether the session already existed, and the
-    /// packets to send after CONNACK: what was not acknowledged, then what was queued while offline.
-    fn open_session(&self, conn: &Arc<Conn>) -> (bool, Vec<Vec<u8>>) {
+    /// Sends one message to a connected client, recording it first when its session is kept.
+    fn send_to(&self, conn: &Arc<Conn>, message: Queued, wait: bool) -> io::Result<()> {
+        let qos = message.qos;
+        if qos > 0 && conn.persistent() {
+            // Recorded before it is sent, so that it is sent again if no acknowledgement comes.
+            let mut sessions = self.sessions.lock().unwrap();
+            if let Some(session) = sessions.get_mut(&conn.id) {
+                if conn.publish_packet(&message, qos, 1, false).is_none() {
+                    return Ok(()); // larger than the client takes
+                }
+                let tracked = session.track(conn, message);
+                self.append_session_lines(&sessions, &tracked.line(&conn.id), true)?;
+                drop(sessions);
+                if let Some(bytes) = tracked.packet(conn, false) {
+                    conn.publish_in_flight(tracked.id, bytes, wait);
+                }
+                return Ok(());
+            }
+        }
+        if !wait {
+            deliver(conn, &message);
+            return Ok(());
+        }
+        let id = if qos == 0 { 0 } else { conn.next_packet_id() };
+        if let Some(bytes) = conn.publish_packet(&message, qos, id, false) {
+            if qos == 0 {
+                conn.send(&bytes)?;
+            } else {
+                conn.publish_in_flight(id, bytes, true);
+            }
+        }
+        Ok(())
+    }
+
+    /// Attaches a connection to its session. Returns whether the session already existed, and the packets to send
+    /// after CONNACK, each with its packet id: what was not acknowledged, then what was queued while offline.
+    fn open_session(&self, conn: &Arc<Conn>, clean_start: bool) -> (bool, Vec<(u16, Vec<u8>)>) {
         let mut live = self.live.lock().unwrap();
         let mut subs = self.subs.lock().unwrap();
         // Session takeover: the server closes the older connection of the same client id (MQTT 3.1.1, 3.1.4).
         if let Some(old) = live.insert(conn.id.clone(), Arc::clone(conn)) {
             subs.retain(|s| !Arc::ptr_eq(&s.conn, &old));
-            let _ = old.socket.shutdown(std::net::Shutdown::Both);
+            old.end(0x8E);
         }
         self.state.mqtt_connected.store(live.len(), Ordering::Relaxed);
         self.expire_sessions();
         let mut sessions = self.sessions.lock().unwrap();
-        if conn.clean_session {
-            if sessions.remove(&conn.id).is_some() {
-                self.save_sessions_quietly(&sessions);
-            }
-            return (false, Vec::new());
+        // 3.1.1: kept unless the session is clean. 5: clean start discards, the interval says whether to keep.
+        let expiry = conn.v5().then(|| conn.expiry.load(Ordering::Relaxed));
+        let keep = expiry.map_or(!clean_start, |seconds| seconds > 0);
+        if clean_start && sessions.remove(&conn.id).is_some() {
+            self.save_sessions_quietly(&sessions);
         }
         if sessions.get(&conn.id).is_some_and(|s| s.user != conn.user) {
             sessions.remove(&conn.id);
         }
         let present = sessions.contains_key(&conn.id);
-        if !present && sessions.len() >= self.state.max_sessions {
-            return (false, Vec::new()); // served like a clean session: nothing is kept
+        if !present && (!keep || sessions.len() >= self.state.max_sessions) {
+            return (false, Vec::new()); // nothing is kept
         }
+        conn.persistent.store(true, Ordering::Relaxed);
         let session = sessions.entry(conn.id.clone()).or_default();
         session.user = conn.user.clone();
         session.online = true;
         session.offline_since = 0;
-        for (filter, qos) in &session.subs {
-            subs.push(Subscription { conn: Arc::clone(conn), filter: filter.clone(), qos: *qos });
+        let expiry_changed = session.expiry != expiry;
+        session.expiry = expiry;
+        for (filter, qos, options, identifier) in &session.subs {
+            subs.push(Subscription { conn: Arc::clone(conn), filter: filter.clone(), qos: *qos, options: *options, identifier: *identifier });
         }
         // New ids must not collide with those in flight.
         let highest = session.inflight.iter().map(|f| u64::from(f.id)).max().unwrap_or(0);
         conn.packet_ids.store(highest, Ordering::Relaxed);
-        let mut send: Vec<Vec<u8>> = session.inflight.iter().map(|f| f.packet(true)).collect();
+        let before = session.inflight.len();
+        let mut send = Vec::new();
+        // What has expired meanwhile, or is now too large, is forgotten.
+        session.inflight.retain_mut(|f| {
+            let bytes = f.packet(conn, true);
+            f.unsent = false;
+            bytes.map(|bytes| send.push((f.id, bytes))).is_some()
+        });
         let queued = std::mem::take(&mut session.pending);
-        let changed = !queued.is_empty();
-        for (topic, payload, qos) in queued {
-            send.push(session.track(conn, &topic, &payload, qos).packet(false));
+        let changed = !queued.is_empty() || before != session.inflight.len() || expiry_changed;
+        for message in queued {
+            if conn.publish_packet(&message, message.qos, 1, false).is_none() {
+                continue;
+            }
+            let tracked = session.track(conn, message);
+            if let Some(bytes) = tracked.packet(conn, false) {
+                send.push((tracked.id, bytes));
+            }
         }
         if present && !changed {
             self.note_presence(&sessions, &conn.id, 0);
@@ -539,12 +961,12 @@ impl Broker {
 
     /// Updates the message in flight with this id: `done` removes it, otherwise PUBREC was received.
     fn acknowledge(&self, conn: &Conn, id: u16, qos: u8, done: bool) {
-        if conn.clean_session {
+        if !conn.persistent() {
             return;
         }
         let mut sessions = self.sessions.lock().unwrap();
         let Some(session) = sessions.get_mut(&conn.id) else { return };
-        let Some(i) = session.inflight.iter().position(|f| f.id == id && f.qos == qos) else { return };
+        let Some(i) = session.inflight.iter().position(|f| f.id == id && f.message.qos == qos) else { return };
         if done {
             session.inflight.remove(i);
         } else {
@@ -573,7 +995,7 @@ impl Broker {
         Ok(())
     }
 
-    /// Ends a connection: clean sessions are forgotten; persistent ones keep their subscriptions and go offline.
+    /// Ends a connection: sessions that are not kept are forgotten; the others keep their subscriptions and go offline.
     fn close_session(&self, conn: &Arc<Conn>) {
         let mut live = self.live.lock().unwrap();
         let mut subs = self.subs.lock().unwrap();
@@ -584,10 +1006,11 @@ impl Broker {
         }
         live.remove(&conn.id);
         self.state.mqtt_connected.store(live.len(), Ordering::Relaxed);
-        let mine: Vec<(String, u8)> = subs.iter().filter(|s| Arc::ptr_eq(&s.conn, conn)).map(|s| (s.filter.clone(), s.qos)).collect();
+        let mine: Vec<(String, u8, u8, u32)> = subs.iter().filter(|s| Arc::ptr_eq(&s.conn, conn)).map(|s| (s.filter.clone(), s.qos, s.options, s.identifier)).collect();
         subs.retain(|s| !Arc::ptr_eq(&s.conn, conn));
         let mut sessions = self.sessions.lock().unwrap();
-        if conn.clean_session {
+        // MQTT 5, interval 0: the session ends here.
+        if !conn.persistent() || (conn.v5() && conn.expiry.load(Ordering::Relaxed) == 0) {
             if sessions.remove(&conn.id).is_some() {
                 self.save_sessions_quietly(&sessions);
             }
@@ -596,7 +1019,16 @@ impl Broker {
             session.online = false;
             session.offline_since = crate::now_ms();
             let since = session.offline_since;
-            self.note_presence(&sessions, &conn.id, since);
+            // What the receive maximum held back was never sent.
+            let held: Vec<u16> = conn.flight.lock().unwrap().waiting.iter().map(|w| w.0).collect();
+            session.inflight.iter_mut().filter(|f| held.contains(&f.id)).for_each(|f| f.unsent = true);
+            let changed = conn.v5() && session.expiry != Some(conn.expiry.load(Ordering::Relaxed));
+            if changed {
+                session.expiry = Some(conn.expiry.load(Ordering::Relaxed));
+                self.save_sessions_quietly(&sessions);
+            } else {
+                self.note_presence(&sessions, &conn.id, since);
+            }
         }
     }
 
@@ -609,14 +1041,11 @@ impl Broker {
 
     /// Forgets the kept sessions whose client has been away longer than the expiry, when one is set.
     fn expire_sessions(&self) {
-        let expiry = self.state.session_expiry_ms;
-        if expiry == 0 {
-            return;
-        }
+        let cap = self.state.session_expiry_ms;
         let now = crate::now_ms();
         let mut sessions = self.sessions.lock().unwrap();
         let before = sessions.len();
-        sessions.retain(|_, s| s.online || now.saturating_sub(s.offline_since) <= expiry);
+        sessions.retain(|_, s| s.online || s.expiry_ms(cap).is_none_or(|limit| now.saturating_sub(s.offline_since) <= limit));
         if sessions.len() != before {
             self.save_sessions_quietly(&sessions);
         }
@@ -630,37 +1059,46 @@ impl Broker {
         known || count < MAX_SUBSCRIPTIONS_PER_CONNECTION
     }
 
-    fn subscribe(&self, conn: &Arc<Conn>, filter: &str, qos: u8) {
+    /// Adds or replaces a subscription. Returns whether the connection had it already.
+    fn subscribe(&self, conn: &Arc<Conn>, filter: &str, qos: u8, options: u8, identifier: u32) -> bool {
         let live = self.live.lock().unwrap();
         if !live.get(&conn.id).is_some_and(|c| Arc::ptr_eq(c, conn)) {
-            return;
+            return false;
         }
         let mut subs = self.subs.lock().unwrap();
+        let before = subs.len();
         subs.retain(|s| !(Arc::ptr_eq(&s.conn, conn) && s.filter == filter));
-        subs.push(Subscription { conn: Arc::clone(conn), filter: filter.to_string(), qos });
-        if !conn.clean_session {
+        let existed = subs.len() != before;
+        subs.push(Subscription { conn: Arc::clone(conn), filter: filter.to_string(), qos, options, identifier });
+        if conn.persistent() {
             let mut sessions = self.sessions.lock().unwrap();
             if let Some(session) = sessions.get_mut(&conn.id) {
-                session.subs.retain(|(f, _)| f != filter);
-                session.subs.push((filter.to_string(), qos));
+                session.subs.retain(|(f, ..)| f != filter);
+                session.subs.push((filter.to_string(), qos, options, identifier));
                 self.save_sessions_quietly(&sessions);
             }
         }
+        existed
     }
 
-    fn unsubscribe(&self, conn: &Arc<Conn>, filter: &str) {
+    /// Returns whether there was such a subscription.
+    fn unsubscribe(&self, conn: &Arc<Conn>, filter: &str) -> bool {
         let live = self.live.lock().unwrap();
         if !live.get(&conn.id).is_some_and(|c| Arc::ptr_eq(c, conn)) {
-            return;
+            return false;
         }
-        self.subs.lock().unwrap().retain(|s| !(Arc::ptr_eq(&s.conn, conn) && s.filter == filter));
-        if !conn.clean_session {
+        let mut subs = self.subs.lock().unwrap();
+        let before = subs.len();
+        subs.retain(|s| !(Arc::ptr_eq(&s.conn, conn) && s.filter == filter));
+        let existed = subs.len() != before;
+        if conn.persistent() {
             let mut sessions = self.sessions.lock().unwrap();
             if let Some(session) = sessions.get_mut(&conn.id) {
-                session.subs.retain(|(f, _)| f != filter);
+                session.subs.retain(|(f, ..)| f != filter);
                 self.save_sessions_quietly(&sessions);
             }
         }
+        existed
     }
 
     /// Writes all persistent sessions to the sessions file: a full snapshot, replaced atomically.
@@ -697,60 +1135,93 @@ impl Broker {
     }
 }
 
+/// Random bytes; zeros if the system has none, which `ScramExchange` users must not accept (see `start_scram`).
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes);
+    bytes
+}
+
+fn authentication_data(data: &str) -> Vec<u8> {
+    let mut list = Vec::new();
+    props::put_string(&mut list, props::AUTHENTICATION_METHOD, SCRAM);
+    props::put_string(&mut list, props::AUTHENTICATION_DATA, data);
+    list
+}
+
+fn auth_packet(reason: u8, data: &str) -> Vec<u8> {
+    let list = authentication_data(data);
+    let mut body = vec![reason];
+    body.extend(encode_remaining(list.len()));
+    body.extend(list);
+    packet(AUTH << 4, &body)
+}
+
+/// The reason, method and data of an AUTH packet.
+fn read_auth(body: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let reason = *body.first()?;
+    let list = props::read(Cursor::new(&body[1..]).properties().ok()?)?;
+    let text = |id| props::value(&list, id).and_then(|v| v.get(2..)).unwrap_or_default();
+    Some((reason, text(props::AUTHENTICATION_METHOD), text(props::AUTHENTICATION_DATA)))
+}
+
+impl Broker {
+    fn start_scram(&self, client_first: &[u8]) -> Option<ScramExchange> {
+        let users = self.users.as_ref()?;
+        let nonce: [u8; 18] = random();
+        if nonce == [0; 18] {
+            return None; // no random numbers: nobody gets in this way
+        }
+        ScramExchange::start(client_first, |user| users.get(user).map(String::as_str), &self.scram_secret, &nonce)
+    }
+}
+
+/// AUTH on an open connection: the same user proves itself again.
+fn reauthenticate(broker: &Broker, conn: &Conn, body: &[u8]) -> io::Result<()> {
+    let auth = read_auth(body).filter(|(_, method, _)| conn.scram && *method == SCRAM.as_bytes());
+    let Some((reason, _, data)) = auth else { return Err(refusal(0x8C, "this connection did not authenticate with that method")) };
+    let mut under_way = conn.reauthentication.lock().unwrap();
+    let failed = || refusal(0x87, "authentication failed");
+    match reason {
+        0x19 if under_way.is_none() => {
+            let scram = broker.start_scram(data).filter(|s| s.user == conn.user).ok_or_else(failed)?;
+            conn.send(&auth_packet(0x18, &scram.challenge))?;
+            *under_way = Some(scram);
+            Ok(())
+        }
+        0x18 => {
+            let signature = under_way.take().and_then(|s| s.finish(data)).ok_or_else(failed)?;
+            conn.send(&auth_packet(0x00, &signature))
+        }
+        _ => Err(failed()),
+    }
+}
+
 /// Handles one packet. Returns Ok(false) when the client asked to disconnect.
 fn handle(broker: &Broker, conn: &Arc<Conn>, p: Packet) -> io::Result<bool> {
+    // MQTT 5 acknowledgements may carry a reason code: 0x80 and above is a failure.
+    let failed = |p: &Packet| conn.v5() && p.body.get(2).is_some_and(|reason| *reason >= 0x80);
     match p.kind {
         PUBLISH => {
-            let qos = (p.flags >> 1) & 0x03;
-            if qos == 3 {
-                return Err(invalid("PUBLISH QoS 3 is not valid"));
-            }
-            let mut c = Cursor::new(&p.body);
-            let topic = c.string()?;
-            let id = if qos > 0 { Some(c.u16()?) } else { None };
-            let payload = c.rest().to_vec();
-            if !is_valid_topic_name(&topic) {
-                return Err(invalid("invalid topic name"));
-            }
-            // A denied publish is dropped: not delivered and not logged. QoS 1 and 2 are still acknowledged.
-            let allowed = broker.state.acl.read().unwrap().is_allowed(&conn.user, Action::Publish, &topic);
-            match (qos, id) {
-                (2, Some(id)) => {
-                    // Exactly once: the first PUBLISH with this id is delivered, a repeat before PUBREL is not.
-                    let first_time = conn.inbound_qos2.lock().unwrap().insert(id);
-                    if first_time && allowed {
-                        broker.publish(&topic, &payload, qos)?;
-                        if p.flags & 0x01 != 0 {
-                            broker.state.set_retained(&topic, &payload, None)?;
-                        }
-                    }
-                    conn.send(&packet(PUBREC << 4, &id.to_be_bytes()))?;
-                }
-                _ => {
-                    if allowed {
-                        broker.publish(&topic, &payload, qos)?;
-                        if p.flags & 0x01 != 0 {
-                            broker.state.set_retained(&topic, &payload, None)?;
-                        }
-                    }
-                    if let Some(id) = id {
-                        conn.send(&packet(0x40, &id.to_be_bytes()))?; // PUBACK
-                    }
-                }
-            }
+            handle_publish(broker, conn, &p)?;
             Ok(true)
         }
         PUBACK => {
             let id = Cursor::new(&p.body).u16()?;
             broker.acknowledge(conn, id, 1, true);
+            conn.completed(id);
             Ok(true)
         }
         PUBREC => {
-            // Subscriber received our QoS 2 delivery: release it.
-            let mut c = Cursor::new(&p.body);
-            let id = c.u16()?;
-            broker.acknowledge(conn, id, 2, false);
-            conn.send(&packet((PUBREL << 4) | 0x02, &id.to_be_bytes()))?;
+            // Subscriber received our QoS 2 delivery: release it, unless it refused the message.
+            let id = Cursor::new(&p.body).u16()?;
+            if failed(&p) {
+                broker.acknowledge(conn, id, 2, true);
+                conn.completed(id);
+            } else {
+                broker.acknowledge(conn, id, 2, false);
+                conn.send(&packet((PUBREL << 4) | 0x02, &id.to_be_bytes()))?;
+            }
             Ok(true)
         }
         PUBREL => {
@@ -766,47 +1237,11 @@ fn handle(broker: &Broker, conn: &Arc<Conn>, p: Packet) -> io::Result<bool> {
         PUBCOMP => {
             let id = Cursor::new(&p.body).u16()?;
             broker.acknowledge(conn, id, 2, true);
+            conn.completed(id);
             Ok(true)
         }
         SUBSCRIBE => {
-            if p.flags != 0x02 {
-                return Err(invalid("SUBSCRIBE flags must be 0x02"));
-            }
-            let mut c = Cursor::new(&p.body);
-            let id = c.u16()?;
-            let mut granted = Vec::new();
-            let mut replay = Vec::new();
-            while !c.at_end() {
-                let filter = c.string()?;
-                let requested = c.u8()?;
-                if is_valid_filter(&filter)
-                    && requested <= 2
-                    && broker.state.acl.read().unwrap().is_allowed(&conn.user, Action::Subscribe, &filter)
-                    && broker.has_room_for(conn, &filter)
-                {
-                    let qos = requested.min(2);
-                    broker.subscribe(conn, &filter, qos);
-                    granted.push(qos);
-                    replay.push(filter);
-                } else {
-                    granted.push(0x80);
-                }
-            }
-            if granted.is_empty() {
-                return Err(invalid("SUBSCRIBE without topic filters"));
-            }
-            let mut body = id.to_be_bytes().to_vec();
-            body.extend(granted);
-            conn.send(&packet(0x90, &body))?; // SUBACK
-            // Retained messages go out after the SUBACK, with the retain flag set.
-            for filter in &replay {
-                for (topic, crate::admin::Kept { payload, .. }) in broker.state.retained_for(&filter) {
-                    let mut out = Vec::new();
-                    put_string(&mut out, &topic);
-                    out.extend(&payload);
-                    conn.send(&packet(0x31, &out))?;
-                }
-            }
+            handle_subscribe(broker, conn, &p)?;
             Ok(true)
         }
         UNSUBSCRIBE => {
@@ -815,11 +1250,20 @@ fn handle(broker: &Broker, conn: &Arc<Conn>, p: Packet) -> io::Result<bool> {
             }
             let mut c = Cursor::new(&p.body);
             let id = c.u16()?;
+            if conn.v5() {
+                c.properties()?;
+            }
+            let mut reasons = Vec::new();
             while !c.at_end() {
                 let filter = c.string()?;
-                broker.unsubscribe(conn, &filter);
+                reasons.push(if broker.unsubscribe(conn, &filter) { 0x00 } else { 0x11 });
             }
-            conn.send(&packet(0xB0, &id.to_be_bytes()))?; // UNSUBACK
+            let mut body = id.to_be_bytes().to_vec();
+            if conn.v5() {
+                body.push(0); // no properties
+                body.extend(reasons);
+            }
+            conn.send(&packet(0xB0, &body))?; // UNSUBACK
             Ok(true)
         }
         PINGREQ => {
@@ -827,13 +1271,187 @@ fn handle(broker: &Broker, conn: &Arc<Conn>, p: Packet) -> io::Result<bool> {
             Ok(true)
         }
         DISCONNECT => {
-            // A clean disconnect discards the last will.
-            conn.will.lock().unwrap().take();
+            handle_disconnect(conn, &p.body)?;
             Ok(false)
+        }
+        AUTH if conn.v5() => {
+            reauthenticate(broker, conn, &p.body)?;
+            Ok(true)
         }
         CONNECT => Err(invalid("second CONNECT on the same connection")),
         _ => Err(invalid("packet type not supported")),
     }
+}
+
+/// A clean disconnect discards the last will; MQTT 5 may ask for it, and may change the session expiry.
+fn handle_disconnect(conn: &Conn, body: &[u8]) -> io::Result<()> {
+    if !conn.v5() || body.first().is_none_or(|reason| *reason == 0) {
+        conn.will.lock().unwrap().take();
+    }
+    if !conn.v5() || body.len() < 2 {
+        return Ok(());
+    }
+    let list = props::read(Cursor::new(&body[1..]).properties()?).ok_or_else(|| invalid("malformed properties"))?;
+    if let Some(expiry) = props::number(&list, props::SESSION_EXPIRY) {
+        if expiry != 0 && conn.expiry.load(Ordering::Relaxed) == 0 {
+            return Err(invalid("the session expiry interval was 0 and cannot be changed now"));
+        }
+        conn.expiry.store(expiry, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+fn handle_publish(broker: &Broker, conn: &Arc<Conn>, p: &Packet) -> io::Result<()> {
+    let qos = (p.flags >> 1) & 0x03;
+    if qos == 3 {
+        return Err(invalid("PUBLISH QoS 3 is not valid"));
+    }
+    let mut c = Cursor::new(&p.body);
+    let mut topic = c.string()?;
+    let id = if qos > 0 { Some(c.u16()?) } else { None };
+    let list = if conn.v5() { props::read(c.properties()?).ok_or_else(|| invalid("malformed properties"))? } else { Vec::new() };
+    let payload = c.rest().to_vec();
+    if props::value(&list, props::SUBSCRIPTION_IDENTIFIER).is_some() {
+        return Err(invalid("a client does not send subscription identifiers"));
+    }
+    if let Some(alias) = props::number(&list, props::TOPIC_ALIAS) {
+        let alias = alias as u16;
+        if alias == 0 || alias > TOPIC_ALIAS_MAXIMUM {
+            return Err(refusal(0x94, "topic alias out of range"));
+        }
+        let mut aliases = conn.aliases.lock().unwrap();
+        if topic.is_empty() {
+            topic = aliases.get(&alias).cloned().ok_or_else(|| invalid("unknown topic alias"))?;
+        } else {
+            aliases.insert(alias, topic.clone());
+        }
+    }
+    if !is_valid_topic_name(&topic) {
+        return Err(invalid("invalid topic name"));
+    }
+    // A denied publish is dropped: not delivered and not logged. 3.1.1 still acknowledges, 5 says "not authorized".
+    let allowed = broker.state.acl.read().unwrap().is_allowed(&conn.user, Action::Publish, &topic);
+    let retain = p.flags & 0x01 != 0;
+    let forward = || -> io::Result<()> {
+        if !allowed {
+            return Ok(());
+        }
+        let travelling = props::travelling(&list, retain, broker.origin(conn), qos);
+        broker.publish(&topic, &payload, qos, &travelling)?;
+        if retain {
+            broker.state.set_retained_with(&topic, &payload, None, &travelling)?;
+        }
+        Ok(())
+    };
+    let denied = conn.v5() && !allowed;
+    let acknowledgement = |kind: u8, id: u16| {
+        let mut body = id.to_be_bytes().to_vec();
+        if denied {
+            body.push(0x87);
+        }
+        packet(kind << 4, &body)
+    };
+    match (qos, id) {
+        (2, Some(id)) => {
+            // Exactly once: the first PUBLISH with this id is delivered, a repeat before PUBREL is not.
+            let first_time = !denied && {
+                let mut inbound = conn.inbound_qos2.lock().unwrap();
+                if inbound.len() >= MAX_INBOUND_QOS2 && !inbound.contains(&id) {
+                    return Err(refusal(0x93, "too many QoS 2 publishes waiting for PUBREL"));
+                }
+                inbound.insert(id)
+            };
+            if first_time {
+                forward()?;
+            }
+            conn.send(&acknowledgement(PUBREC, id))?;
+        }
+        _ => {
+            forward()?;
+            if let Some(id) = id {
+                conn.send(&acknowledgement(PUBACK, id))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_subscribe(broker: &Broker, conn: &Arc<Conn>, p: &Packet) -> io::Result<()> {
+    if p.flags != 0x02 {
+        return Err(invalid("SUBSCRIBE flags must be 0x02"));
+    }
+    let v5 = conn.v5();
+    let mut c = Cursor::new(&p.body);
+    let id = c.u16()?;
+    let mut identifier = 0;
+    if v5 {
+        let list = props::read(c.properties()?).ok_or_else(|| invalid("malformed properties"))?;
+        let mut given = list.iter().filter(|p| p.0 == props::SUBSCRIPTION_IDENTIFIER).map(|p| props::variable(p.1));
+        if let Some(value) = given.next() {
+            identifier = value;
+            if identifier == 0 || given.next().is_some() {
+                return Err(invalid("one subscription identifier, not zero"));
+            }
+        }
+    }
+    let failure = |reason: u8| if v5 { reason } else { 0x80 };
+    let mut codes = Vec::new();
+    let mut replay = Vec::new();
+    while !c.at_end() {
+        let filter = c.string()?;
+        let byte = c.u8()?;
+        let (requested, options) = if v5 {
+            if byte & 0xC0 != 0 || byte & 0x03 == 3 || byte & 0x30 == 0x30 {
+                return Err(invalid("invalid subscription options"));
+            }
+            (byte & 0x03, byte & 0x3C)
+        } else {
+            (byte, 0)
+        };
+        let shared = filter.starts_with(SHARE_PREFIX);
+        if shared && options & NO_LOCAL != 0 {
+            return Err(invalid("no local is not allowed on a shared subscription"));
+        }
+        let inner = if shared { shared_filter(&filter) } else { Some(filter.as_str()) };
+        codes.push(if inner.is_none_or(|f| !is_valid_filter(f)) || requested > 2 {
+            failure(0x8F)
+        } else if !broker.state.acl.read().unwrap().is_allowed(&conn.user, Action::Subscribe, inner.unwrap_or_default()) {
+            failure(0x87)
+        } else if !broker.has_room_for(conn, &filter) {
+            failure(0x97)
+        } else {
+            let existed = broker.subscribe(conn, &filter, requested, options, identifier);
+            // Retain handling: 0 always, 1 only for a new subscription, 2 never. A shared subscription gets none.
+            let handling = (options >> 4) & 0x03;
+            if !shared && (handling == 0 || (handling == 1 && !existed)) {
+                replay.push((filter, options, requested));
+            }
+            requested
+        });
+    }
+    if codes.is_empty() {
+        return Err(invalid("SUBSCRIBE without topic filters"));
+    }
+    let mut body = id.to_be_bytes().to_vec();
+    if v5 {
+        body.push(0); // no properties
+    }
+    body.extend(codes);
+    conn.send(&packet(0x90, &body))?; // SUBACK
+    // Retained messages go out after the SUBACK, with the retain flag set.
+    for (filter, options, granted) in &replay {
+        for (topic, Kept { payload, mut properties, at_ms, .. }) in broker.state.retained_for(filter) {
+            if options & NO_LOCAL != 0 && props::marks(&properties).1 == Some(conn.id.as_str()) {
+                continue;
+            }
+            let qos = (*granted).min(props::retained_qos(&properties));
+            if identifier != 0 {
+                props::put_identifiers(&mut properties, &[identifier]);
+            }
+            broker.send_to(conn, Queued { topic, payload, qos, retain: true, properties, at_ms }, true)?;
+        }
+    }
+    Ok(())
 }
 
 /// Reads the retained-message file: the last line for each topic wins, and an empty payload clears the topic. A line
@@ -850,7 +1468,8 @@ pub(crate) fn load_retained(path: &std::path::Path) -> HashMap<String, Kept> {
         } else if let Some(payload) = crate::b64_decode(encoded) {
             let at_ms = fields.next().and_then(|t| t.parse().ok()).unwrap_or(0);
             let key = fields.next().filter(|k| *k != "-").and_then(crate::b64_decode).and_then(|k| String::from_utf8(k).ok());
-            map.insert(topic.to_string(), Kept { payload, key, at_ms });
+            let properties = fields.next().and_then(crate::b64_decode).unwrap_or_default();
+            map.insert(topic.to_string(), Kept { payload, key, at_ms, properties });
         }
     }
     if let Err(e) = write_retained(path, &map) {
@@ -862,7 +1481,11 @@ pub(crate) fn load_retained(path: &std::path::Path) -> HashMap<String, Kept> {
 fn retained_line(topic: &str, kept: Option<&Kept>) -> String {
     match kept {
         None => format!("{topic}\t\n"),
-        Some(k) => format!("{topic}\t{}\t{}\t{}\n", crate::b64_encode(&k.payload), k.at_ms, k.key.as_ref().map_or_else(|| "-".to_string(), |k| crate::b64_encode(k.as_bytes()))),
+        Some(k) => {
+            let key = k.key.as_ref().map_or_else(|| "-".to_string(), |k| crate::b64_encode(k.as_bytes()));
+            let more = if k.properties.is_empty() { String::new() } else { format!("\t{}", crate::b64_encode(&k.properties)) };
+            format!("{topic}\t{}\t{}\t{key}{more}\n", crate::b64_encode(&k.payload), k.at_ms)
+        }
     }
 }
 
@@ -915,9 +1538,11 @@ impl State {
 /// Session file format, one record per line, text fields in base64:
 ///   `C <client>`               starts a session
 ///   `U <user>`                 the user that owns it (empty for anonymous)
-///   `S <qos> <filter>`         a subscription of the session
+///   `S <qos> <filter> [options]`  a subscription of the session (options: MQTT 5)
+///   `E <seconds>`              MQTT 5 session expiry interval
 ///   `M <qos> <topic> <payload>` a message waiting for the client (payload may be empty)
 ///   `F <client> <id> <qos> <topic> <payload>`  sent, not acknowledged
+///   `M` and `F` end with `<retain> <properties> <time>` for a retained or MQTT 5 message
 ///   `R <client> <id>`          PUBREC received for it
 ///   `D <client> <id>`          acknowledged
 fn encode_sessions(sessions: &HashMap<String, Session>) -> String {
@@ -926,11 +1551,19 @@ fn encode_sessions(sessions: &HashMap<String, Session>) -> String {
         out.push_str(&format!("C {}\n", crate::b64_encode(client.as_bytes())));
         out.push_str(&format!("U {}\n", crate::b64_encode(session.user.as_bytes())));
         out.push_str(&format!("O {} {}\n", crate::b64_encode(client.as_bytes()), session.offline_since));
-        for (filter, qos) in &session.subs {
-            out.push_str(&format!("S {qos} {}\n", crate::b64_encode(filter.as_bytes())));
+        if let Some(expiry) = session.expiry {
+            out.push_str(&format!("E {expiry}\n"));
         }
-        for (topic, payload, qos) in &session.pending {
-            out.push_str(&format!("M {qos} {} {}\n", crate::b64_encode(topic.as_bytes()), crate::b64_encode(payload)));
+        for (filter, qos, options, identifier) in &session.subs {
+            let more = match (*options, *identifier) {
+                (0, 0) => String::new(),
+                (options, 0) => format!(" {options}"),
+                (options, identifier) => format!(" {options} {identifier}"),
+            };
+            out.push_str(&format!("S {qos} {}{more}\n", crate::b64_encode(filter.as_bytes())));
+        }
+        for m in &session.pending {
+            out.push_str(&format!("M {} {} {}{}\n", m.qos, crate::b64_encode(m.topic.as_bytes()), crate::b64_encode(&m.payload), m.more()));
         }
         for message in &session.inflight {
             out.push_str(&message.line(client));
@@ -946,7 +1579,19 @@ fn load_sessions(path: &std::path::Path) -> HashMap<String, Session> {
     let mut current: Option<String> = None;
     let text_of = |s: &str| crate::b64_decode(s).and_then(|b| String::from_utf8(b).ok());
     for line in text.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
+        let mut fields: Vec<&str> = line.split(' ').collect();
+        // What a retained or MQTT 5 message carries besides.
+        let mut more = (false, Vec::new(), 0u64);
+        let long = match fields.first() {
+            Some(&"M") => fields.len() == 7,
+            Some(&"F") => fields.len() == 9,
+            _ => false,
+        };
+        if long {
+            let tail = fields.split_off(fields.len() - 3);
+            let (Some(properties), Ok(at)) = (crate::b64_decode(tail[1]), tail[2].parse()) else { continue };
+            more = (tail[0] == "1", properties, at);
+        }
         match fields.as_slice() {
             ["C", client] => {
                 let Some(client) = text_of(client) else { current = None; continue };
@@ -958,14 +1603,22 @@ fn load_sessions(path: &std::path::Path) -> HashMap<String, Session> {
                     sessions.get_mut(client).unwrap().user = user;
                 }
             }
-            ["S", qos, filter] => {
+            ["S", qos, filter, ref options @ ..] => {
                 if let (Some(client), Ok(qos), Some(filter)) = (&current, qos.parse::<u8>(), text_of(filter)) {
-                    sessions.get_mut(client).unwrap().subs.push((filter, qos));
+                    let identifier = options.get(1).and_then(|i| i.parse().ok()).unwrap_or(0);
+                    let options = options.first().and_then(|o| o.parse().ok()).unwrap_or(0);
+                    sessions.get_mut(client).unwrap().subs.push((filter, qos, options, identifier));
+                }
+            }
+            ["E", seconds] => {
+                if let (Some(client), Ok(seconds)) = (&current, seconds.parse()) {
+                    sessions.get_mut(client).unwrap().expiry = Some(seconds);
                 }
             }
             ["M", qos, topic, payload] => {
                 if let (Some(client), Ok(qos), Some(topic), Some(payload)) = (&current, qos.parse::<u8>(), text_of(topic), crate::b64_decode(payload)) {
-                    sessions.get_mut(client).unwrap().pending.push_back((topic, payload, qos));
+                    let (retain, properties, at_ms) = more;
+                    sessions.get_mut(client).unwrap().pending.push_back(Queued { topic, payload, qos, retain, properties, at_ms });
                 }
             }
             ["F", client, id, qos, topic, payload] => {
@@ -973,7 +1626,9 @@ fn load_sessions(path: &std::path::Path) -> HashMap<String, Session> {
                     (text_of(client), id.parse(), qos.parse(), text_of(topic), crate::b64_decode(payload))
                 {
                     if let Some(session) = sessions.get_mut(&client) {
-                        session.inflight.push(InFlight { id, qos, released: false, topic, payload });
+                        let (retain, properties, at_ms) = more;
+                        let message = Queued { topic, payload, qos, retain, properties, at_ms };
+                        session.inflight.push(InFlight { id, released: false, unsent: false, message });
                     }
                 }
             }
@@ -1056,26 +1711,65 @@ fn serve_connection(stream: TcpStream, broker: Arc<Broker>) {
         Ok(p) if p.kind == CONNECT => p,
         _ => return,
     };
-    let Ok(connect) = parse_connect(&first.body) else { return };
-    if !broker.authenticate(&connect) {
-        // CONNACK with return code 4: bad user name or password. Then the connection closes.
-        let _ = out.write(&[0x20, 0x02, 0x00, 0x04]);
+    // A protocol level this broker does not speak is told so before the connection closes.
+    let level = first.body.get(2 + 4).copied().filter(|_| first.body.starts_with(b"\x00\x04MQTT"));
+    if let Some(level) = level.filter(|l| *l != 4 && *l != 5) {
+        let _ = out.write(if level > 5 { &[0x20, 0x03, 0x00, 0x84, 0x00] } else { &[0x20, 0x02, 0x00, 0x01] });
         return;
     }
-    if connect.client_id.is_empty() && !connect.clean_session {
+    let Ok(mut connect) = parse_connect(&first.body) else { return };
+    let v5 = connect.level == 5;
+    // CONNACK with the return code of 3.1.1 or the reason code of 5; then the connection closes.
+    let refuse = |code: u8, reason: u8| {
+        let _ = out.write(&if v5 { vec![0x20, 0x03, 0x00, reason, 0x00] } else { vec![0x20, 0x02, 0x00, code] });
+    };
+    let Some(list) = props::read(&connect.properties) else { return };
+    let text = |id| props::value(&list, id).and_then(|v| v.get(2..)).map(<[u8]>::to_vec);
+    let method = text(props::AUTHENTICATION_METHOD);
+    let client_first = text(props::AUTHENTICATION_DATA).unwrap_or_default();
+    if method.as_ref().is_some_and(|m| m != SCRAM.as_bytes() || broker.users.is_none()) {
+        return refuse(0x05, 0x8C);
+    }
+    let expiry = props::number(&list, props::SESSION_EXPIRY).unwrap_or(0);
+    let receive_maximum = props::number(&list, props::RECEIVE_MAXIMUM).unwrap_or(65_535) as usize;
+    let max_packet = props::number(&list, props::MAXIMUM_PACKET_SIZE).map_or(usize::MAX, |n| n as usize);
+    let alias_maximum = props::number(&list, props::TOPIC_ALIAS_MAXIMUM).unwrap_or(0) as u16;
+    let response_information = props::number(&list, props::REQUEST_RESPONSE_INFORMATION) == Some(1);
+    drop(list);
+    let mut signature = None;
+    if method.is_some() {
+        let Some(scram) = broker.start_scram(&client_first) else { return refuse(0x05, 0x86) };
+        if out.write(&auth_packet(0x18, &scram.challenge)).is_err() {
+            return;
+        }
+        let answer = read_packet(&mut reader).ok().filter(|p| p.kind == AUTH);
+        signature = answer.as_ref().and_then(|p| read_auth(&p.body)).filter(|(reason, m, _)| *reason == 0x18 && *m == SCRAM.as_bytes()).and_then(|(_, _, data)| scram.finish(data));
+        if signature.is_none() || connect.username.as_ref().is_some_and(|named| *named != scram.user) {
+            return refuse(0x05, 0x86);
+        }
+        // From here on the session and the ACL know this user.
+        connect.username = Some(scram.user);
+    } else if !broker.authenticate(&connect) {
+        return refuse(0x04, 0x86); // bad user name or password
+    }
+    if !v5 && connect.client_id.is_empty() && !connect.clean_session {
         // A persistent session needs a client id: return code 2, identifier rejected.
-        let _ = out.write(&[0x20, 0x02, 0x00, 0x02]);
-        return;
+        return refuse(0x02, 0x85);
+    }
+    if receive_maximum == 0 || max_packet == 0 {
+        return refuse(0x02, 0x82);
     }
     let Ok(socket) = control.try_clone() else { return };
-    let id = if connect.client_id.is_empty() { broker.next_anonymous_id() } else { connect.client_id.clone() };
+    let assigned = connect.client_id.is_empty();
+    let id = if assigned { broker.next_anonymous_id() } else { connect.client_id.clone() };
     let keep_alive = connect.keep_alive;
     let user = connect.username.clone().unwrap_or_default();
     let writer_socket = control;
     let (outbound, queued) = sync_channel::<Vec<u8>>(OUTBOUND_CAPACITY);
     thread::spawn(move || {
+        let mut aliases = HashMap::new();
         for bytes in queued {
-            if out.write(&bytes).is_err() {
+            if bytes.is_empty() || out.write(&alias_publish(bytes, &mut aliases, alias_maximum, max_packet)).is_err() {
                 let _ = writer_socket.shutdown(std::net::Shutdown::Both);
                 break;
             }
@@ -1086,30 +1780,71 @@ fn serve_connection(stream: TcpStream, broker: Arc<Broker>) {
         user,
         outbound,
         packet_ids: AtomicU64::new(0),
-        will: Mutex::new(connect.will.clone()),
+        will: Mutex::new(connect.will.take()),
+        will_properties: std::mem::take(&mut connect.will_properties),
         inbound_qos2: Mutex::new(std::collections::HashSet::new()),
-        clean_session: connect.clean_session,
+        level: connect.level,
+        persistent: AtomicBool::new(false),
+        expiry: AtomicU32::new(expiry),
+        receive_maximum,
+        max_packet,
+        flight: Mutex::default(),
+        aliases: Mutex::default(),
+        scram: signature.is_some(),
+        reauthentication: Mutex::default(),
         socket,
     });
 
     // Keep-alive: the client must send something within 1.5 times the interval.
     let idle_limit = (keep_alive > 0).then(|| Duration::from_millis(keep_alive as u64 * 1500));
     reader.get_ref().set_timeout(idle_limit);
-    let (session_present, to_send) = broker.open_session(&conn);
-    if conn.send(&[0x20, 0x02, session_present as u8, 0x00]).is_err() {
+    broker.cancel_will(&conn.id, connect.clean_session);
+    let (session_present, to_send) = broker.open_session(&conn, connect.clean_session);
+    let answer = if v5 {
+        let mut limits = Vec::new();
+        props::put(&mut limits, props::MAXIMUM_PACKET_SIZE, &(MAX_PACKET as u32).to_be_bytes());
+        props::put(&mut limits, props::TOPIC_ALIAS_MAXIMUM, &TOPIC_ALIAS_MAXIMUM.to_be_bytes());
+        props::put(&mut limits, props::RECEIVE_MAXIMUM, &(MAX_INBOUND_QOS2 as u16).to_be_bytes());
+        props::put(&mut limits, props::SUBSCRIPTION_IDENTIFIER_AVAILABLE, &[1]);
+        props::put(&mut limits, props::SHARED_SUBSCRIPTION_AVAILABLE, &[1]);
+        if let Some(signature) = &signature {
+            limits.extend(authentication_data(signature));
+        }
+        if response_information {
+            props::put_string(&mut limits, props::RESPONSE_INFORMATION, &format!("reply/{}/", conn.id));
+        }
+        if assigned {
+            props::put_string(&mut limits, props::ASSIGNED_CLIENT_ID, &conn.id);
+        }
+        let cap = broker.state.session_expiry_ms / 1000;
+        if cap > 0 && u64::from(expiry) > cap {
+            props::put(&mut limits, props::SESSION_EXPIRY, &(cap as u32).to_be_bytes());
+        }
+        let mut body = vec![u8::from(session_present), 0x00];
+        body.extend(encode_remaining(limits.len()));
+        body.extend(limits);
+        packet(0x20, &body)
+    } else {
+        vec![0x20, 0x02, u8::from(session_present), 0x00]
+    };
+    if conn.send(&answer).is_err() {
         broker.close_session(&conn);
         return;
     }
-    for bytes in to_send {
-        if conn.send(&bytes).is_err() {
-            break;
-        }
+    for (packet_id, bytes) in to_send {
+        conn.offer_publish(packet_id, bytes);
     }
     loop {
-        let Ok(p) = read_packet(&mut reader) else { break };
-        match handle(&broker, &conn, p) {
+        let handled = read_packet(&mut reader).and_then(|p| handle(&broker, &conn, p));
+        match handled {
             Ok(true) => {}
-            _ => break,
+            Ok(false) => break,
+            Err(e) => {
+                if e.kind() != io::ErrorKind::UnexpectedEof {
+                    conn.end(reason_of(&e));
+                }
+                break;
+            }
         }
     }
     // Any exit other than DISCONNECT (socket error, keep-alive timeout) publishes the will.
@@ -1122,25 +1857,24 @@ pub fn serve(listener: TcpListener, state: Arc<State>, users: Option<HashMap<Str
     let broker = Arc::new(Broker::new(state, users, tls, acl.unwrap_or_else(|| Acl::new(true))));
     // Publishes of the line protocol reach MQTT subscribers too, at the QoS each one subscribed with.
     let weak = Arc::downgrade(&broker);
-    broker.state.on_publish(move |topic, payload, qos| {
+    broker.state.on_publish(move |topic, payload, qos, properties| {
         if let Some(broker) = weak.upgrade() {
-            if let Err(e) = broker.fan_out(topic, payload, qos) {
+            if let Err(e) = broker.fan_out(topic, payload, qos, properties) {
                 eprintln!("could not deliver to MQTT subscribers: {e}");
             }
         }
     });
+    // MQTT 5 sessions expire on their own interval, so this runs also without the option.
     let expiry = broker.state.session_expiry_ms;
-    if expiry > 0 {
-        let weak = Arc::downgrade(&broker);
-        let pause = std::time::Duration::from_millis((expiry / 4).clamp(100, 60_000));
-        thread::spawn(move || {
-            while let Some(broker) = weak.upgrade() {
-                broker.expire_sessions();
-                drop(broker);
-                thread::sleep(pause);
-            }
-        });
-    }
+    let weak = Arc::downgrade(&broker);
+    let pause = std::time::Duration::from_millis(if expiry == 0 { 10_000 } else { (expiry / 4).clamp(100, 10_000) });
+    thread::spawn(move || {
+        while let Some(broker) = weak.upgrade() {
+            broker.expire_sessions();
+            drop(broker);
+            thread::sleep(pause);
+        }
+    });
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
         // Over the limit the new connection is dropped at once; existing clients are not affected.
@@ -1886,7 +2620,7 @@ mod tests {
         );
         std::fs::write(&path, file).unwrap();
         let sessions = load_sessions(&path);
-        let left: Vec<(u16, u8, bool)> = sessions["c"].inflight.iter().map(|f| (f.id, f.qos, f.released)).collect();
+        let left: Vec<(u16, u8, bool)> = sessions["c"].inflight.iter().map(|f| (f.id, f.message.qos, f.released)).collect();
         assert_eq!(left, vec![(2, 2, true), (3, 1, false)]);
         let again = encode_sessions(&sessions);
         std::fs::write(&path, again).unwrap();

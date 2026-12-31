@@ -37,21 +37,22 @@ public sealed partial class MacbethBroker
     /// <summary>
     /// Applies the retention of the options now (the server does it from time to time). Returns the number of segments
     /// removed; in a cluster, the number of logs trimmed (only the leader trims, the other nodes get 0).
-    /// Without a cluster the main log is also compacted by key, as before.
+    /// Without a cluster the main log is also compacted by key, unless
+    /// <see cref="BrokerOptions.CompactWithRetention"/> is false.
     /// </summary>
     public int ApplyRetention()
     {
         var cluster = Cluster;
         var inGroups = cluster?.RetainPartitions() ?? 0;
-        if (cluster is null)
+        if (cluster is null && _options.CompactWithRetention)
         {
             lock (_gate)
             {
                 ThrowIfDisposed();
-                _log.Compact();
+                _log.Compact(NeededByQueues());
             }
         }
-        else if (cluster.Role != RaftRole.Leader)
+        else if (cluster is not null && cluster.Role != RaftRole.Leader)
         {
             return inGroups;
         }
@@ -114,10 +115,13 @@ public sealed partial class MacbethBroker
         {
             ThrowIfDisposed();
             var before = _log.TotalBytes;
-            _log.Compact();
+            _log.Compact(NeededByQueues());
             return (before, _log.TotalBytes);
         }
     }
+
+    /// <summary>The first offset of the main log that a queue may still deliver: compaction keeps from there on.</summary>
+    private long NeededByQueues() => _queues.Values.Select(q => q.LowestNeeded()).DefaultIfEmpty(long.MaxValue).Min();
 
     /// <summary>Moves the start of the logs forward, on this node.</summary>
     private int Trim(IReadOnlyList<(string Name, long Start)> trims)

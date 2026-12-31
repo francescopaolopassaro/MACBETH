@@ -61,7 +61,57 @@ fn usage() -> (Duration, u64) {
     (Duration::from_nanos((hundred_ns(&kernel) + hundred_ns(&user)) * 100), memory.working_set as u64)
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+fn usage() -> (Duration, u64) {
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct TimeValue {
+        seconds: i64,
+        micros: i32,
+    }
+    /// `struct rusage`: the two times, then fourteen counters that are not used here.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ResourceUsage {
+        user: TimeValue,
+        system: TimeValue,
+        counters: [i64; 14],
+    }
+    /// `struct rusage_info_v0` of libproc.
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessInfo {
+        uuid: [u8; 16],
+        user_time: u64,
+        system_time: u64,
+        idle_wakeups: u64,
+        interrupt_wakeups: u64,
+        pageins: u64,
+        wired_size: u64,
+        resident_size: u64,
+        phys_footprint: u64,
+        start: u64,
+        exit: u64,
+    }
+    extern "C" {
+        fn getrusage(who: i32, usage: *mut ResourceUsage) -> i32;
+        fn getpid() -> i32;
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut ProcessInfo) -> i32;
+    }
+    let mut times = ResourceUsage::default();
+    let mut info = ProcessInfo::default();
+    // SAFETY: each pointer is to a local with the layout the system writes: `rusage` for RUSAGE_SELF (0), and
+    // `rusage_info_v0` for the flavor RUSAGE_INFO_V0 (0). A call that fails leaves the zeros.
+    unsafe {
+        getrusage(0, &mut times);
+        proc_pid_rusage(getpid(), 0, &mut info);
+    }
+    // The processor times of `rusage_info` are in ticks of the machine, those of `rusage` in seconds: the latter.
+    let of = |t: TimeValue| Duration::from_secs(t.seconds as u64) + Duration::from_micros(t.micros as u64);
+    (of(times.user) + of(times.system), info.resident_size)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn usage() -> (Duration, u64) {
     (Duration::ZERO, 0)
 }
@@ -159,8 +209,14 @@ mod tests {
         }
         assert_eq!(state.history.lock().unwrap().len(), KEPT);
         assert!(json(&state).starts_with("[{\"timeMs\":"));
-        if cfg!(any(windows, target_os = "linux")) {
+        if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
             assert!(usage().1 > 100_000);
+            // Processor time grows while the process works.
+            let (before, started) = (usage().0, Instant::now());
+            while usage().0 <= before {
+                assert!(started.elapsed() < Duration::from_secs(10), "no processor time is counted");
+                std::hint::black_box((0..100_000u64).sum::<u64>());
+            }
         }
     }
 }

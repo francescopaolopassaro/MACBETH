@@ -33,6 +33,12 @@ public sealed record LineServerOptions
     public bool AllowAnonymous { get; init; }
 
     public int MaxConnections { get; init; } = 1024;
+
+    /// <summary>
+    /// Where <c>LOCK</c> and <c>UNLOCK</c> keep their locks: give the store of the HTTP API so that both see the same.
+    /// Without it, a clustered broker uses the locks of its replicated log, and another broker refuses the commands.
+    /// </summary>
+    public Macbeth.Core.State.ILockStore? Locks { get; init; }
 }
 
 /// <summary>

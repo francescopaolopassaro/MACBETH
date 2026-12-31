@@ -1,6 +1,9 @@
 //! Password verification compatible with the .NET `PasswordHasher`: `pbkdf2-sha256$iterations$salt$hash`
 //! (salt and hash in Base64). Standard library only: SHA-256, HMAC and PBKDF2 are implemented here and tested
-//! against published vectors. This module only verifies; hashes are created with the .NET `PasswordHasher`.
+//! against published vectors. Salts and nonces come from the caller, which has the random numbers.
+//!
+//! A user that may also authenticate with SCRAM-SHA-256 has a `scram-sha-256$iterations$salt$storedKey$serverKey`
+//! verifier instead.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -101,6 +104,19 @@ pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, out_len: usi
     out
 }
 
+pub fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
 fn base64_decode(text: &str) -> Option<Vec<u8>> {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let trimmed = text.trim_end_matches('=');
@@ -127,10 +143,107 @@ pub fn equal_ct(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+struct Scram {
+    iterations: u32,
+    salt: Vec<u8>,
+    stored_key: Vec<u8>,
+    server_key: Vec<u8>,
+}
+
+fn parse_scram(stored: &str) -> Option<Scram> {
+    let parts: Vec<&str> = stored.split('$').collect();
+    let ["scram-sha-256", iterations, salt, stored_key, server_key] = parts[..] else { return None };
+    let scram = Scram {
+        iterations: iterations.parse().ok().filter(|i| *i >= 10_000)?,
+        salt: base64_decode(salt)?,
+        stored_key: base64_decode(stored_key)?,
+        server_key: base64_decode(server_key)?,
+    };
+    (scram.stored_key.len() == 32 && scram.server_key.len() == 32).then_some(scram)
+}
+
+/// True when `stored` is a hash this module can check.
+pub fn is_hash(stored: &str) -> bool {
+    stored.starts_with("pbkdf2-sha256$") || parse_scram(stored).is_some()
+}
+
+pub const ITERATIONS: u32 = 210_000;
+
+/// The line of a users file for `password`: PBKDF2, or with `scram` a verifier that also serves SCRAM-SHA-256.
+pub fn hash(password: &str, salt: &[u8], scram: bool) -> String {
+    let salted = pbkdf2_sha256(password.as_bytes(), salt, ITERATIONS, 32);
+    let salt = base64_encode(salt);
+    if !scram {
+        return format!("pbkdf2-sha256${ITERATIONS}${salt}${}", base64_encode(&salted));
+    }
+    let stored_key = sha256(&hmac_sha256(&salted, b"Client Key"));
+    let server_key = hmac_sha256(&salted, b"Server Key");
+    format!("scram-sha-256${ITERATIONS}${salt}${}${}", base64_encode(&stored_key), base64_encode(&server_key))
+}
+
+/// The server side of one SCRAM-SHA-256 exchange (RFC 5802 and 7677).
+pub struct ScramExchange {
+    /// The name the client gave: proven only once `finish` has answered.
+    pub user: String,
+    /// The server's first message, to be sent to the client.
+    pub challenge: String,
+    bare: String,
+    binding: String,
+    nonce: String,
+    keys: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+impl ScramExchange {
+    /// Reads the client's first message; None when it is not one. `secret` (random, the same for one run) makes the
+    /// challenge of an unknown user look like any other; `nonce` is the server's part, random for each exchange.
+    pub fn start<'a>(client_first: &[u8], stored: impl Fn(&str) -> Option<&'a str>, secret: &[u8], nonce: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(client_first).ok()?;
+        let header = ["n,,", "y,,"].into_iter().find(|h| text.starts_with(h))?;
+        let bare = &text[header.len()..];
+        let mut fields = bare.split(',');
+        let user = fields.next()?.strip_prefix("n=")?.replace("=2C", ",").replace("=3D", "=");
+        let client_nonce = fields.next()?.strip_prefix("r=").filter(|n| !n.is_empty())?;
+        let nonce = format!("{client_nonce}{}", base64_encode(nonce));
+        let found = stored(&user).and_then(parse_scram);
+        let (salt, iterations) = match &found {
+            Some(s) => (s.salt.clone(), s.iterations),
+            None => (hmac_sha256(secret, user.as_bytes())[..16].to_vec(), ITERATIONS),
+        };
+        Some(Self {
+            challenge: format!("r={nonce},s={},i={iterations}", base64_encode(&salt)),
+            user,
+            bare: bare.to_string(),
+            binding: base64_encode(header.as_bytes()),
+            nonce,
+            keys: found.map(|s| (s.stored_key, s.server_key)),
+        })
+    }
+
+    /// The server's signature when the client's proof is right.
+    pub fn finish(&self, client_final: &[u8]) -> Option<String> {
+        let text = std::str::from_utf8(client_final).ok()?;
+        let (without_proof, proof) = text.rsplit_once(",p=")?;
+        let mut fields = without_proof.split(',');
+        if fields.next()?.strip_prefix("c=")? != self.binding || fields.next()?.strip_prefix("r=")? != self.nonce {
+            return None;
+        }
+        let proof = base64_decode(proof).filter(|p| p.len() == 32)?;
+        let (stored_key, server_key) = self.keys.as_ref()?;
+        let message = format!("{},{},{without_proof}", self.bare, self.challenge);
+        let signature = hmac_sha256(stored_key, message.as_bytes());
+        let client_key: Vec<u8> = proof.iter().zip(signature).map(|(p, s)| p ^ s).collect();
+        equal_ct(&sha256(&client_key), stored_key).then(|| format!("v={}", base64_encode(&hmac_sha256(server_key, message.as_bytes()))))
+    }
+}
+
 /// Checks a password against a stored `pbkdf2-sha256$iterations$salt$hash` string. Malformed hashes never verify.
 pub fn verify(password: &str, stored: &str) -> bool {
     if password.is_empty() {
         return false;
+    }
+    if let Some(scram) = parse_scram(stored) {
+        let salted = pbkdf2_sha256(password.as_bytes(), &scram.salt, scram.iterations, 32);
+        return equal_ct(&sha256(&hmac_sha256(&salted, b"Client Key")), &scram.stored_key);
     }
     let parts: Vec<&str> = stored.split('$').collect();
     if parts.len() != 4 || parts[0] != "pbkdf2-sha256" {

@@ -1,9 +1,11 @@
 using System.Net;
 using Macbeth.Core.Security;
+using Macbeth.Orchestra.Secrets;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Macbeth.Orchestra.Auth;
 
@@ -20,18 +22,18 @@ public static class MacbethAuthEndpoints
 
     public static IEndpointRouteBuilder MapMacbethAuth(this IEndpointRouteBuilder app, string prefix = "/api/v1")
     {
-        var throttle = new LoginThrottle();
+        var throttle = new LoginThrottle(store: app.ServiceProvider.GetService<ISecretStore>());
         app.MapPost(prefix + "/auth/login", async ([FromServices] LocalUserService users, [FromServices] SessionStore sessions, HttpContext http, LoginRequest request, CancellationToken ct) =>
         {
             var address = http.Connection.RemoteIpAddress?.ToString() ?? string.Empty;
             var name = request.Username ?? string.Empty;
-            if (!throttle.TryBegin(address, name))
+            if (!await throttle.TryBeginAsync(address, name, ct))
             {
                 return Results.Json(new { error = "Too many wrong passwords: try again later." }, statusCode: StatusCodes.Status429TooManyRequests);
             }
 
             var result = await users.LoginAsync(name, request.Password ?? string.Empty, ct);
-            throttle.Done(address, name, result.Succeeded);
+            await throttle.DoneAsync(address, name, result.Succeeded, ct);
             if (!result.Succeeded)
             {
                 return Results.Unauthorized();
@@ -43,13 +45,13 @@ public static class MacbethAuthEndpoints
                 return Results.Json(new { error = "The default password can only be used from the server itself." }, statusCode: StatusCodes.Status403Forbidden);
             }
 
-            var token = sessions.Create(result.User!, result.Role);
+            var token = await sessions.CreateAsync(result.User!, result.Role, ct);
             return Results.Ok(new { token, role = result.Role.ToString(), mustChangePassword = result.MustChangePassword });
         });
 
         app.MapPost(prefix + "/auth/password", async ([FromServices] LocalUserService users, [FromServices] SessionStore sessions, HttpRequest http, ChangePasswordRequest request, CancellationToken ct) =>
         {
-            if (!TryBearer(http, sessions, out var session))
+            if (await sessions.ValidateAsync(BearerToken(http), ct) is not { } session)
             {
                 return Results.Unauthorized();
             }
@@ -58,9 +60,9 @@ public static class MacbethAuthEndpoints
             return error is null ? Results.NoContent() : Results.BadRequest(new { error });
         });
 
-        app.MapPost(prefix + "/auth/logout", ([FromServices] SessionStore sessions, HttpRequest http) =>
+        app.MapPost(prefix + "/auth/logout", async ([FromServices] SessionStore sessions, HttpRequest http, CancellationToken ct) =>
         {
-            sessions.Revoke(BearerToken(http));
+            await sessions.RevokeAsync(BearerToken(http), ct);
             return Results.NoContent();
         });
 

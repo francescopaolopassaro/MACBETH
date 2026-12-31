@@ -37,12 +37,14 @@ Exchanges, group commit, partitioned topics with consumer groups and idempotent 
 ## Also open
 
 - Control plane and reconciler. The `macbeth` command does not manage users, secrets or tenants.
-- Login lockout shared between nodes (today per address and per node, both servers).
-- Accounts, secrets and tenant state against a real Redis, and a PostgreSQL in failover; platform pages against a real cluster and Docker.
+- A PostgreSQL in failover; platform pages against a real cluster and Docker.
 - A cluster test across real machines, long runs, disk-full and an external consistency checker.
 - Measurements against RabbitMQ and Kafka on the same machine (needs Docker), consume side and long runs, before any claim of being faster.
 - Group commit on a single node for partitioned topics, queue journals, MQTT sessions and transactions.
 - Mixed clusters: queues are kept in memory; offsets are numbered per queue; the conversion of existing .NET queues cannot be undone and has one test.
 - Cluster tests need a longer election time when the whole suite runs at once.
-- Deferred by decision: Terraform, Docker, Kubernetes on a real cluster, Arduino, Raspberry.
-- NuGet, crates.io and Docker Hub: 0.2.0. A new version needs explicit authorization and a version number. No arm64 images.
+- MQTT 5: properties are not kept in the message log; a shared subscription is per cluster node; no server redirection; the SDK client speaks 3.1.1; no conformance suite has been run.
+- Compaction in a cluster needs the catch-up of a follower to carry the gaps it leaves (today it asks for consecutive records, .NET and Rust).
+- Scheduled compaction rewrites the whole main log and holds publishers meanwhile (cost not measured); none in a cluster.
+- Deferred by decision: Terraform, Kubernetes on a real cluster, Arduino, Raspberry.
+- NuGet, crates.io and Docker Hub: 0.2.1. A new version needs explicit authorization and a version number. No arm64 images.

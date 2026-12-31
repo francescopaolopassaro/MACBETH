@@ -76,7 +76,7 @@ impl Default for QueueOptions {
 /// One piece of the whole state of a queue, for a replica's snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Saved {
-    Counters { next_offset: u64, token_seq: u64, ttl_ms: Option<u64>, max_length: Option<usize> },
+    Counters { next_offset: u64, token_seq: u64, ttl_ms: Option<u64>, max_length: Option<usize>, reject: bool },
     Ready(Message),
     Delayed { visible_at_ms: u64, message: Message, attempts: u32 },
     Leased(Lease),
@@ -91,6 +91,7 @@ pub struct WorkQueue {
     options: Option<QueueOptions>,
     /// Kept with the queue for whoever serves it (the AMQP server); the queue does not read it.
     client_data: Option<String>,
+    reject: bool,
     next_offset: u64,
     ready: VecDeque<Message>,
     delayed: Vec<(u64, Message, u32)>, // (visible_at_ms, message, attempts)
@@ -130,7 +131,31 @@ impl WorkQueue {
         self.max_length = max_length;
     }
 
+    /// With a maximum length: a full queue refuses what is put into it instead of dead-lettering its oldest.
+    pub fn set_reject_when_full(&mut self, reject: bool) {
+        self.reject = reject;
+    }
+
+    /// True when the queue refuses what is put straight into it now. The queue itself takes what it is given: whoever
+    /// puts it there asks first.
+    pub fn is_full(&self) -> bool {
+        self.reject && self.max_length.is_some_and(|max| self.ready.len() >= max)
+    }
+
+    /// Replaces the options of the queue; its messages stay. Call `apply_length` after changing the limit.
+    pub fn set_options(&mut self, options: QueueOptions) {
+        self.options = Some(options);
+    }
+
+    /// Applies the length limit now.
+    pub fn apply_length(&mut self) {
+        self.trim();
+    }
+
     fn trim(&mut self) {
+        if self.reject {
+            return;
+        }
         let Some(max) = self.max_length else { return };
         while self.ready.len() > max {
             let Some(at) = self.ready.iter().enumerate().min_by_key(|(_, m)| (m.priority, m.offset)).map(|(at, _)| at) else { return };
@@ -452,7 +477,7 @@ impl WorkQueue {
     }
 
     pub fn export(&self) -> Vec<Saved> {
-        let mut out = vec![Saved::Counters { next_offset: self.next_offset, token_seq: self.token_seq, ttl_ms: self.ttl_ms, max_length: self.max_length }];
+        let mut out = vec![Saved::Counters { next_offset: self.next_offset, token_seq: self.token_seq, ttl_ms: self.ttl_ms, max_length: self.max_length, reject: self.reject }];
         out.extend(self.client_data.clone().map(Saved::ClientData));
         out.extend(self.ready.iter().cloned().map(Saved::Ready));
         out.extend(self.delayed.iter().map(|(at, m, n)| Saved::Delayed { visible_at_ms: *at, message: m.clone(), attempts: *n }));
@@ -472,7 +497,8 @@ impl WorkQueue {
     /// Puts back one piece of `export`, in the same order, into a new queue.
     pub fn import(&mut self, saved: Saved) {
         match saved {
-            Saved::Counters { next_offset, token_seq, ttl_ms, max_length } => {
+            Saved::Counters { next_offset, token_seq, ttl_ms, max_length, reject } => {
+                self.reject = reject;
                 (self.next_offset, self.token_seq, self.ttl_ms, self.max_length) = (next_offset, token_seq, ttl_ms, max_length);
             }
             Saved::Ready(message) => self.ready.push_back(message),

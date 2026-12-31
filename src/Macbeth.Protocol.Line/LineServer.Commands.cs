@@ -1,3 +1,4 @@
+using Macbeth.Core.State;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
@@ -189,6 +190,8 @@ public sealed partial class LineServer
     /// <summary>Created by the first commit; reading before that must work on every node of a cluster.</summary>
     private long Committed(string group) => _broker.GetStream(GroupStream)?.GetCommitted(group) ?? _broker.Log.EarliestOffset;
 
+    private ILockStore? Locks() => _options.Locks ?? (_broker.Cluster is null ? null : _broker.ClusterLocks);
+
     private async Task ExecuteAsync(Session session, string command, string[] w, List<string> reply)
     {
         void Ok(object? value = null) => reply.Add(value is null ? "OK" : string.Create(CultureInfo.InvariantCulture, $"OK {value}"));
@@ -199,6 +202,39 @@ public sealed partial class LineServer
         {
             case "PING":
                 reply.Add("PONG");
+                break;
+
+            case "LOCK":
+            {
+                var wait = 0L;
+                if (w.Length is not (5 or 6) || !long.TryParse(At(4), NumberStyles.None, CultureInfo.InvariantCulture, out var ttl) || ttl is < 1 or > 1_000_000_000_000
+                    || (w.Length == 6 && (!long.TryParse(At(5), NumberStyles.None, CultureInfo.InvariantCulture, out wait) || wait > LockWaiting.MaxWait.TotalMilliseconds)))
+                {
+                    Err("usage: LOCK <tenant> <name> <owner> <ttlMs> [waitMs, at most 60000]");
+                    break;
+                }
+
+                if (Locks() is not { } locks)
+                {
+                    Err("there is no lock store");
+                }
+                else if (await locks.LockAsync(At(1), At(2), At(3), TimeSpan.FromMilliseconds(ttl), TimeSpan.FromMilliseconds(wait), _stop.Token).ConfigureAwait(false) is { } token)
+                {
+                    Ok(token);
+                }
+                else
+                {
+                    reply.Add("BUSY");
+                }
+
+                break;
+            }
+
+            case "UNLOCK":
+                if (w.Length != 4) Err("usage: UNLOCK <tenant> <name> <owner>");
+                else if (Locks() is not { } store) Err("there is no lock store");
+                else if (await store.UnlockAsync(At(1), At(2), At(3), _stop.Token).ConfigureAwait(false)) Ok();
+                else Err("not held");
                 break;
 
             case "RATE":
@@ -254,7 +290,7 @@ public sealed partial class LineServer
                 break;
             }
 
-            case "QCREATE":
+            case "QCREATE" or "QSET":
                 CreateQueue(w, reply);
                 break;
 
@@ -268,7 +304,18 @@ public sealed partial class LineServer
 
                 if (w.Length < 4 || !Topic(w[2]) || Bytes(w[3]) is not { } payload) Err("bad topic or payload");
                 else if (Queue(w[1]) is not { } queue) Err("no such queue");
-                else Ok(queue.EnqueueWithPriority(new MessageEnvelope(w[2], payload, Now), (int)(Number(w, 4) ?? 0)));
+                else
+                {
+                    try
+                    {
+                        Ok(queue.EnqueueWithPriority(new MessageEnvelope(w[2], payload, Now), (int)(Number(w, 4) ?? 0)));
+                    }
+                    catch (QueueFullException)
+                    {
+                        Err("queue full");
+                    }
+                }
+
                 break;
             }
 
@@ -452,7 +499,8 @@ public sealed partial class LineServer
 
     private void CreateQueue(string[] w, List<string> reply)
     {
-        const string usage = "ERR usage: QCREATE <queue> <max deliveries> <lease ms> [dead-letter topic] [ttl=<ms>] [max=<messages>]";
+        var change = w[0].Equals("QSET", StringComparison.OrdinalIgnoreCase);
+        var usage = $"ERR usage: {w[0].ToUpperInvariant()} <queue> <max deliveries> <lease ms> [dead-letter topic] [ttl=<ms>] [max=<messages>] [overflow=drop|reject]";
         var options = new QueueOptions();
         if (w.Length < 4 || !Name(w[1]) || Number(w, 2) is not ({ } deliveries and >= 1 and <= int.MaxValue) || Number(w, 3) is not ({ } lease and >= 1 and <= int.MaxValue))
         {
@@ -470,6 +518,10 @@ public sealed partial class LineServer
             {
                 options = options with { MaxLength = length };
             }
+            else if (field is "overflow=reject" or "overflow=drop")
+            {
+                options = options with { RejectWhenFull = field == "overflow=reject" };
+            }
             else if (!field.Contains('=') && options.DeadLetterTopic is null && Topic(field))
             {
                 options = options with { DeadLetterTopic = field };
@@ -481,6 +533,19 @@ public sealed partial class LineServer
             }
         }
 
+        if (options is { RejectWhenFull: true, MaxLength: null })
+        {
+            reply.Add(usage);
+            return;
+        }
+
+        options = options with { MaxDeliveries = (int)deliveries, DefaultLeaseDuration = TimeSpan.FromMilliseconds(lease) };
+        if (change)
+        {
+            reply.Add(_broker.SetQueueOptions(w[1], options) ? "OK" : "ERR no such queue");
+            return;
+        }
+
         if (_broker.GetQueue(w[1]) is not null)
         {
             reply.Add("OK exists");
@@ -489,7 +554,7 @@ public sealed partial class LineServer
 
         // As in the Rust server, a queue of this protocol gets only what is put in it or routed to it by an exchange.
         _broker.CreateQueue(w[1], [new RoutingRule(ExchangeType.Direct, string.Empty)],
-            options with { MaxDeliveries = (int)deliveries, DefaultLeaseDuration = TimeSpan.FromMilliseconds(lease), FromNow = true });
+            options with { FromNow = true });
         reply.Add("OK created");
     }
 
