@@ -27,6 +27,7 @@ macbeth exchange declare events topic
 macbeth exchange bind events jobs "alarm/#"
 macbeth topic create orders 8
 macbeth cluster members
+macbeth --http http://127.0.0.1:8080 --api-key-file admin.key user list   # also: user set|remove, secret list|set|remove
 ```
 
 Options: `--server host:port` (or `MACBETH_SERVER`), `--token-file` (or `MACBETH_TOKEN`), `--tls-ca`, `--tls-cert`, `--tls-key`, `--server-name`.

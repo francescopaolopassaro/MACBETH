@@ -51,6 +51,29 @@ public sealed class SnapshotTests : IDisposable
     }
 
     [Fact]
+    public void A_node_that_catches_up_by_snapshot_gets_the_mqtt_properties_of_the_messages()
+    {
+        using var from = Broker("from");
+        from.Publish(Message("t/1") with { Properties = new byte[] { 7, 8 } });
+        var lines = from.ExportState();
+        using var to = Broker("to");
+        var install = new MacbethBroker.SnapshotInstall(to, 10);
+        var added = new List<MessageEnvelope>();
+        var have = string.Empty;
+        for (var done = false; !done;)
+        {
+            var (at, last, chunk) = from.Chunk(new SnapshotMeta(10, 1, from.Log.NextOffset), lines, have);
+            added.AddRange(install.Take(10, at, chunk));
+            done = install.Complete(last, at, chunk.Count);
+            have = install.Have();
+        }
+
+        // What is announced to subscribers, and what stays in the log.
+        Assert.Equal(new byte[] { 7, 8 }, Assert.Single(added).Properties.ToArray());
+        Assert.Equal(new byte[] { 7, 8 }, Assert.Single(to.Log.Read(0, 10)).Envelope.Properties.ToArray());
+    }
+
+    [Fact]
     public void A_snapshot_moves_the_whole_state_and_an_unfinished_one_leaves_nothing()
     {
         var (from, meta, lines) = Source();

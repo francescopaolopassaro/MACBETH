@@ -774,7 +774,7 @@ impl Cluster {
             None => snapshot::Install::begin(&state, chunk.index)?,
         };
         // A subscriber may get these again if the snapshot is not completed.
-        install.take(&state, chunk.index, chunk.at, &chunk.lines, |e| state.notify(&e.topic, &e.payload, 1))?;
+        install.take(&state, chunk.index, chunk.at, &chunk.lines, |e| state.notify_with(&e.topic, &e.payload, 1, &e.properties))?;
         let meta = snapshot::Meta { index: chunk.index, term: chunk.last_term, main: state.log.lock().unwrap().next_offset() };
         if !install.complete(&state, chunk.done, chunk.at, chunk.lines.len())? {
             out.extend(inner.raft.chunk_taken(&chunk, install.have(&state)?));
@@ -963,7 +963,8 @@ fn apply_entry(state: &State, data: &str, deliver: bool) -> io::Result<String> {
                 [properties] => crate::b64_decode(properties).ok_or_else(bad_entry)?,
                 _ => return Err(bad_entry()),
             };
-            let envelope = decode_envelope(ts, topic, key, payload).ok_or_else(bad_entry)?;
+            let mut envelope = decode_envelope(ts, topic, key, payload).ok_or_else(bad_entry)?;
+            envelope.properties.clone_from(&properties);
             let offset = state.log.lock().unwrap().append(&envelope)?;
             if deliver {
                 state.notify_with(&envelope.topic, &envelope.payload, qos.parse().map_err(|_| bad_entry())?, &properties);

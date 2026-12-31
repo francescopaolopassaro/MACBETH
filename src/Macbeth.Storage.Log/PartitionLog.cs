@@ -183,7 +183,7 @@ public sealed partial class PartitionLog : IDisposable
         }
 
         var keyBytes = envelope.Key is null ? 0 : Encoding.UTF8.GetByteCount(envelope.Key);
-        if (MinBodyLength + keyBytes + topicBytes + envelope.Payload.Length > _options.MaxRecordBodyBytes)
+        if (MinBodyLength + PropertiesLength(envelope) + keyBytes + topicBytes + envelope.Payload.Length > _options.MaxRecordBodyBytes)
         {
             throw new ArgumentException("Record exceeds MaxRecordBodyBytes.", nameof(envelope));
         }
@@ -211,7 +211,7 @@ public sealed partial class PartitionLog : IDisposable
         Validate(envelope);
         var topicBytes = Encoding.UTF8.GetByteCount(envelope.Topic);
         var keyBytes = envelope.Key is null ? 0 : Encoding.UTF8.GetByteCount(envelope.Key);
-        var bodyLength = MinBodyLength + keyBytes + topicBytes + envelope.Payload.Length;
+        var bodyLength = MinBodyLength + PropertiesLength(envelope) + keyBytes + topicBytes + envelope.Payload.Length;
         var frameLength = HeaderLength + bodyLength;
 
         lock (_gate)
@@ -246,6 +246,14 @@ public sealed partial class PartitionLog : IDisposable
                 p += 8;
                 BinaryPrimitives.WriteInt64LittleEndian(body[p..], envelope.TimestampMs);
                 p += 8;
+                if (!envelope.Properties.IsEmpty)
+                {
+                    BinaryPrimitives.WriteInt32LittleEndian(body[p..], HasProperties);
+                    BinaryPrimitives.WriteInt32LittleEndian(body[(p + 4)..], envelope.Properties.Length);
+                    envelope.Properties.Span.CopyTo(body[(p + 8)..]);
+                    p += 8 + envelope.Properties.Length;
+                }
+
                 BinaryPrimitives.WriteInt32LittleEndian(body[p..], envelope.Key is null ? -1 : keyBytes);
                 p += 4;
                 if (envelope.Key is not null)
@@ -885,12 +893,27 @@ public sealed partial class PartitionLog : IDisposable
         }
     }
 
+    // In place of the key length: the MQTT 5 properties come first, then the key. Records without them are as before.
+    private const int HasProperties = -2;
+
+    private static int PropertiesLength(MessageEnvelope envelope) => envelope.Properties.IsEmpty ? 0 : 8 + envelope.Properties.Length;
+
     private static LogRecord Decode(ReadOnlySpan<byte> body)
     {
         var offset = BinaryPrimitives.ReadInt64LittleEndian(body);
         var timestamp = BinaryPrimitives.ReadInt64LittleEndian(body[8..]);
         var keyLength = BinaryPrimitives.ReadInt32LittleEndian(body[16..]);
         var p = 20;
+        byte[]? properties = null;
+        if (keyLength == HasProperties)
+        {
+            var length = BinaryPrimitives.ReadInt32LittleEndian(body[p..]);
+            p += 4;
+            properties = body.Slice(p, length).ToArray();
+            p += length;
+            keyLength = BinaryPrimitives.ReadInt32LittleEndian(body[p..]);
+            p += 4;
+        }
 
         string? key = null;
         if (keyLength >= 0)
@@ -905,7 +928,7 @@ public sealed partial class PartitionLog : IDisposable
         p += topicLength;
 
         var payload = body[p..].ToArray();
-        return new LogRecord(offset, new MessageEnvelope(topic, payload, timestamp, key));
+        return new LogRecord(offset, new MessageEnvelope(topic, payload, timestamp, key) { Properties = properties });
     }
 
     private void ThrowIfDisposed()

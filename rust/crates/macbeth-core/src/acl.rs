@@ -65,6 +65,12 @@ impl Acl {
         self.default_allow
     }
 
+    /// Whether a rule allows this concrete name: the first rule of the user for the action whose filter matches it
+    /// decides, and with none the answer is no, whatever the default is.
+    pub fn is_granted(&self, user: &str, action: Action, name: &str) -> bool {
+        self.rules.iter().find(|r| r.user == user && r.action == action && matches(&r.filter, name)).is_some_and(|r| r.allow)
+    }
+
     /// Parses an ACL file:
     ///   default allow|deny
     ///   rule <user|-> publish|subscribe <filter> allow|deny

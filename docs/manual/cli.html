@@ -38,5 +38,14 @@ macbeth raw PRESENCE LIST</pre>
 <p><code>queue get</code> without <code>--ack</code> only leases: the message comes back when the lease ends, unless it is acknowledged with its token.</p>
 <h2>Not in the command</h2>
 <p>Users, secrets, tenants and the platform pages are managed through the .NET server's HTTP API. On Windows, prefer <code>127.0.0.1</code> to <code>localhost</code>: each command otherwise waits about two seconds for the IPv6 address first.</p>
+<h2 id="manage">Users and secrets</h2>
+<p>These use the HTTP API, not the line protocol: <code>--http</code> (or <code>MACBETH_HTTP</code>) and an administrator key with <code>--api-key-file</code> (or <code>MACBETH_API_KEY</code>); for <code>https</code> also <code>--tls-ca</code>.</p>
+<pre><code>macbeth --http http://127.0.0.1:8080 --api-key-file admin.key user list
+macbeth --http ... user set bob --password-file bob.txt --role Reader
+macbeth --http ... user remove bob
+macbeth --http ... secret set registry @token.txt
+macbeth --http ... secret list
+macbeth --http ... secret remove registry</code></pre>
+<p>Tenants are not objects to create: a tenant is the name given in the state, lock and access-list calls.</p>
 </main></body>
 </html>

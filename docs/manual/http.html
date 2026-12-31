@@ -10,6 +10,14 @@
     [--secrets-redis host:6379 --master-key-file master.key [--secrets-redis-password-file f]] \
     [--state-redis host:6379 [--state-redis-password-file f]]</pre>
 <p>A key file holds one key of at least 16 characters. The server does not start without a key unless <code>--allow-anonymous</code> is given. Clients send it as <code>X-Api-Key</code>, or log in (<a href="login-and-users.html">login and users</a>) and send the session token; the reader key and role may only <code>GET</code>. The master key is 32 random bytes in base64, also readable from <code>MACBETH_MASTER_KEY</code>.</p>
+<h2 id="https">HTTPS</h2>
+<p>Both servers serve plain HTTP unless told otherwise. With a certificate of your own: <code>--http-tls-cert</code> and <code>--http-tls-key</code> (Rust), the usual ASP.NET Core HTTPS settings (.NET). Without one, the server can make it:</p>
+<pre># .NET
+Macbeth__Https__Auto=true Macbeth__Https__Names=broker.example.com Macbeth.Server --urls https://0.0.0.0:8443
+# Rust
+macbeth-server --http-port 8443 --api-key-file admin.key --http-tls-auto --http-tls-name broker.example.com</pre>
+<p>The certificate is self-signed (ECDSA P-256, 825 days), valid for <code>localhost</code>, <code>127.0.0.1</code>, <code>::1</code>, the machine's name and the names given. It is written once to <code>&lt;data&gt;/tls/http.pem</code> (.NET) or <code>&lt;data&gt;.tls/http.pem</code> (Rust), with its key in <code>http-key.pem</code> beside it, and is used again at every start; a new one is made when it is about to expire, or when you delete the files (also the way to change the names). Keep the key file private.</p>
+<p>Clients must be given <code>http.pem</code> to trust, for example <code>macbeth user list --http https://broker.example.com:8443 --api-key-file admin.key --tls-ca http.pem</code> or <code>curl --cacert http.pem</code>. A browser warns until the certificate is added to its trusted ones. It covers the HTTP API and the pages only, not MQTT, AMQP or the line protocol. With <code>Macbeth:Https:Auto</code> the .NET server does not start when none of its addresses begins with <code>https://</code>.</p>
 <h2>Endpoints on both</h2>
 <table>
 <tr><th>Path under <code>/api/v1</code></th><th>Use</th></tr>
@@ -29,7 +37,7 @@
 <tr><td><code>/state/locks/{name}</code></td><td><a href="locks.html">distributed locks</a> with fencing tokens</td></tr>
 <tr><td><code>/state/presence/{d}</code>, <code>/state/dedup</code>, <code>/state/ratelimit</code>, <code>/state/shadow/{d}</code></td><td>state of tenants: presence, deduplication, rate limit, device shadow</td></tr>
 <tr><td><code>POST /admin/maintenance</code></td><td>give back expired leases, apply retention</td></tr>
-<tr><td><code>/auth/login|password|logout</code>, <code>/secrets</code></td><td><a href="login-and-users.html">login</a>, <a href="secrets.html">secrets</a></td></tr>
+<tr><td><code>/auth/login|password|logout</code>, <code>/users</code>, <code>/secrets</code></td><td><a href="login-and-users.html">login and users</a>, <a href="secrets.html">secrets</a></td></tr>
 <tr><td><code>/platform/nodes|pods|manifests|logs|images/push</code></td><td><a href="platform.html">cluster and images</a></td></tr>
 <tr><td><code>/cluster.html</code> (not under <code>/api/v1</code>)</td><td>the cluster page</td></tr>
 </table>

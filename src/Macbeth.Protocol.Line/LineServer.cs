@@ -20,6 +20,14 @@ public sealed record LineServerOptions
     /// <summary>A client must send <c>AUTH token</c> first. At least 16 characters.</summary>
     public string? Token { get; init; }
 
+    /// <summary>
+    /// Users who log in with <c>LOGIN name password</c> (PBKDF2 hashes of <c>PasswordHasher</c>). Unlike the token they
+    /// may do only what a rule of <see cref="Acl"/> allows.
+    /// </summary>
+    public IReadOnlyDictionary<string, string>? Users { get; init; }
+
+    public Macbeth.Core.Security.TopicAcl? Acl { get; init; }
+
     /// <summary>Time a client has for the TLS handshake and for <c>AUTH</c>.</summary>
     public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
@@ -64,7 +72,7 @@ public sealed partial class LineServer : IAsyncDisposable
         if (_options.Token is { Length: < 16 }) throw new ArgumentException("The token needs at least 16 characters.");
         if (_options.ClientAuthority is not null && _options.Certificate is null) throw new ArgumentException("Client certificates need TLS.");
         var address = IPAddress.Parse(_options.IpAddress);
-        if (!IPAddress.IsLoopback(address) && _options.Token is null && _options.ClientAuthority is null && !_options.AllowAnonymous)
+        if (!IPAddress.IsLoopback(address) && _options.Token is null && _options.Users is not { Count: > 0 } && _options.ClientAuthority is null && !_options.AllowAnonymous)
         {
             throw new ArgumentException("Refusing to listen on the network without a token or client certificates.");
         }
@@ -110,7 +118,8 @@ public sealed partial class LineServer : IAsyncDisposable
     {
         try
         {
-            var guarded = _options.Token is not null || _options.Certificate is not null;
+            var authenticates = _options.Token is not null || _options.Users is { Count: > 0 };
+            var guarded = authenticates || _options.Certificate is not null;
             using var handshake = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
             if (guarded) handshake.CancelAfter(_options.HandshakeTimeout);
             Stream stream = client.GetStream();
@@ -128,18 +137,25 @@ public sealed partial class LineServer : IAsyncDisposable
 
             var lines = new LineReader(stream, MaxLine);
             await using var writer = new StreamWriter(stream, new UTF8Encoding(false), 16 * 1024, leaveOpen: true) { NewLine = "\n" };
-            if (_options.Token is { } token)
+            string? user = null;
+            if (authenticates)
             {
-                // The first line must be AUTH <token>; anything else ends the connection.
+                // The first line must be AUTH <token> or LOGIN <user> <password>; anything else ends the connection.
                 if (await lines.ReadAsync(handshake.Token).ConfigureAwait(false) is not { } first) return;
                 var sent = first.StartsWith("AUTH ", StringComparison.Ordinal) ? first[5..].TrimEnd() : string.Empty;
-                var accepted = CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(sent), Encoding.UTF8.GetBytes(token));
+                if (first.StartsWith("LOGIN ", StringComparison.Ordinal))
+                {
+                    user = Login(first, (client.Client.RemoteEndPoint as IPEndPoint)?.Address ?? IPAddress.None);
+                }
+
+                var accepted = user is not null
+                    || (_options.Token is { } token && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(sent), Encoding.UTF8.GetBytes(token)));
                 await writer.WriteLineAsync(accepted ? "OK" : "ERR authentication required").ConfigureAwait(false);
                 await writer.FlushAsync(_stop.Token).ConfigureAwait(false);
                 if (!accepted) return;
             }
 
-            var session = new Session();
+            var session = new Session { User = user };
             while (await lines.ReadAsync(_stop.Token).ConfigureAwait(false) is { } line)
             {
                 await session.ThrottleAsync(line, _stop.Token).ConfigureAwait(false);

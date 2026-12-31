@@ -58,6 +58,10 @@ fn random<const N: usize>() -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
+pub fn is_valid_user_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
 pub fn is_valid_secret_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 128 && name.chars().all(|c| c.is_alphanumeric() || "._-".contains(c))
 }
@@ -266,7 +270,6 @@ impl User {
 #[derive(Clone)]
 pub struct Session {
     pub user: String,
-    pub admin: bool,
 }
 
 pub struct Accounts {
@@ -338,10 +341,10 @@ impl Accounts {
     }
 
     fn user(&self, name: &str) -> io::Result<Option<User>> {
-        let name = format!("orchestra.user.{name}");
-        if !is_valid_secret_name(&name) {
+        if !is_valid_user_name(name) {
             return Ok(None);
         }
+        let name = format!("orchestra.user.{name}");
         Ok(self.secret(&name)?.as_deref().and_then(User::parse))
     }
 
@@ -453,7 +456,7 @@ impl Accounts {
             _ => 0,
         };
         Ok(match (text("User"), text("Role")) {
-            (Some(user), Some(role)) if expires > now_ms() => Some(Session { user: user.to_string(), admin: role == "Admin" }),
+            (Some(user), Some(_)) if expires > now_ms() => Some(Session { user: user.to_string() }),
             _ => None,
         })
     }
@@ -466,8 +469,64 @@ impl Accounts {
         self.delete_secret(&session_name(token)).map(|_| ())
     }
 
-    pub fn must_change(&self, name: &str) -> io::Result<bool> {
-        Ok(self.user(name)?.is_none_or(|u| u.must_change))
+    /// The account as it is now: whether it is an administrator and whether its password must be changed.
+    pub fn account(&self, name: &str) -> io::Result<Option<(bool, bool)>> {
+        Ok(self.user(name)?.map(|u| (u.role == "Admin", u.must_change)))
+    }
+
+    /// Every account: name, role, whether the password must be changed.
+    pub fn accounts(&self) -> io::Result<Vec<(String, String, bool)>> {
+        let mut found = Vec::new();
+        for name in self.secret_names()? {
+            if let Some(name) = name.strip_prefix("orchestra.user.") {
+                if let Some(user) = self.user(name)? {
+                    found.push((name.to_string(), user.role, user.must_change));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Adds an account, or gives an existing one this password and role; the password must be changed at its next
+    /// login. Returns why not, if not.
+    pub fn set_account(&self, name: &str, password: &str, role: &str) -> io::Result<Option<String>> {
+        if !is_valid_user_name(name) {
+            return Ok(Some("A user name is 1-64 letters, digits, '.', '_' or '-'.".to_string()));
+        }
+        if role != "Admin" && role != "Reader" {
+            return Ok(Some("The role is Admin or Reader.".to_string()));
+        }
+        if password.encode_utf16().count() < MINIMUM_PASSWORD {
+            return Ok(Some(format!("The password must be at least {MINIMUM_PASSWORD} characters.")));
+        }
+        if name == DEFAULT_USER && role != "Admin" {
+            return Ok(Some(format!("'{DEFAULT_USER}' stays an administrator.")));
+        }
+        self.save(name, &User { hash: hash_password(password)?, must_change: true, role: role.to_string() })?;
+        Ok(None)
+    }
+
+    /// Gives an existing account another role; its password stays. Returns why not, if not.
+    pub fn set_role(&self, name: &str, role: &str) -> io::Result<Option<String>> {
+        if role != "Admin" && role != "Reader" {
+            return Ok(Some("The role is Admin or Reader.".to_string()));
+        }
+        if name == DEFAULT_USER && role != "Admin" {
+            return Ok(Some(format!("'{DEFAULT_USER}' stays an administrator.")));
+        }
+        let Some(mut user) = self.user(name)? else { return Ok(Some("A new user needs a password.".to_string())) };
+        user.role = role.to_string();
+        self.save(name, &user)?;
+        Ok(None)
+    }
+
+    /// False when there is no such account. The default one is refused by the caller: it would come back with its
+    /// default password.
+    pub fn delete_account(&self, name: &str) -> io::Result<bool> {
+        if !is_valid_user_name(name) {
+            return Ok(false);
+        }
+        self.delete_secret(&format!("orchestra.user.{name}"))
     }
 
     /// None when done, or why the new password was refused.

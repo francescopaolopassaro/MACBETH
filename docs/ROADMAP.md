@@ -17,8 +17,7 @@ Exchanges, group commit, partitioned topics with consumer groups and idempotent 
 
 1. AMQP 0-9-1 in a cluster has one leader for all queues (RabbitMQ spreads queue leaders), messages of at most 1 MiB, and no measurements. No virtual hosts or permissions, no `tx.*`, per-message expiration, single active consumer or policies. Tried with the .NET client only.
 2. Push delivery with a prefetch limit on the line protocol and HTTP (today consumers ask, with long polling; AMQP and MQTT push).
-3. Changing a queue's options after creation.
-4. Management UI for the Rust server; latency and rate metrics on both.
+3. Latency metrics on both.
 
 ## Parity between .NET and Rust
 
@@ -36,14 +35,14 @@ Exchanges, group commit, partitioned topics with consumer groups and idempotent 
 
 ## Also open
 
-- Control plane and reconciler. The `macbeth` command does not manage users, secrets or tenants.
+- Control plane and reconciler.
 - A PostgreSQL in failover; platform pages against a real cluster and Docker.
 - A cluster test across real machines, long runs, disk-full and an external consistency checker.
 - Measurements against RabbitMQ and Kafka on the same machine (needs Docker), consume side and long runs, before any claim of being faster.
 - Group commit on a single node for partitioned topics, queue journals, MQTT sessions and transactions.
 - Mixed clusters: queues are kept in memory; offsets are numbered per queue; the conversion of existing .NET queues cannot be undone and has one test.
 - Cluster tests need a longer election time when the whole suite runs at once.
-- MQTT 5: properties are not kept in the message log; a shared subscription is per cluster node; no server redirection; the SDK client speaks 3.1.1; no conformance suite has been run.
+- MQTT 5: the line protocol, HTTP and AMQP replies do not show the properties; a shared subscription is per cluster node; no server redirection; the SDK client speaks 3.1.1; no conformance suite has been run.
 - Compaction in a cluster needs the catch-up of a follower to carry the gaps it leaves (today it asks for consecutive records, .NET and Rust).
 - Scheduled compaction rewrites the whole main log and holds publishers meanwhile (cost not measured); none in a cluster.
 - Deferred by decision: Terraform, Kubernetes on a real cluster, Arduino, Raspberry.

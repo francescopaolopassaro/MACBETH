@@ -12,6 +12,25 @@ Macbeth__Line__Token=at-least-16-characters # needed to listen on the network
 # TLS: Macbeth__Line__Tls__CertificatePath (PFX), CertificatePassword; AuthorityPath requires client certificates</pre>
 <p>The server refuses to listen on the network without a token or client certificates, unless <code>Macbeth:Line:AllowAnonymous</code> is set. The token gives full access: there are no per-topic permissions on this port.</p>
 <p>In code: <code>await using var server = new LineServer(broker, new LineServerOptions { Port = 1884 }); server.Start();</code> (package <code>Macbeth.Protocol.Line</code>).</p>
+<h2 id="users">Users and permissions</h2>
+<p>The token gives full access. A <em>user</em> instead sends, as the first line, <code>LOGIN name password</code>, and may do only what a rule of the access list allows: with no rule the answer is <code>ERR not allowed</code>, whatever the default of the list is for MQTT.</p>
+<pre><code># .NET: password hashes of PasswordHasher, rules added with POST /api/v1/acl
+Macbeth__Line__Users__alice=pbkdf2-sha256$...
+# Rust: a users file (name:hash, as for MQTT); rules from --mqtt-acl and the HTTP API
+macbeth-server --line-users users.txt --mqtt-acl acl.txt</code></pre>
+<table>
+<tr><th>Commands</th><th>Rule needed</th></tr>
+<tr><td><code>PUB</code>, <code>BULK</code>, <code>PPUB</code>, <code>TPUB</code>, <code>TPPUB</code></td><td>publish on the topic</td></tr>
+<tr><td><code>PJOIN</code>, <code>PBEAT</code>, <code>PLEAVE</code>, <code>PPOLL</code>, <code>PCOMMIT</code>, <code>PLAG</code>, <code>TOFFSET</code></td><td>subscribe on the topic</td></tr>
+<tr><td><code>QPUB</code></td><td>publish on <code>$queue/&lt;queue></code></td></tr>
+<tr><td><code>QDEQ</code>, <code>QACK</code>, <code>QNACK</code>, <code>QSTATS</code></td><td>subscribe on <code>$queue/&lt;queue></code></td></tr>
+<tr><td><code>XPUB</code></td><td>publish on <code>$exchange/&lt;exchange></code></td></tr>
+<tr><td><code>LOCK</code>, <code>UNLOCK</code></td><td>publish on <code>$lock/&lt;tenant>/&lt;name></code></td></tr>
+<tr><td><code>READ</code></td><td>shows only the records whose topic a subscribe rule allows</td></tr>
+<tr><td><code>PING</code>, <code>RATE</code>, <code>TBEGIN</code>, <code>TCOMMIT</code>, <code>TABORT</code></td><td>none</td></tr>
+<tr><td>every other command (creating and changing queues, exchanges and topics, the groups of the main log, retention, the cluster)</td><td>not for users: use the token</td></tr>
+</table>
+<p>Rules match with the MQTT wildcards; a filter beginning with <code>#</code> or <code>+</code> does not reach the <code>$</code> names, which are granted by name (<code>$queue/#</code>). A user writes its words with one space between them. After 20 wrong passwords an address waits 15 minutes (counted by each node on its own). Send passwords only over TLS. The SDK takes <code>RustConnectionOptions { User, Password }</code>, the Rust client has <code>login</code>, the command <code>--user</code> and <code>--password-file</code>.</p>
 <h2>Commands</h2>
 <table>
 <tr><th>Need</th><th>Commands</th></tr>

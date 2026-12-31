@@ -24,12 +24,14 @@ use macbeth_log::{Log, DEFAULT_SEGMENT_BYTES};
 use macbeth_core::queue::{QueueEvent, QueueOptions, WorkQueue};
 mod mqtt;
 mod mqtt_tls;
+mod tls_auto;
 mod mqtt_props;
 mod amqp;
 mod http;
 mod http_admin;
 mod accounts;
 mod acl_changes;
+mod line_users;
 mod pg;
 mod setup;
 mod platform;
@@ -129,6 +131,8 @@ pub struct State {
     pub line_token: Option<String>,
     /// TLS for the line protocol.
     pub line_tls: Option<Arc<rustls::ServerConfig>>,
+    /// Users who LOGIN on the line protocol and are held to the ACL.
+    pub line_users: line_users::LineUsers,
     /// Deduplication keys and presence entries (in memory).
     pub services: Mutex<services::Services>,
     /// Dead-letter exchange: queue name -> topic. A message that dies in the queue is also appended to that topic.
@@ -171,7 +175,7 @@ type Listener = Box<dyn Fn(&str, &[u8], u8, &[u8]) + Send + Sync>;
 
 impl State {
     pub fn new(log: Log, groups: Groups) -> Self {
-        Self { log: Mutex::new(log), queues: Mutex::new(HashMap::new()), groups: Mutex::new(groups), queues_dir: std::path::PathBuf::new(), max_connections: DEFAULT_MAX_CONNECTIONS, max_sessions: 10_000, partitioned: Mutex::new(HashMap::new()), partitioned_dir: std::path::PathBuf::new(), exchanges: Mutex::new(exchanges::Exchanges::default()), fsync: true, durable: Mutex::new(0), line_token: None, line_tls: None, services: Mutex::new(services::Services::default()), dead_letter_topics: Mutex::new(HashMap::new()), retained_file: std::path::PathBuf::new(), sessions_file: std::path::PathBuf::new(), session_expiry_ms: 0, transactions: Mutex::new(txn::Coordinator::default()), listeners: Mutex::new(Vec::new()), cluster: std::sync::OnceLock::new(), to_feed: Mutex::new(Vec::new()), acl: std::sync::RwLock::new(macbeth_core::acl::Acl::new(true)), retained: Mutex::default(), streams: Mutex::default(), tenants: Mutex::default(), replicated_locks: Mutex::default(), lock_queue: Mutex::default(), acl_changes: Mutex::default(), retention: retention::Retention::default(), history: Mutex::default(), mqtt_connected: std::sync::atomic::AtomicUsize::new(0) }
+        Self { log: Mutex::new(log), queues: Mutex::new(HashMap::new()), groups: Mutex::new(groups), queues_dir: std::path::PathBuf::new(), max_connections: DEFAULT_MAX_CONNECTIONS, max_sessions: 10_000, partitioned: Mutex::new(HashMap::new()), partitioned_dir: std::path::PathBuf::new(), exchanges: Mutex::new(exchanges::Exchanges::default()), fsync: true, durable: Mutex::new(0), line_token: None, line_tls: None, line_users: Default::default(), services: Mutex::new(services::Services::default()), dead_letter_topics: Mutex::new(HashMap::new()), retained_file: std::path::PathBuf::new(), sessions_file: std::path::PathBuf::new(), session_expiry_ms: 0, transactions: Mutex::new(txn::Coordinator::default()), listeners: Mutex::new(Vec::new()), cluster: std::sync::OnceLock::new(), to_feed: Mutex::new(Vec::new()), acl: std::sync::RwLock::new(macbeth_core::acl::Acl::new(true)), retained: Mutex::default(), streams: Mutex::default(), tenants: Mutex::default(), replicated_locks: Mutex::default(), lock_queue: Mutex::default(), acl_changes: Mutex::default(), retention: retention::Retention::default(), history: Mutex::default(), mqtt_connected: std::sync::atomic::AtomicUsize::new(0) }
     }
 
     /// Appends to the log, on disk when `fsync` is set, and returns the offset.
@@ -892,6 +896,7 @@ impl Write for TlsWriter {
 }
 
 fn serve(stream: TcpStream, state: Arc<State>) {
+    let address = stream.peer_addr().map_or(std::net::IpAddr::from([0, 0, 0, 0]), |a| a.ip());
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let (reader, write_half): (mqtt::ConnReader, Box<dyn Write>) = match state.line_tls.clone() {
         None => {
@@ -905,15 +910,20 @@ fn serve(stream: TcpStream, state: Arc<State>) {
             (mqtt::ConnReader::Tls(mqtt_tls::LinkReader::new(Arc::clone(&link), read_socket)), Box::new(TlsWriter(link)))
         }
     };
-    let guarded = state.line_token.is_some() || state.line_tls.is_some();
+    let authenticates = state.line_token.is_some() || !state.line_users.hashes.is_empty();
+    let guarded = authenticates || state.line_tls.is_some();
     reader.set_timeout(guarded.then_some(AUTH_TIMEOUT));
     let mut writer = io::BufWriter::new(write_half);
     let mut lines = LimitedLines { reader: BufReader::new(reader) };
-    if let Some(token) = state.line_token.as_deref() {
-        // The first line must be AUTH <token>; anything else ends the connection.
+    let mut user: Option<String> = None;
+    if authenticates {
+        // The first line must be AUTH <token> or LOGIN <user> <password>; anything else ends the connection.
         let Some(Ok(line)) = lines.next() else { return };
         let sent = line.trim_end().strip_prefix("AUTH ").unwrap_or("");
-        let accepted = macbeth_core::password::equal_ct(sent.as_bytes(), token.as_bytes());
+        if line.starts_with("LOGIN ") {
+            user = state.line_users.login(&line, address, now_ms());
+        }
+        let accepted = user.is_some() || state.line_token.as_deref().is_some_and(|token| macbeth_core::password::equal_ct(sent.as_bytes(), token.as_bytes()));
         let reply = if accepted { "OK" } else { "ERR authentication required" };
         if writeln!(writer, "{reply}").is_err() || writer.flush().is_err() || !accepted {
             return;
@@ -954,6 +964,13 @@ fn serve(stream: TcpStream, state: Arc<State>) {
             while !l.try_acquire(now_ms()) {
                 let wait = l.wait_time(now_ms()).max(std::time::Duration::from_millis(1));
                 thread::sleep(wait);
+            }
+        }
+        if let Some(user) = user.as_deref() {
+            match line_users::answer(&state, user, &line, &mut writer) {
+                Ok(false) => {}
+                Ok(true) if writer.flush().is_ok() => continue,
+                _ => break,
             }
         }
         // BULK reads its payload lines from the same connection, so it is handled here rather than in `handle`.
@@ -1296,10 +1313,18 @@ fn main() -> io::Result<()> {
         (None, None) => None,
         _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "--tls-cert and --tls-key must be given together")),
     };
+    // Users of the line protocol (LOGIN), in the format of the MQTT users file; their rights come from the ACL.
+    if let Some(path) = value("--line-users") {
+        server.line_users = line_users::LineUsers::new(mqtt::load_users(&std::fs::read_to_string(path)?)?);
+        if let Some(path) = value("--mqtt-acl") {
+            let acl = macbeth_core::acl::Acl::parse(&std::fs::read_to_string(path)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            server.set_acl_base(acl);
+        }
+    }
     // Open access stays on this machine unless it is asked for explicitly.
     let loopback = bind == "localhost" || bind.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
     if !loopback && !flag("--allow-anonymous") {
-        let line_open = server.line_token.is_none() && value("--client-ca").is_none();
+        let line_open = server.line_token.is_none() && server.line_users.hashes.is_empty() && value("--client-ca").is_none();
         let mqtt_open = arg("--mqtt-port", "1883") != "0" && value("--mqtt-users").is_none() && value("--mqtt-client-ca").is_none();
         if line_open || mqtt_open {
             return Err(io::Error::new(
@@ -1496,7 +1521,15 @@ fn main() -> io::Result<()> {
             return Err(bad("the HTTP API needs a key: use --api-key-file, run --setup, or use --allow-anonymous"));
         }
         let tls = match (value("--http-tls-cert"), value("--http-tls-key")) {
+            (Some(_), _) | (_, Some(_)) if flag("--http-tls-auto") => return Err(bad("--http-tls-auto makes the certificate: leave --http-tls-cert and --http-tls-key out")),
             (Some(cert), Some(key)) => Some(mqtt_tls::load_config_with_client_ca(&std::fs::read(cert)?, &std::fs::read(key)?, None)?),
+            (None, None) if flag("--http-tls-auto") => {
+                let directory = std::path::PathBuf::from(format!("{data}.tls"));
+                let names: Vec<String> = args.windows(2).filter(|w| w[0] == "--http-tls-name").map(|w| w[1].clone()).collect();
+                let (cert, key) = tls_auto::load_or_create(&directory, &names)?;
+                println!("HTTPS with a self-signed certificate: clients trust {}", directory.join("http.pem").display());
+                Some(mqtt_tls::load_config_with_client_ca(&cert, &key, None)?)
+            }
             (None, None) => None,
             _ => return Err(bad("--http-tls-cert and --http-tls-key must be given together")),
         };
@@ -1963,7 +1996,7 @@ mod tests {
         {
             let mut log = state.log.lock().unwrap();
             for (key, payload) in [("a", "1"), ("b", "1"), ("a", "2"), ("a", "3"), ("c", "1"), ("c", "")] {
-                log.append(&Envelope { topic: "dev/state".into(), payload: payload.as_bytes().to_vec(), timestamp_ms: 0, key: Some(key.into()) }).unwrap();
+                log.append(&Envelope { topic: "dev/state".into(), payload: payload.as_bytes().to_vec(), timestamp_ms: 0, key: Some(key.into()), properties: Vec::new() }).unwrap();
             }
         }
         let mut out = Vec::new();
@@ -1985,7 +2018,7 @@ mod tests {
         assert_eq!(kept, vec![(1, "1".to_string()), (3, "3".to_string())], "latest of a and b kept; c was tombstoned; offsets unchanged");
 
         // The live log keeps appending after compaction, with the next offset unchanged.
-        let next = state.log.lock().unwrap().append(&Envelope { topic: "dev/state".into(), payload: b"after".to_vec(), timestamp_ms: 0, key: None }).unwrap();
+        let next = state.log.lock().unwrap().append(&Envelope { topic: "dev/state".into(), payload: b"after".to_vec(), timestamp_ms: 0, key: None, properties: Vec::new() }).unwrap();
         assert_eq!(next, 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2102,7 +2135,7 @@ mod tests {
             // 5000 records, timestamp equal to the offset: the search crosses several read batches.
             let mut log = state.log.lock().unwrap();
             for i in 0..5000i64 {
-                log.append(&Envelope { topic: "t/x".into(), payload: vec![b'a'], timestamp_ms: i, key: None }).unwrap();
+                log.append(&Envelope { topic: "t/x".into(), payload: vec![b'a'], timestamp_ms: i, key: None, properties: Vec::new() }).unwrap();
             }
         }
         let mut out = Vec::new();

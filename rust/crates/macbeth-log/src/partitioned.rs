@@ -596,6 +596,18 @@ impl PartitionedTopic {
         }
     }
 
+    /// The groups that have joined or committed, in order.
+    pub fn group_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.groups.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Bytes on disk of the records of every partition.
+    pub fn total_bytes(&self) -> io::Result<u64> {
+        self.partitions.iter().map(Log::total_bytes).sum()
+    }
+
     /// Records not yet committed by the group, over all partitions.
     pub fn lag(&self, group: &str) -> i64 {
         let offsets = self.groups.get(group).map(|g| g.offsets.as_slice());

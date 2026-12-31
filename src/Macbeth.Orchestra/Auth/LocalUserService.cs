@@ -73,6 +73,56 @@ public sealed class LocalUserService(ISecretStore secrets)
         return null;
     }
 
+    public sealed record Account(string Name, ApiRole Role, bool MustChangePassword);
+
+    public static bool IsValidName(string name) =>
+        name.Length is >= 1 and <= 64 && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+
+    /// <summary>The account as it is now, or null when there is none.</summary>
+    public async Task<Account?> FindAsync(string user, CancellationToken cancellationToken = default) =>
+        await LoadAsync(user, cancellationToken) is { } record ? new Account(user, Enum.Parse<ApiRole>(record.Role), record.MustChangePassword) : null;
+
+    public async Task<IReadOnlyList<Account>> ListAsync(CancellationToken cancellationToken = default)
+    {
+        var accounts = new List<Account>();
+        foreach (var name in (await secrets.ListNamesAsync(cancellationToken)).Where(n => n.StartsWith(SecretName(string.Empty), StringComparison.Ordinal)).Order(StringComparer.Ordinal))
+        {
+            if (await FindAsync(name[SecretName(string.Empty).Length..], cancellationToken) is { } account) accounts.Add(account);
+        }
+
+        return accounts;
+    }
+
+    /// <summary>
+    /// Adds an account, or gives an existing one this password and role. The password must be changed at its next
+    /// login. Returns an error message, or null on success.
+    /// </summary>
+    public async Task<string?> SetAsync(string user, string password, ApiRole role, CancellationToken cancellationToken = default)
+    {
+        if (!IsValidName(user)) return "A user name is 1-64 letters, digits, '.', '_' or '-'.";
+        if (password.Length < MinimumPasswordLength) return $"The password must be at least {MinimumPasswordLength} characters.";
+        if (user == DefaultUser && role != ApiRole.Admin) return $"'{DefaultUser}' stays an administrator.";
+        var record = new UserRecord(PasswordHasher.Hash(password), MustChangePassword: true, Role: role.ToString());
+        await secrets.SetAsync(SecretName(user), JsonSerializer.Serialize(record), cancellationToken);
+        return null;
+    }
+
+    /// <summary>Gives an existing account another role; its password stays. Returns an error message, or null on success.</summary>
+    public async Task<string?> SetRoleAsync(string user, ApiRole role, CancellationToken cancellationToken = default)
+    {
+        if (user == DefaultUser && role != ApiRole.Admin) return $"'{DefaultUser}' stays an administrator.";
+        if (await LoadAsync(user, cancellationToken) is not { } record) return "A new user needs a password.";
+        await secrets.SetAsync(SecretName(user), JsonSerializer.Serialize(record with { Role = role.ToString() }), cancellationToken);
+        return null;
+    }
+
+    /// <summary>False when there is no such account. The default one cannot be removed: it would come back with its default password.</summary>
+    public async Task<bool> DeleteAsync(string user, CancellationToken cancellationToken = default)
+    {
+        if (user == DefaultUser) throw new ArgumentException($"'{DefaultUser}' cannot be removed.");
+        return IsValidName(user) && await secrets.DeleteAsync(SecretName(user), cancellationToken);
+    }
+
     public async Task<bool> MustChangePasswordAsync(string user, CancellationToken cancellationToken = default)
     {
         var record = await LoadAsync(user, cancellationToken);
@@ -81,6 +131,7 @@ public sealed class LocalUserService(ISecretStore secrets)
 
     private async Task<UserRecord?> LoadAsync(string user, CancellationToken cancellationToken)
     {
+        if (!IsValidName(user)) return null;
         var json = await secrets.GetAsync(SecretName(user), cancellationToken);
         return json is null ? null : JsonSerializer.Deserialize<UserRecord>(json);
     }

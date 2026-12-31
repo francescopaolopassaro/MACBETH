@@ -18,11 +18,13 @@ pub struct Envelope {
     pub payload: Vec<u8>,
     pub timestamp_ms: i64,
     pub key: Option<String>,
+    /// What travels with an MQTT 5 message, as the MQTT server encodes it; empty for everything else.
+    pub properties: Vec<u8>,
 }
 
 impl Envelope {
     pub fn new(topic: impl Into<String>, payload: impl Into<Vec<u8>>, timestamp_ms: i64) -> Self {
-        Self { topic: topic.into(), payload: payload.into(), timestamp_ms, key: None }
+        Self { topic: topic.into(), payload: payload.into(), timestamp_ms, key: None, properties: Vec::new() }
     }
 
     pub fn with_key(mut self, key: impl Into<String>) -> Self {
@@ -65,6 +67,9 @@ impl std::error::Error for Error {}
 
 const MAX_BODY_LEN: usize = 16 * 1024 * 1024;
 
+/// In place of the key length: the MQTT 5 properties come first, then the key. Records without them are as before.
+const HAS_PROPERTIES: i32 = -2;
+
 /// Encodes one record into a complete frame.
 pub fn encode_frame(offset: i64, envelope: &Envelope) -> Result<Vec<u8>, Error> {
     if !is_valid_topic_name(&envelope.topic) {
@@ -76,7 +81,9 @@ pub fn encode_frame(offset: i64, envelope: &Envelope) -> Result<Vec<u8>, Error> 
     }
     let key = envelope.key.as_ref().map(|k| k.as_bytes());
     let key_len = key.map_or(0, |k| k.len());
-    let body_len = MIN_BODY_LEN + key_len + topic.len() + envelope.payload.len();
+    let properties = &envelope.properties;
+    let extra = if properties.is_empty() { 0 } else { 8 + properties.len() };
+    let body_len = MIN_BODY_LEN + extra + key_len + topic.len() + envelope.payload.len();
     if body_len > MAX_BODY_LEN {
         return Err(Error::TooLarge);
     }
@@ -84,6 +91,11 @@ pub fn encode_frame(offset: i64, envelope: &Envelope) -> Result<Vec<u8>, Error> 
     let mut body = Vec::with_capacity(body_len);
     body.extend_from_slice(&offset.to_le_bytes());
     body.extend_from_slice(&envelope.timestamp_ms.to_le_bytes());
+    if !properties.is_empty() {
+        body.extend_from_slice(&HAS_PROPERTIES.to_le_bytes());
+        body.extend_from_slice(&(properties.len() as i32).to_le_bytes());
+        body.extend_from_slice(properties);
+    }
     match key {
         Some(k) => {
             body.extend_from_slice(&(k.len() as i32).to_le_bytes());
@@ -123,8 +135,18 @@ pub fn decode_frame(buf: &[u8]) -> Result<(Record, usize), Error> {
 
     let offset = i64::from_le_bytes(body[0..8].try_into().unwrap());
     let timestamp_ms = i64::from_le_bytes(body[8..16].try_into().unwrap());
-    let key_len = i32::from_le_bytes(body[16..20].try_into().unwrap());
+    let mut key_len = i32::from_le_bytes(body[16..20].try_into().unwrap());
     let mut p = 20;
+    let mut properties = Vec::new();
+    if key_len == HAS_PROPERTIES {
+        let int = |at: usize| body.get(at..at + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).ok_or(Error::Malformed("properties"));
+        let length = usize::try_from(int(p)?).map_err(|_| Error::Malformed("properties"))?;
+        p += 4;
+        properties = body.get(p..p.saturating_add(length)).ok_or(Error::Malformed("properties"))?.to_vec();
+        p += length;
+        key_len = int(p)?;
+        p += 4;
+    }
     let key = if key_len >= 0 {
         let len = key_len as usize;
         let slice = body.get(p..p + len).ok_or(Error::Malformed("key"))?;
@@ -141,7 +163,7 @@ pub fn decode_frame(buf: &[u8]) -> Result<(Record, usize), Error> {
     let payload = body[p..].to_vec();
 
     Ok((
-        Record { offset, envelope: Envelope { topic, payload, timestamp_ms, key } },
+        Record { offset, envelope: Envelope { topic, payload, timestamp_ms, key, properties } },
         HEADER_LEN + body_len,
     ))
 }
@@ -169,6 +191,14 @@ mod tests {
         let (record, used) = decode_frame(&frame).unwrap();
         assert_eq!(used, frame.len());
         assert_eq!(record, Record { offset: 42, envelope: env });
+    }
+
+    #[test]
+    fn mqtt_properties_are_kept_and_the_vector_is_that_of_dotnet() {
+        let env = Envelope { properties: vec![1, 2, 3], ..vector_envelope() };
+        let frame = encode_frame(7, &env).unwrap();
+        assert_eq!(hex(&frame), "27000000e6b8a64207000000000000000100000000000000feffffff03000000010203010000006b0300612f626869");
+        assert_eq!(decode_frame(&frame).unwrap().0, Record { offset: 7, envelope: env });
     }
 
     #[test]

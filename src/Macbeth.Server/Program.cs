@@ -19,6 +19,24 @@ var config = builder.Configuration;
 
 var dataDirectory = config["Macbeth:DataDirectory"] ?? "./data";
 
+// HTTPS with a certificate the server makes itself: Macbeth:Https:Auto, extra names in Macbeth:Https:Names.
+if (config.GetValue("Macbeth:Https:Auto", false) && !args.Contains("--setup") && !args.Contains("--rotate-master-key"))
+{
+    var addresses = string.Join(';', new[] { config["urls"], config["https_ports"] is { Length: > 0 } ? "https://" : null }
+        .Concat(config.GetSection("Kestrel:Endpoints").GetChildren().Select(e => e["Url"])));
+    if (!addresses.Contains("https://", StringComparison.OrdinalIgnoreCase))
+    {
+        Console.Error.WriteLine("Macbeth:Https:Auto is set, but no address starts with https://: use for example --urls https://0.0.0.0:8443");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    var httpsCertificate = Macbeth.Server.GeneratedCertificate.LoadOrCreate(Path.Combine(dataDirectory, "tls"),
+        (config["Macbeth:Https:Names"] ?? string.Empty).Split([',', ';'], StringSplitOptions.RemoveEmptyEntries));
+    builder.WebHost.ConfigureKestrel(o => o.ConfigureHttpsDefaults(h => h.ServerCertificate = httpsCertificate));
+    Console.WriteLine($"HTTPS with a self-signed certificate: clients trust {Path.GetFullPath(Path.Combine(dataDirectory, "tls", "http.pem"))}");
+}
+
 // First-run wizard: macbeth.Server --setup
 if (args.Contains("--setup"))
 {
@@ -175,6 +193,8 @@ if (config.GetValue("Macbeth:Line:Port", 0) is > 0 and var linePort)
         Certificate = string.IsNullOrWhiteSpace(linePfx) ? null : X509CertificateLoader.LoadPkcs12FromFile(linePfx, config["Macbeth:Line:Tls:CertificatePassword"]),
         ClientAuthority = string.IsNullOrWhiteSpace(lineAuthority) ? null : X509CertificateLoader.LoadCertificateFromFile(lineAuthority),
         AllowAnonymous = config.GetValue("Macbeth:Line:AllowAnonymous", false),
+        Users = config.GetSection("Macbeth:Line:Users").GetChildren().ToDictionary(s => s.Key, s => s.Value ?? string.Empty, StringComparer.Ordinal),
+        Acl = acl,
     };
     builder.Services.AddSingleton(sp => new Macbeth.Protocol.Line.LineServer(sp.GetRequiredService<MacbethBroker>(), lineOptions with { Locks = sp.GetService<ILockStore>() }));
     builder.Services.AddHostedService<LineHostedService>();

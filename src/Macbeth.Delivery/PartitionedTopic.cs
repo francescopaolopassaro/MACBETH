@@ -402,6 +402,21 @@ public sealed partial class PartitionedTopic : IDisposable
         state.Offsets = offsets;
     }
 
+    /// <summary>The groups that have joined or committed.</summary>
+    public IReadOnlyList<string> ListGroups()
+    {
+        lock (_gate) return [.. _groups.Keys.Order(StringComparer.Ordinal)];
+    }
+
+    /// <summary>Bytes on disk of the records of every partition.</summary>
+    public long TotalBytes
+    {
+        get
+        {
+            lock (_gate) return _partitions.Sum(p => p.TotalBytes);
+        }
+    }
+
     /// <summary>Records not yet committed by the group, over all partitions.</summary>
     public long Lag(string group)
     {

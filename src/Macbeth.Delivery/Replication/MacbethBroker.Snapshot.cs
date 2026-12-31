@@ -341,7 +341,8 @@ public sealed partial class MacbethBroker
     // ---- sending ----
 
     private static string RecordFields(MessageEnvelope e) =>
-        string.Create(CultureInfo.InvariantCulture, $"{e.TimestampMs} {Encode64(e.Topic)} {Key(e.Key)} {Convert.ToBase64String(e.Payload.Span)}");
+        string.Create(CultureInfo.InvariantCulture, $"{e.TimestampMs} {Encode64(e.Topic)} {Key(e.Key)} {Convert.ToBase64String(e.Payload.Span)}")
+        + (e.Properties.IsEmpty ? string.Empty : " " + Convert.ToBase64String(e.Properties.Span)); // MQTT 5
 
     /// <summary>Adds records of one log from <paramref name="from"/> up to <paramref name="end"/>, as long as the chunk has room.</summary>
     private static void Fill(List<string> lines, Func<long, int, List<LogRecord>> read, long from, long end, string prefix)
@@ -458,7 +459,10 @@ public sealed partial class MacbethBroker
             }
 
             static MessageEnvelope Envelope(string[] f, int i) =>
-                new(Decode64(f[i + 1]), Convert.FromBase64String(f[i + 3]), Long(f[i]), f[i + 2] == "-" ? null : Decode64(f[i + 2][1..]));
+                new(Decode64(f[i + 1]), Convert.FromBase64String(f[i + 3]), Long(f[i]), f[i + 2] == "-" ? null : Decode64(f[i + 2][1..]))
+                {
+                    Properties = f.Length > i + 4 ? Convert.FromBase64String(f[i + 4]) : default(ReadOnlyMemory<byte>),
+                };
 
             // Appends at the offset the leader has it: nothing when it is here already.
             static bool Append(PartitionLog log, long offset, MessageEnvelope envelope)

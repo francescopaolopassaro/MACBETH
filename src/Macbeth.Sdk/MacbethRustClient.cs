@@ -21,7 +21,13 @@ public sealed record RustConnectionOptions(
     string? Token = null,
     bool UseTls = false,
     RemoteCertificateValidationCallback? ServerCertificateValidation = null,
-    X509Certificate2? ClientCertificate = null);
+    X509Certificate2? ClientCertificate = null)
+{
+    /// <summary>A user of the line protocol, sent with LOGIN in place of the token: it may do what the ACL allows.</summary>
+    public string? User { get; init; }
+
+    public string? Password { get; init; }
+}
 
 public sealed record RustPartitionPublished(int Partition, long Offset, bool Duplicate);
 
@@ -81,7 +87,14 @@ public sealed class MacbethRustClient : IAsyncDisposable
             }
 
             var client = new MacbethRustClient(tcp, stream);
-            if (options.Token is not null)
+            if (options.User is not null)
+            {
+                if (options.User.Any(char.IsWhiteSpace) || options.Password is not { } password || password.AsSpan().ContainsAny('\r', '\n'))
+                    throw new ArgumentException("A user name is one word and goes with a password of one line.", nameof(options));
+                var reply = await client.SendAsync($"LOGIN {options.User} {password}", ct);
+                if (reply != "OK") throw new UnauthorizedAccessException($"The server refused the user: {reply}");
+            }
+            else if (options.Token is not null)
             {
                 var reply = await client.SendAsync($"AUTH {options.Token}", ct);
                 if (reply != "OK") throw new UnauthorizedAccessException($"The server refused the token: {reply}");

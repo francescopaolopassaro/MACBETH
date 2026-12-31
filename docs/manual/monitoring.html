@@ -15,13 +15,20 @@ curl -H "Authorization: Bearer $(cat ./token)" http://127.0.0.1:9100/metrics</pr
 <tr><th>Name</th><th>Meaning</th><th>.NET</th><th>Rust</th></tr>
 <tr><td><code>macbeth_log_next_offset</code></td><td>messages ever written to the main log</td><td>yes</td><td>yes</td></tr>
 <tr><td><code>macbeth_queue_ready</code>, <code>_inflight</code>, <code>_delayed</code> <code>{queue}</code></td><td>queue depth</td><td>yes</td><td>yes</td></tr>
-<tr><td><code>macbeth_queue_dead{queue}</code></td><td>dead letters kept in the queue</td><td></td><td>yes</td></tr>
+<tr><td><code>macbeth_queue_dead{queue}</code></td><td>dead letters kept in the queue</td><td>yes</td><td>yes</td></tr>
 <tr><td><code>macbeth_queue_watermark{queue}</code></td><td>log position fully done</td><td>yes</td><td></td></tr>
 <tr><td><code>macbeth_group_lag{group}</code></td><td>messages a group has not read</td><td>yes (with <code>stream</code>)</td><td>yes</td></tr>
+<tr><td><code>macbeth_log_bytes</code></td><td>bytes of the main log on disk</td><td>yes</td><td>yes</td></tr>
+<tr><td><code>macbeth_partitioned_bytes{topic}</code></td><td>bytes of a partitioned topic on disk</td><td>yes</td><td>yes</td></tr>
+<tr><td><code>macbeth_partition_lag{topic,group}</code></td><td>records of a partitioned topic a group has not committed</td><td>yes</td><td>yes</td></tr>
 <tr><td><code>macbeth_cluster_leader</code></td><td>1 on the leader</td><td>yes</td><td>yes</td></tr>
 <tr><td><code>macbeth_streams</code>, <code>macbeth_mqtt_sessions</code></td><td>counts</td><td>yes</td><td></td></tr>
 </table>
 <h2>Limits</h2>
-<ul><li>No rates, latencies or disk usage; no partitioned topic lag; no dashboard.</li></ul>
+<ul>
+<li>No latencies. Rates come from the counters with the functions of Prometheus, such as <code>rate(macbeth_log_next_offset[1m])</code>.</li>
+<li>Disk figures are those of the message logs, not of queue journals or the free space of the disk.</li>
+<li>No ready-made Prometheus or Grafana dashboard.</li>
+</ul>
 </main></body>
 </html>

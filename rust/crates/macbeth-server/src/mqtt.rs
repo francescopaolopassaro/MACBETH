@@ -743,7 +743,8 @@ impl Broker {
 
     fn publish(&self, topic: &str, payload: &[u8], qos: u8, properties: &[u8]) -> io::Result<()> {
         let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-        let envelope = Envelope::new(topic, payload.to_vec(), ts);
+        let mut envelope = Envelope::new(topic, payload.to_vec(), ts);
+        envelope.properties = properties.to_vec(); // kept in the log too
         // In a cluster the leader replicates it, and every node delivers it when it is committed. A follower
         // refuses, which closes the connection: MQTT 3.1.1 has no way to redirect.
         if let Some(cluster) = self.state.cluster.get() {

@@ -71,6 +71,110 @@ public sealed class CliTests : IDisposable
     }
 
     [Fact]
+    public async Task A_user_logs_in_and_queue_options_are_changed()
+    {
+        if (!File.Exists(Target("macbeth.exe"))) return;
+        using var broker = new MacbethBroker(Path.Combine(_root, "users"));
+        var acl = new Macbeth.Core.Security.TopicAcl();
+        acl.Add(new("alice", Macbeth.Core.Security.AclAction.Publish, "sensors/#", true));
+        await using var server = new LineServer(broker, new LineServerOptions
+        {
+            Port = 0,
+            Token = Token,
+            Acl = acl,
+            Users = new Dictionary<string, string> { ["alice"] = Macbeth.Core.Security.PasswordHasher.Hash("a long password of alice") },
+        });
+        server.Start();
+        var at = $"127.0.0.1:{server.LocalPort}";
+        var passwordFile = Path.Combine(_root, "password");
+        File.WriteAllText(passwordFile, "a long password of alice\n");
+
+        var sent = await RunAsync(string.Empty, "--server", at, "--user", "alice", "--password-file", passwordFile, "publish", "sensors/a", "21");
+        Assert.True(sent.Code == 0, sent.Error);
+        var refused = await RunAsync(string.Empty, "--server", at, "--user", "alice", "--password-file", passwordFile, "publish", "other/a", "21");
+        Assert.Equal(1, refused.Code);
+        Assert.Contains("not allowed", refused.Error);
+
+        Assert.Equal("OK created", (await RunAsync(Token, "--server", at, "queue", "create", "jobs")).Out);
+        var changed = await RunAsync(Token, "--server", at, "queue", "set", "jobs", "--max", "1", "--overflow", "reject");
+        Assert.True(changed.Code == 0, changed.Error);
+        Assert.Equal(0, (await RunAsync(Token, "--server", at, "queue", "publish", "jobs", "t/x", "one")).Code);
+        var full = await RunAsync(Token, "--server", at, "queue", "publish", "jobs", "t/x", "two");
+        Assert.Contains("queue full", full.Error);
+    }
+
+    [Theory]
+    [InlineData("net")]
+    [InlineData("rust")]
+    public async Task Users_and_secrets_are_managed_over_the_http_api(string kind)
+    {
+        const string key = "cli-http-key-0123456789";
+        if (!File.Exists(Target("macbeth.exe")) || (kind == "rust" && !File.Exists(Target("macbeth-server.exe")))) return;
+        var web = FreePort();
+        var keyFile = Path.Combine(_root, "api-key");
+        File.WriteAllText(keyFile, key);
+        ProcessStartInfo start;
+        if (kind == "net")
+        {
+            start = new ProcessStartInfo("dotnet", $"\"{Path.Combine(AppContext.BaseDirectory, "Macbeth.Server.dll")}\" --urls http://127.0.0.1:{web}");
+            start.Environment["Macbeth__Orchestra__AdminKey"] = key;
+            start.Environment["Macbeth__DataDirectory"] = Path.Combine(_root, "http-net");
+            start.Environment["Macbeth__MqttPort"] = FreePort().ToString();
+        }
+        else
+        {
+            start = new ProcessStartInfo(Target("macbeth-server.exe"), $"--data \"{Path.Combine(_root, "http-rust")}\" --port {FreePort()} --mqtt-port 0 --http-port {web} --api-key-file \"{keyFile}\"");
+        }
+
+        start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        using var server = Process.Start(start)!;
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{web}") };
+            var started = Stopwatch.StartNew();
+            while (true)
+            {
+                try { (await http.GetAsync("/api/v1/health")).EnsureSuccessStatusCode(); break; }
+                catch (HttpRequestException) when (started.Elapsed < TimeSpan.FromSeconds(20)) { await Task.Delay(100); }
+            }
+
+            var passwordFile = Path.Combine(_root, "new-password");
+            File.WriteAllText(passwordFile, "a long password for bob\n");
+            async Task<string> Ok(params string[] arguments)
+            {
+                var (code, output, error) = await RunAsync(string.Empty, ["--http", $"http://127.0.0.1:{web}", "--api-key-file", keyFile, .. arguments]);
+                Assert.True(code == 0, string.Join(' ', arguments) + ": " + error);
+                return output;
+            }
+
+            await Ok("user", "set", "bob", "--password-file", passwordFile, "--role", "Reader");
+            Assert.Contains("bob\tReader\tmust change password", await Ok("user", "list"));
+            await Ok("secret", "set", "registry", "a \"quoted\" value");
+            Assert.Contains("registry", await Ok("secret", "list"));
+            await Ok("secret", "remove", "registry");
+            Assert.DoesNotContain("registry", await Ok("secret", "list"));
+            await Ok("user", "remove", "bob");
+            Assert.DoesNotContain("bob", await Ok("user", "list"));
+            var refused = await RunAsync(string.Empty, "--http", $"http://127.0.0.1:{web}", "--api-key-file", keyFile, "user", "remove", "admin");
+            Assert.Equal(1, refused.Code);
+            Assert.Contains("cannot be removed", refused.Error);
+        }
+        finally
+        {
+            if (!server.HasExited) server.Kill(entireProcessTree: true);
+            server.WaitForExit();
+        }
+    }
+
+    private static int FreePort()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    [Fact]
     public async Task Against_the_dotnet_server()
     {
         if (!File.Exists(Target("macbeth.exe"))) return;

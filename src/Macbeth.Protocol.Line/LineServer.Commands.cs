@@ -28,6 +28,9 @@ public sealed partial class LineServer
 
         public Transaction? Transaction;
 
+        /// <summary>Set by <c>LOGIN</c>: the ACL applies.</summary>
+        public string? User;
+
         public void Limit(double perSecond, int burst) => (_perSecond, _burst, _tokens, _at) = (perSecond, burst, burst, Stopwatch.GetTimestamp());
 
         public void Unlimit() => _perSecond = 0;
@@ -70,12 +73,13 @@ public sealed partial class LineServer
         string.Create(CultureInfo.InvariantCulture, $"{r.Offset} {r.Envelope.TimestampMs} {r.Envelope.Topic} {Convert.ToBase64String(r.Envelope.Payload.Span)}");
 
     /// <summary>The log without what was published to an exchange or put into a queue: that belongs to the queues.</summary>
-    private List<Storage.Log.LogRecord> ReadShown(long from, int max)
+    private List<Storage.Log.LogRecord> ReadShown(long from, int max, string? user = null)
     {
         var shown = new List<Storage.Log.LogRecord>();
         while (shown.Count < max && _broker.Log.Read(from, 1000) is { Count: > 0 } batch)
         {
-            shown.AddRange(batch.Where(r => !ExchangeRegistry.IsReserved(r.Envelope.Topic)).Take(max - shown.Count));
+            shown.AddRange(batch.Where(r => !ExchangeRegistry.IsReserved(r.Envelope.Topic)
+                && (user is null || Granted(user, Core.Security.AclAction.Subscribe, r.Envelope.Topic))).Take(max - shown.Count));
             from = batch[^1].Offset + 1;
         }
 
@@ -96,6 +100,12 @@ public sealed partial class LineServer
         var command = words[0].ToUpperInvariant();
         try
         {
+            if (session.User is { } user && !Permitted(user, command, words))
+            {
+                await writer.WriteLineAsync("ERR not allowed").ConfigureAwait(false);
+                return;
+            }
+
             if (command == "BULK")
             {
                 await BulkAsync(words, lines, writer).ConfigureAwait(false);
@@ -285,7 +295,7 @@ public sealed partial class LineServer
                     max = 2;
                 }
 
-                reply.AddRange(ReadShown(from, (int)Math.Min(Number(w, max) ?? 100, 10_000)).Select(Record));
+                reply.AddRange(ReadShown(from, (int)Math.Min(Number(w, max) ?? 100, 10_000), session.User).Select(Record));
                 reply.Add("END");
                 break;
             }

@@ -43,6 +43,7 @@ public static class MacbethOrchestraEndpoints
         api.AddEndpointFilter(MacbethAuthFilter.AuthorizeAsync);
 
         api.MapMacbethSecrets();
+        api.MapMacbethUsers();
         api.MapMacbethPlatform();
         api.MapMacbethServices();
         api.MapMacbethPartitions();
@@ -310,6 +311,7 @@ public static class MacbethOrchestraEndpoints
             sb.Append("macbeth_queue_ready{queue=\"").Append(name).Append("\"} ").Append(stats.Ready).Append('\n');
             sb.Append("macbeth_queue_inflight{queue=\"").Append(name).Append("\"} ").Append(stats.InFlight).Append('\n');
             sb.Append("macbeth_queue_delayed{queue=\"").Append(name).Append("\"} ").Append(stats.Delayed).Append('\n');
+            sb.Append("macbeth_queue_dead{queue=\"").Append(name).Append("\"} ").Append(broker.DeadLetterCount(name)).Append('\n');
             sb.Append("macbeth_queue_watermark{queue=\"").Append(name).Append("\"} ").Append(stats.Watermark).Append('\n');
         }
 
@@ -319,6 +321,17 @@ public static class MacbethOrchestraEndpoints
             foreach (var group in stream.ListGroups())
             {
                 sb.Append("macbeth_group_lag{group=\"").Append(group).Append("\",stream=\"").Append(name).Append("\"} ").Append(stream.Lag(group)).Append('\n');
+            }
+        }
+
+        sb.Append("# TYPE macbeth_log_bytes gauge\nmacbeth_log_bytes ").Append(broker.Log.TotalBytes).Append('\n');
+        foreach (var name in broker.ListPartitionedTopics())
+        {
+            if (broker.GetPartitionedTopic(name) is not { } topic) continue;
+            sb.Append("macbeth_partitioned_bytes{topic=\"").Append(name).Append("\"} ").Append(topic.TotalBytes).Append('\n');
+            foreach (var group in topic.ListGroups())
+            {
+                sb.Append("macbeth_partition_lag{topic=\"").Append(name).Append("\",group=\"").Append(group).Append("\"} ").Append(topic.Lag(group)).Append('\n');
             }
         }
 

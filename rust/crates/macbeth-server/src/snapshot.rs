@@ -386,7 +386,24 @@ pub fn cut_back(data: &str, meta: Meta, lines: &[String]) -> io::Result<()> {
 pub type ReadAhead = (String, VecDeque<Record>);
 
 fn record_fields(e: &Envelope) -> String {
-    format!("{} {} {} {}", e.timestamp_ms, b64_encode(e.topic.as_bytes()), key_field(e.key.as_deref()), b64_encode(&e.payload))
+    let mut line = format!("{} {} {} {}", e.timestamp_ms, b64_encode(e.topic.as_bytes()), key_field(e.key.as_deref()), b64_encode(&e.payload));
+    // MQTT 5.
+    if !e.properties.is_empty() {
+        line.push(' ');
+        line.push_str(&b64_encode(&e.properties));
+    }
+    line
+}
+
+/// The envelope of a record line, with the properties when the line has them.
+fn record_envelope(ts: &str, topic: &str, key: &str, payload: &str, more: &[&str]) -> Option<Envelope> {
+    let mut envelope = decode_envelope(ts, topic, key, payload)?;
+    envelope.properties = match more {
+        [] => Vec::new(),
+        [properties] => crate::b64_decode(properties)?,
+        _ => return None,
+    };
+    Some(envelope)
 }
 
 /// What a follower says it has: `I=<index>;M=<messages>;<topic>/<partition>=<records>;...;K=<state lines>`.
@@ -512,8 +529,8 @@ impl Install {
                     let offset = number(offset)?;
                     state.with_log(name, |log| log.pad_to(offset))?;
                 }
-                ["M", offset, ts, topic, key, payload] => {
-                    let envelope = decode_envelope(ts, topic, key, payload).ok_or_else(bad)?;
+                ["M", offset, ts, topic, key, payload, ref more @ ..] => {
+                    let envelope = record_envelope(ts, topic, key, payload, more).ok_or_else(bad)?;
                     let offset: i64 = number(offset)?;
                     let mut log = state.log.lock().unwrap();
                     if offset == log.next_offset() {
@@ -528,8 +545,8 @@ impl Install {
                 ["P", name, partitions] => {
                     state.create_or_grow(name, number(partitions)?)?;
                 }
-                ["N", name, partition, offset, ts, envelope_topic, key, payload] => {
-                    let envelope = decode_envelope(ts, envelope_topic, key, payload).ok_or_else(bad)?;
+                ["N", name, partition, offset, ts, envelope_topic, key, payload, ref more @ ..] => {
+                    let envelope = record_envelope(ts, envelope_topic, key, payload, more).ok_or_else(bad)?;
                     let (partition, offset): (u32, i64) = (number(partition)?, number(offset)?);
                     let topic = topic(state, name)?;
                     let mut topic = topic.lock().unwrap();

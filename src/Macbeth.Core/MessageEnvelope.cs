@@ -19,8 +19,8 @@ public sealed record MessageEnvelope(
 
     /// <summary>
     /// What travels with an MQTT 5 message (content type, response topic, correlation data, user properties, expiry),
-    /// encoded by the MQTT facade; empty for everything else. Kept with retained messages, sessions and in a cluster,
-    /// not in the log.
+    /// encoded by the MQTT facade; empty for everything else. Kept with retained messages, sessions, in a cluster and in
+    /// the message logs.
     /// </summary>
     public ReadOnlyMemory<byte> Properties { get; init; }
 }

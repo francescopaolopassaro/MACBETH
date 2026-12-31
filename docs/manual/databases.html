@@ -31,7 +31,13 @@ macbeth-server ... --master-key-file master.key \
 <li>After the database closes its connections both servers open new ones. In .NET an operation that failed on a dead connection is tried once more; in the rare case where the change had already been made, a rate limit counts that call twice.</li>
 <li>The Rust server uses one connection for the state of tenants, one operation at a time. Its speed has not been measured.</li>
 </ul>
+<h2>Changing the master key</h2>
+<p>Stop every server that uses the database, then run either one with the current key available as usual (<code>MACBETH_MASTER_KEY</code> or <code>master.key</code>) and the file that holds the new key; the file is made if it does not exist.</p>
+<pre><code>Macbeth.Server --rotate-master-key new.key
+macbeth-server --rotate-master-key new.key            # with the setup file
+macbeth-server --rotate-master-key new.key --secrets-redis host:port --master-key-file old.key</code></pre>
+<p>Every stored value and the connection string in the setup file are encrypted again; <code>master.key</code> is replaced, or, when the key comes from the environment or from a file you named, you are told to change it there. Everything is read before anything is written, so a wrong key changes nothing, and after an interruption the command can be run again with the same new key. A setup file of another machine or directory keeps the old connection string: run the command there too.</p>
 <h2>Tested</h2>
-<p>Against PostgreSQL 17 on one machine: both wizards, sharing between the servers, a rate limit under concurrent calls on both, expiry, reconnection, and TLS from the Rust server. These tests run when <code>MACBETH_TEST_POSTGRES</code> holds a connection string of a user that may create databases; without it they return without checking anything. Redis has been tried only with a stand-in written for the tests.</p>
+<p>Against PostgreSQL 17 on one machine: both wizards, sharing between the servers, a rate limit under concurrent calls on both, expiry, reconnection, and TLS from the Rust server. Changing the master key has been tried with the Redis stand-in only. These tests run when <code>MACBETH_TEST_POSTGRES</code> holds a connection string of a user that may create databases; without it they return without checking anything. Redis has been tried only with a stand-in written for the tests.</p>
 </main></body>
 </html>

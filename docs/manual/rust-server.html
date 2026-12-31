@@ -49,6 +49,7 @@ var stats = await client.QueueStatsAsync("orders");   // Ready, Delayed, Leased,
 <h2>5. Running it in production</h2>
 <ul>
 <li><b>Authentication of the line protocol</b>: <code>--token-file &lt;file&gt;</code> or the <code>MACBETH_TOKEN</code> environment variable (16 characters or more). The first line of a connection must be <code>AUTH &lt;token&gt;</code>. In .NET: <code>ConnectAsync(host, port, new RustConnectionOptions(token, UseTls: true))</code>; in Rust: <code>Client::connect_with_token</code>.</li>
+<li><b>Users</b> held to the access list: <code>--line-users &lt;file&gt;</code> (<a href="line-protocol.html#users">users and permissions</a>).</li>
 <li><b>TLS</b>: <code>--tls-cert</code> and <code>--tls-key</code> for the line protocol, <code>--client-ca</code> to require client certificates; <code>--mqtt-tls-*</code> for MQTT. In Rust: the <code>tls</code> feature of <code>macbeth-client</code>, with <code>Client::connect_tls(address, server_name, tls_config(ca, client_certificate)?, token)</code>.</li>
 <li><b>Network guard</b>: with <code>--bind</code> set to a non-loopback address the server does not start unless the line protocol has a token (or client CA) and MQTT has users (or client CA). <code>--allow-anonymous</code> overrides.</li>
 <li><b>Durability</b>: the log is flushed to disk before a publish is acknowledged (bulk: at each progress line and at the end). <code>--no-fsync</code> is faster and loses the last records on power loss.</li>

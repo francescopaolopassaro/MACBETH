@@ -168,18 +168,18 @@ public sealed class AccountTests : IDisposable
         static async Task<HttpStatusCode> Try(HttpClient http, string password) =>
             (await http.PostAsJsonAsync("/api/v1/auth/login", new { username = "admin", password })).StatusCode;
 
-        await OnAsync("net", 19870, async http =>
+        await OnAsync("net", 20870, async http =>
         {
             for (var i = 0; i < 5; i++) Assert.Equal(HttpStatusCode.Unauthorized, await Try(http, "wrong"));
             return HttpStatusCode.OK;
         });
 
         // Restarted, and another server on the same database: both still refuse, even the right password.
-        Assert.Equal(HttpStatusCode.TooManyRequests, await OnAsync("net", 19870, http => Try(http, "admin")));
-        Assert.Equal(HttpStatusCode.TooManyRequests, await OnAsync("rust", 19880, http => Try(http, "admin")));
+        Assert.Equal(HttpStatusCode.TooManyRequests, await OnAsync("net", 20870, http => Try(http, "admin")));
+        Assert.Equal(HttpStatusCode.TooManyRequests, await OnAsync("rust", 20880, http => Try(http, "admin")));
 
         // The counters are not secrets of the user: the list does not show them.
-        await OnAsync("net", 19870, async http =>
+        await OnAsync("net", 20870, async http =>
         {
             http.DefaultRequestHeaders.Add("X-Api-Key", Key);
             Assert.DoesNotContain("lockout", await http.GetStringAsync("/api/v1/secrets"));
@@ -211,14 +211,14 @@ public sealed class AccountTests : IDisposable
             }
         }
 
-        if ((await OnAsync("rust", 19890, "wrong", "wrong", "wrong", "wrong", "wrong")).Length == 0) return;
-        Assert.Equal([HttpStatusCode.TooManyRequests], await OnAsync("rust", 19890, "admin"));
-        Assert.Equal([HttpStatusCode.TooManyRequests], await OnAsync("net", 19895, "admin"));
+        if ((await OnAsync("rust", 20890, "wrong", "wrong", "wrong", "wrong", "wrong")).Length == 0) return;
+        Assert.Equal([HttpStatusCode.TooManyRequests], await OnAsync("rust", 20890, "admin"));
+        Assert.Equal([HttpStatusCode.TooManyRequests], await OnAsync("net", 20895, "admin"));
     }
 
     [Theory]
-    [InlineData("net", "rust", 19900)]
-    [InlineData("rust", "net", 19910)]
+    [InlineData("net", "rust", 20900)]
+    [InlineData("rust", "net", 20910)]
     public async Task A_session_kept_in_the_database_survives_a_restart_and_ends_everywhere(string first, string second, int port)
     {
         using var redis = new FakeRedis();
@@ -263,8 +263,8 @@ public sealed class AccountTests : IDisposable
     }
 
     [Theory]
-    [InlineData("net", 19920)]
-    [InlineData("rust", 19930)]
+    [InlineData("net", 20920)]
+    [InlineData("rust", 20930)]
     public async Task The_master_key_can_be_changed(string rotating, int port)
     {
         using var redis = new FakeRedis();
@@ -311,6 +311,70 @@ public sealed class AccountTests : IDisposable
         // With the new key both servers read the accounts; the .NET one also its connection string in the setup file.
         await OnAsync("net", port, newKey, rotating != "net", async http => await LoginAsync(http, "kept in the database"));
         await OnAsync("rust", port + 5, newKey, false, async http => await LoginAsync(http, "kept in the database"));
+    }
+
+    [Theory]
+    [InlineData("net", 20940)]
+    [InlineData("rust", 20950)]
+    public async Task An_administrator_adds_changes_and_removes_users(string kind, int port)
+    {
+        using var server = Start(kind, port);
+        if (server is null) return;
+        try
+        {
+            using var admin = await ReadyAsync(port);
+            admin.DefaultRequestHeaders.Add("X-Api-Key", Key);
+            async Task<HttpStatusCode> Put(HttpClient http, string name, string password, string role) =>
+                (await http.PutAsJsonAsync($"/api/v1/users/{name}", new { password, role })).StatusCode;
+
+            Assert.Equal(HttpStatusCode.BadRequest, await Put(admin, "bob", "too short", "Reader"));
+            Assert.Equal(HttpStatusCode.BadRequest, await Put(admin, "bob", "bob first password", "Boss"));
+            Assert.Equal(HttpStatusCode.NoContent, await Put(admin, "bob", "bob first password", "Reader"));
+            Assert.Contains("{\"name\":\"bob\",\"role\":\"Reader\",\"mustChangePassword\":true}", await admin.GetStringAsync("/api/v1/users"));
+
+            using var bob = await ReadyAsync(port);
+            async Task<HttpStatusCode> Login(string name, string password)
+            {
+                var response = await bob.PostAsJsonAsync("/api/v1/auth/login", new { username = name, password });
+                if (response.IsSuccessStatusCode)
+                    bob.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("token").GetString());
+                return response.StatusCode;
+            }
+
+            Assert.Equal(HttpStatusCode.Unauthorized, await Login("no such name!", "whatever it is"));
+            Assert.Equal(HttpStatusCode.OK, await Login("bob", "bob first password"));
+            Assert.Equal((HttpStatusCode)423, (await bob.GetAsync("/api/v1/secrets")).StatusCode);
+            Assert.Equal(HttpStatusCode.NoContent, (await bob.PostAsJsonAsync("/api/v1/auth/password", new { currentPassword = "bob first password", newPassword = "bob second password" })).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await bob.GetAsync("/api/v1/secrets")).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await bob.PutAsJsonAsync("/api/v1/secrets/s", new { value = "v" })).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, (await bob.GetAsync("/api/v1/users")).StatusCode);
+            Assert.Equal(HttpStatusCode.Forbidden, await Put(bob, "eve", "eve has a password", "Admin"));
+
+            // A new role holds for the session already open; a new password must be changed again.
+            Assert.Equal(HttpStatusCode.NoContent, await Put(admin, "bob", "bob third password", "Admin"));
+            Assert.Equal((HttpStatusCode)423, (await bob.GetAsync("/api/v1/secrets")).StatusCode);
+            Assert.Equal(HttpStatusCode.NoContent, (await bob.PostAsJsonAsync("/api/v1/auth/password", new { currentPassword = "bob third password", newPassword = "bob fourth password" })).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await bob.PutAsJsonAsync("/api/v1/secrets/s", new { value = "v" })).StatusCode);
+
+            // The role alone: the password stays, and need not be changed again.
+            Assert.Equal(HttpStatusCode.NoContent, (await admin.PutAsJsonAsync("/api/v1/users/bob", new { role = "Reader" })).StatusCode);
+            Assert.Contains("{\"name\":\"bob\",\"role\":\"Reader\",\"mustChangePassword\":false}", await admin.GetStringAsync("/api/v1/users"));
+            Assert.Equal(HttpStatusCode.OK, await Login("bob", "bob fourth password"));
+            Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("/api/v1/users/nobody", new { role = "Reader" })).StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, (await admin.PutAsJsonAsync("/api/v1/users/admin", new { role = "Reader" })).StatusCode);
+
+            // Removed: the session ends and the password no longer works. The first account stays.
+            Assert.Equal(HttpStatusCode.NoContent, (await admin.DeleteAsync("/api/v1/users/bob")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await admin.DeleteAsync("/api/v1/users/bob")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, (await bob.GetAsync("/api/v1/secrets")).StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, await Login("bob", "bob fourth password"));
+            Assert.Equal(HttpStatusCode.BadRequest, (await admin.DeleteAsync("/api/v1/users/admin")).StatusCode);
+        }
+        finally
+        {
+            if (!server.HasExited) server.Kill(entireProcessTree: true);
+            server.WaitForExit();
+        }
     }
 
     [Theory]

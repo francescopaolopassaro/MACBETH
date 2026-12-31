@@ -34,7 +34,7 @@ Use for events that must stay in order per entity (key = customer, device, order
 
 - Wait up to 30 s instead of polling in a loop: `DequeueAsync`, `PollAsync`, `?waitSeconds=`, `QDEQ q max waitMs`, `PPOLL t g m gen max waitMs`.
 - Partitions can be added (`AddPartitions`, `PGROW`, HTTP `PUT .../partitions`), never removed; keys may move. Rebalancing is sticky; every change still needs the new generation.
-- Prometheus metrics: .NET `GET /api/v1/metrics` (API key), Rust `--metrics-port` (bearer token). Queue depth, group lag, leader; no latencies or rates.
+- Prometheus metrics: .NET `GET /api/v1/metrics` (API key), Rust `--metrics-port` (bearer token). Queue depth and dead letters, group lag, partition lag (`macbeth_partition_lag{topic,group}`), log bytes on disk, leader. Rates: `rate()` over the counters. No latencies.
 
 ## Aspire
 
@@ -98,7 +98,7 @@ await mb.PublishAsync("shop/orders/created", new { id = 42 });
 
 ## MQTT 5 (.NET and Rust, from 0.2.1)
 
-Choose it when a message needs metadata (content type, response topic and correlation data for request/reply, user properties such as trace ids), an expiry, a session that ends after a set time, a delayed will, "no local", or a client that limits messages in flight. Works across both servers, restarts and clusters. Both servers also have shared subscriptions (`$share/group/filter`: one member gets each message), subscription identifiers, topic aliases both ways and SCRAM-SHA-256 enhanced authentication (verifier: `macbeth-server --hash-password --scram` or `PasswordHasher.HashScram`); these are not in the 0.2.1 packages yet. Do not rely on it for: properties when reading a stream or a queue (not kept in the log), or one shared group across several cluster nodes (connect the group to one node). `Macbeth.Sdk` and `MqttClient` speak 3.1.1: use a library such as MQTTnet for MQTT 5. Details: `docs/manual/mqtt5.html`.
+Choose it when a message needs metadata (content type, response topic and correlation data for request/reply, user properties such as trace ids), an expiry, a session that ends after a set time, a delayed will, "no local", or a client that limits messages in flight. Works across both servers, restarts and clusters. Both servers also have shared subscriptions (`$share/group/filter`: one member gets each message), subscription identifiers, topic aliases both ways and SCRAM-SHA-256 enhanced authentication (verifier: `macbeth-server --hash-password --scram` or `PasswordHasher.HashScram`); these are not in the 0.2.1 packages yet. Do not rely on it for: seeing the properties over the line protocol, HTTP or AMQP (they are in the log, but those replies give topic, payload and key only), or one shared group across several cluster nodes (connect the group to one node). `Macbeth.Sdk` and `MqttClient` speak 3.1.1: use a library such as MQTTnet for MQTT 5. Details: `docs/manual/mqtt5.html`.
 
 ## Distributed locks (.NET and Rust, from 0.2.1)
 
@@ -115,6 +115,8 @@ Compaction is by topic and key; on .NET it never removes a message a queue has n
 ## Call the HTTP API
 
 The `/api/v1` endpoints are the same on both servers: messaging, streams, retained messages, ACL, services, tenant state (`/api/v1/state/...`), login, secrets, platform. On Rust: `--http-port 8080 --api-key-file admin.key` (sent as `X-Api-Key`); the database for accounts, secrets and tenant state is the customer's choice, PostgreSQL or Redis, on both servers: `--setup` (either server; the file is read by both), or `--secrets-postgres-file f --state-postgres-file f` / `--secrets-redis host:port --state-redis host:port` with `--master-key-file key` (32 bytes base64); .NET also takes `ConnectionStrings:postgres|redis` for tenant state. Without a database all of it is in memory and lost on restart. With the same master key the two servers can share one database (PostgreSQL tested for real, Redis with a stand-in). ACL changes over HTTP are kept and replicated (send them to the leader). The login lockout (5 wrong passwords per user and address) is kept in that database, so it holds across restarts and nodes. Do not rely on: TLS to Redis from Rust (none). See `docs/manual/databases.html`. Details: `docs/manual/http.html`.
+
+HTTPS is off by default. Turn it on with your certificate, or let the server make a self-signed one: .NET `Macbeth__Https__Auto=true --urls https://…` (file `<data>/tls/http.pem`), Rust `--http-tls-auto [--http-tls-name host]` (file `<data>.tls/http.pem`); clients must trust that file (`macbeth … --tls-ca`). For browsers of other people use a certificate from a real authority.
 
 To log in (both servers):
 
@@ -188,9 +190,13 @@ Line protocol and .NET `MacbethRustClient`:
 
 Queues are durable (journal per queue). `DEDUP` and `PRESENCE` are in memory and reset on restart.
 
+## Change the master key (.NET and Rust)
+
+Stop the servers on the database, then `Macbeth.Server --rotate-master-key new.key` or `macbeth-server --rotate-master-key new.key` (same switches as the server for the database). There is no rotation with the servers running. See `docs/manual/databases.html`.
+
 ## Administration pages (.NET and Rust)
 
-`/admin.html` on the HTTP port (Rust: `--http-port`): sign-in, dashboard (queues, rates, lag, CPU, memory) and configuration of queues, exchanges, streams, partitioned topics, access rules, secrets. Point people there for looking and manual changes; automate with the HTTP API, not the pages. `GET /api/v1/metrics/history` holds at most one hour of one node, in memory: use Prometheus (`/api/v1/metrics`) for monitoring and alerts. `MACBETH_ADMIN_PASSWORD` sets the first password of `admin` (needed to sign in from another machine). Charts have a refresh button. CPU and memory of the Rust server on macOS are implemented but have not been run on a Mac.
+`/admin.html` on the HTTP port (Rust: `--http-port`): sign-in, dashboard (queues, rates, lag, CPU, memory) and configuration of queues, exchanges, streams, partitioned topics, access rules, secrets, and (.NET pages only for now) users: add, temporary password, role, removal. Point people there for looking and manual changes; automate with the HTTP API, not the pages. `GET /api/v1/metrics/history` holds at most one hour of one node, in memory: use Prometheus (`/api/v1/metrics`) for monitoring and alerts. `MACBETH_ADMIN_PASSWORD` sets the first password of `admin` (needed to sign in from another machine). Charts have a refresh button. CPU and memory of the Rust server on macOS are implemented but have not been run on a Mac.
 
 ## RabbitMQ clients (AMQP 0-9-1)
 
@@ -198,7 +204,7 @@ Both servers: `--amqp-port 5672 --amqp-users users.txt` (Rust), `Macbeth__Amqp__
 
 ## From a terminal
 
-`macbeth` (`cargo build --release -p macbeth-cli` in `rust/`) works with both servers over the line protocol: `macbeth ping|publish|read|tail|queue ...|exchange ...|topic ...|group ...|cluster ...|raw ...`; `--server`, `--token-file` or `MACBETH_TOKEN`, `--tls-ca`. Use it in scripts and for operations; it does not manage users or secrets. Details: `docs/manual/cli.html`.
+`macbeth` (`cargo build --release -p macbeth-cli` in `rust/`) works with both servers over the line protocol: `macbeth ping|publish|read|tail|queue ...|exchange ...|topic ...|group ...|cluster ...|raw ...`; `--server`, `--token-file` or `MACBETH_TOKEN`, `--tls-ca`. Use it in scripts and for operations; `user` and `secret` use the HTTP API (`--http url --api-key-file f`). Users: `PUT/DELETE /api/v1/users/{name}` (Admin or Reader, administrators only). Details: `docs/manual/cli.html`.
 
 ## Build and test
 
@@ -211,7 +217,7 @@ cd rust && cargo build -p macbeth-server && cargo test --workspace
 ## Known limits (say so when you rely on them)
 
 - The line protocol differs in one way: queue offsets are main-log offsets on .NET and the queue's own on Rust.
-- The line protocol token gives full access: there are no per-topic permissions on port 1884 (MQTT has ACLs).
+- On port 1884 the token is administrator. Give applications a user instead (`LOGIN name password`; `Macbeth:Line:Users` / `--line-users`): it may do only what an ACL rule grants (queues are `$queue/name`, exchanges `$exchange/name`, locks `$lock/tenant/name`) and cannot manage the server. See `docs/manual/line-protocol.html#users`.
 - A cluster has one leader and one log by default: failover, not write scaling. No compaction in a cluster.
 - Write scaling for partitioned topics only: start every node with partition groups (`--cluster-partition-groups N`, `Macbeth__Cluster__PartitionGroups=N`; same N everywhere, fixed at creation). Each partition then has its own leader (`CLUSTER PARTITIONS <topic>`, `GET /cluster/partitions/{topic}`); publish there, or without key to any node. Transactions then cannot include partitioned messages; consumer polls still go to the cluster leader. The speed-up has not been measured: do not quote one.
 - Only the publish figures above have been measured (no consume, no load over time).

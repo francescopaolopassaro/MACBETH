@@ -31,7 +31,7 @@ To listen on a network address use `--bind` together with authentication: `--tok
 - Distributed locks over HTTP and `LOCK`/`UNLOCK`, replicated in a cluster without a database; compaction on a schedule (`--compaction-interval-seconds`).
 - MQTT with QoS 0/1/2, retained messages, last will, persistent sessions, users, ACL and TLS.
 - AMQP 0-9-1 (`--amqp-port`) for RabbitMQ clients.
-- HTTP API (`--http-port`), with accounts and secrets in PostgreSQL or Redis.
+- HTTP API (`--http-port`), with accounts and secrets in PostgreSQL or Redis; HTTPS with your certificate (`--http-tls-cert`) or a self-signed one the server makes (`--http-tls-auto`).
 - Replicated cluster with automatic failover (`--cluster-id`), Prometheus metrics, retention.
 
 ## Limits

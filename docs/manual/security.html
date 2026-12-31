@@ -25,8 +25,7 @@
 </ul>
 <h2>Not yet in place</h2>
 <ul>
-<li>HTTPS set up by default in front of the HTTP API (the Rust server has <code>--http-tls-cert</code>; the .NET server uses the standard ASP.NET Core HTTPS settings).</li>
-<li>Key rotation for the master key.</li>
+<li>HTTPS is not on by default: turn it on with your own certificate or let the server make one (<a href="http.html#https">HTTPS</a>).</li>
 </ul>
 <p class="note">The default <code>admin</code> / <code>admin</code> account is a known credential. It is accepted only from the server's own machine; change it before exposing the server. Behind a reverse proxy on the same machine every request looks local, so change it first.</p>
 <h2>AMQP</h2>

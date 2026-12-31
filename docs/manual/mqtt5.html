@@ -41,7 +41,7 @@ await client.PublishAsync(new MqttApplicationMessageBuilder()
 </ul>
 <h2>Limits</h2>
 <ul>
-<li>Properties are kept with retained messages, sessions and cluster entries, not in the message log: reading a stream or a queue gives topic, payload and key only.</li>
+<li>Properties are kept with retained messages, sessions, cluster entries and in the message log. The replies of the line protocol, the HTTP API and AMQP do not show them: reading a stream or a queue there gives topic, payload and key only.</li>
 <li>In a cluster a shared subscription is shared among the members connected to the same node: connect a group to one node, or every node delivers to one member of its own.</li>
 <li>All nodes of a cluster need the same version.</li>
 </ul>

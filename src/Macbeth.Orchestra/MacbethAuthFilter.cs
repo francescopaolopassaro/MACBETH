@@ -26,12 +26,22 @@ public static class MacbethAuthFilter
                 }
 
                 var users = services.GetService<Macbeth.Orchestra.Auth.LocalUserService>();
-                if (users is not null && await users.MustChangePasswordAsync(session.User, context.HttpContext.RequestAborted))
-                {
-                    return Results.Problem(detail: "The default password must be changed before using the API.", statusCode: 423);
-                }
-
                 role = session.Role;
+                if (users is not null)
+                {
+                    // As the account is now: removed, its sessions are over; its role is the one it has today.
+                    if (await users.FindAsync(session.User, context.HttpContext.RequestAborted) is not { } account)
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    if (account.MustChangePassword)
+                    {
+                        return Results.Problem(detail: "The default password must be changed before using the API.", statusCode: 423);
+                    }
+
+                    role = account.Role;
+                }
             }
 
             var readOnly = HttpMethods.IsGet(context.HttpContext.Request.Method) || HttpMethods.IsHead(context.HttpContext.Request.Method);

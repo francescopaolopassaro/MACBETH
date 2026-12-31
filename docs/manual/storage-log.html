@@ -10,6 +10,7 @@
 <tr><td><code>{offset:D20}.log</code></td><td>Records of one segment, in order.</td></tr>
 <tr><td><code>{offset:D20}.idx</code></td><td>Persistent index of the segment: sparse offset index and sparse time index. Written when the segment is sealed and when the log is closed.</td></tr>
 </table>
+<p>A record holds offset, time, key, topic and payload, and the MQTT 5 properties of the message when it has some. A log that holds such a record cannot be read by version 0.2.1 or older: do not go back once MQTT 5 messages with properties were written.</p>
 <h2>Opening a log</h2>
 <p>For each segment, the index file is used only if it matches the segment file exactly (same length, valid header). Otherwise the segment is scanned again: records are checked, a torn tail is cut off, and the index is rebuilt. A missing or corrupt index therefore never loses data; it only costs a scan.</p>
 <h2>Time lookup</h2>

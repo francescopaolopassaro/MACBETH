@@ -34,6 +34,22 @@ pub fn render(state: &State) -> io::Result<String> {
         }
         let _ = writeln!(out, "macbeth_group_lag{{group=\"{group}\"}} {}", (end - groups.committed(&group)?).max(0));
     }
+    drop(groups);
+    let bytes = state.log.lock().unwrap().total_bytes()?;
+    let _ = writeln!(out, "# TYPE macbeth_log_bytes gauge\nmacbeth_log_bytes {bytes}");
+    let mut topics: Vec<String> = match std::fs::read_dir(&state.partitioned_dir) {
+        Ok(entries) => entries.filter_map(|e| Some(e.ok()?.file_name().to_str()?.strip_prefix("t-")?.to_string())).collect(),
+        Err(_) => Vec::new(), // none made yet
+    };
+    topics.sort();
+    for name in topics {
+        let Some(topic) = state.partitioned(&name)? else { continue };
+        let topic = topic.lock().unwrap();
+        let _ = writeln!(out, "macbeth_partitioned_bytes{{topic=\"{name}\"}} {}", topic.total_bytes()?);
+        for group in topic.group_names() {
+            let _ = writeln!(out, "macbeth_partition_lag{{topic=\"{name}\",group=\"{group}\"}} {}", topic.lag(&group));
+        }
+    }
     if let Some(cluster) = state.cluster.get() {
         let _ = writeln!(out, "# TYPE macbeth_cluster_leader gauge\nmacbeth_cluster_leader {}", u8::from(cluster.is_leader()));
     }

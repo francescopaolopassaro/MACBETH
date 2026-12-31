@@ -665,21 +665,70 @@ fn cluster(state: &State, request: &Request, rest: &[&str]) -> Result<Reply, Rep
 
 /// Refuses who has neither a key nor a session, and writes by who may only read.
 fn allowed(keys: &Keys, request: &Request) -> Result<(), Reply> {
+    if !administrator(keys, request)? && request.method != "GET" {
+        return Err(error(403, "this key may only read"));
+    }
+    Ok(())
+}
+
+/// Whether the key or the session of the request is that of an administrator; refuses who has neither.
+fn administrator(keys: &Keys, request: &Request) -> Result<bool, Reply> {
     let is = |key: &Option<String>| key.as_ref().zip(request.key.as_ref()).is_some_and(|(k, sent)| equal_ct(k.as_bytes(), sent.as_bytes()));
     // Without keys (only when started with --allow-anonymous) everybody is an admin.
     let by_setup = keys.setup_admin.as_ref().zip(request.key.as_ref()).is_some_and(|(hash, sent)| equal_ct(hash.as_bytes(), crate::setup::hash_key(sent).as_bytes()));
     let mut admin = by_setup || is(&keys.admin) || (keys.admin.is_none() && keys.setup_admin.is_none());
     if !admin && !is(&keys.reader) {
         let session = request.bearer.as_deref().and_then(|t| keys.accounts.session(t)).ok_or_else(|| error(401, "an API key or a session is needed"))?;
-        if keys.accounts.must_change(&session.user).map_err(refused)? {
+        // As the account is now: removed, its sessions are over; its role is the one it has today.
+        let Some((is_admin, must_change)) = keys.accounts.account(&session.user).map_err(refused)? else { return Err(error(401, "an API key or a session is needed")) };
+        if must_change {
             return Err(error(423, "The default password must be changed before using the API."));
         }
-        admin = session.admin;
+        admin = is_admin;
     }
-    if !admin && request.method != "GET" {
-        return Err(error(403, "this key may only read"));
+    Ok(admin)
+}
+
+/// Accounts. Every call, reading included, is for administrators.
+fn users(keys: &Keys, request: &Request, rest: &[&str]) -> Result<Reply, Reply> {
+    if !administrator(keys, request)? {
+        return Err(error(403, "accounts are for administrators"));
     }
-    Ok(())
+    let accounts = &keys.accounts;
+    match (request.method.as_str(), rest) {
+        ("GET", []) => {
+            let users: Vec<String> = accounts
+                .accounts()
+                .map_err(refused)?
+                .iter()
+                .map(|(name, role, must_change)| format!("{{\"name\":{},\"role\":{},\"mustChangePassword\":{must_change}}}", quote(name), quote(role)))
+                .collect();
+            Ok(ok(format!("{{\"users\":[{}]}}", users.join(","))))
+        }
+        ("PUT", &[name]) => {
+            let json = body(request)?;
+            let text = |field: &str| json.get(field).and_then(Json::text).unwrap_or("");
+            let changed = match json.get("password") {
+                None => accounts.set_role(name, text("role")),
+                Some(_) => accounts.set_account(name, text("password"), text("role")),
+            };
+            match changed.map_err(refused)? {
+                None => Ok(status(204, String::new())),
+                Some(why) => Err(error(400, &why)),
+            }
+        }
+        ("DELETE", &[name]) => {
+            if name == crate::accounts::DEFAULT_USER {
+                return Err(error(400, "'admin' cannot be removed."));
+            }
+            if accounts.delete_account(name).map_err(refused)? {
+                Ok(status(204, String::new()))
+            } else {
+                Err(error(404, "not found"))
+            }
+        }
+        _ => Err(error(404, "not found")),
+    }
 }
 
 /// Login, change of password and logout: no API key, the session is the credential.
@@ -784,6 +833,7 @@ fn route(state: &State, keys: &Keys, request: &Request) -> Result<Reply, Reply> 
         ["api", "v1", "queues", rest @ ..] => queues(state, request, rest),
         ["api", "v1", "exchanges", rest @ ..] => exchanges(state, request, rest),
         ["api", "v1", "partitioned", rest @ ..] => partitioned(state, request, rest),
+        ["api", "v1", "users", rest @ ..] => users(keys, request, rest),
         ["api", "v1", "secrets", rest @ ..] => secrets(&keys.accounts, request, rest),
         ["api", "v1", "platform", rest @ ..] => crate::platform::route(request, &keys.accounts, rest),
         ["api", "v1", rest @ ..] => crate::http_admin::route(state, request, rest),

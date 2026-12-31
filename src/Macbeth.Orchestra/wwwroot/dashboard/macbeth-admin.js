@@ -59,6 +59,36 @@
   const button = (text, run, kind) => el("button", { type: "button", class: kind || null, onclick: guard(run) }, text);
   const grid = (...children) => el("div", { class: "grid" }, ...children);
 
+  // Asks a second time in the page itself, with no dialog of the browser. The first click changes nothing else:
+  // clearing the message at the top would move the button away from the pointer.
+  function confirmButton(text, question, run) {
+    let asked = null;
+    const node = el("button", { type: "button", class: "danger" }, text);
+    const act = guard(run);
+    const reset = () => { clearTimeout(asked); asked = null; node.textContent = text; };
+    node.addEventListener("click", () => {
+      if (!asked) {
+        node.textContent = question;
+        asked = setTimeout(reset, 6000);
+        return;
+      }
+      reset();
+      act();
+    });
+    return node;
+  }
+
+  // 20 characters out of 56 that cannot be mistaken for one another: about 116 bits.
+  function randomPassword() {
+    const alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let text = "";
+    while (text.length < 20) {
+      const [byte] = crypto.getRandomValues(new Uint8Array(1));
+      if (byte < 256 - (256 % alphabet.length)) text += alphabet[byte % alphabet.length];
+    }
+    return text;
+  }
+
   function table(headers, rows) {
     return el("div", { class: "table-scroll" }, el("table", null,
       el("thead", null, el("tr", null, headers.map((h) => el("th", null, h)))),
@@ -377,8 +407,62 @@
       },
     },
 
+    users: {
+      title: "Users", group: "Security", icon: "M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm8 0a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM9 13c-3 0-7 1.5-7 4.5V21h14v-3.5C16 14.5 12 13 9 13zm8 0c-.4 0-.9 0-1.4.1 1.5 1 2.4 2.4 2.4 4.4V21h4v-3.5c0-2.7-3-4.5-5-4.5z",
+      async build() {
+        let users;
+        try { ({ users } = await api("GET", "/users")); } catch (error) {
+          if (error.message !== "HTTP 403") throw error;
+          return [[grid(panel("Users", "w12", null, el("span", { class: "sub" }, "Accounts are for administrators.")))]];
+        }
+        const me = sessionStorage.getItem("macbeth.user");
+        const rows = users.map((u) => {
+          const role = el("select", { "aria-label": "Role of " + u.name, disabled: u.name === "admin" },
+            ["Admin", "Reader"].map((r) => el("option", { value: r, selected: r === u.role }, r)));
+          role.addEventListener("change", guard(async () => {
+            try {
+              await api("PUT", `/users/${enc(u.name)}`, { role: role.value });
+            } catch (error) {
+              role.value = u.role;
+              throw error;
+            }
+            await done(`${u.name} is now ${role.value}.`);
+          }));
+          return [
+            el("span", null, u.name, u.name === me ? el("span", { class: "pill you" }, "you") : null),
+            role,
+            el("span", { class: "pill " + (u.mustChangePassword ? "wait" : "ok") }, u.mustChangePassword ? "must change" : "set"),
+            el("span", null,
+              button("Reset password", () => { name.value = u.name; newRole.value = u.role; password.value = ""; password.focus(); }, "secondary"),
+              u.name === "admin" ? null : confirmButton("Remove", `Remove ${u.name}?`, async () => {
+                await api("DELETE", `/users/${enc(u.name)}`);
+                await done(`${u.name} removed. Their sessions ended.`);
+              })),
+          ];
+        });
+
+        const name = el("input", { required: true, maxlength: 64, pattern: "[A-Za-z0-9._\\-]+", autocomplete: "off" });
+        const password = el("input", { type: "text", required: true, minlength: 12, autocomplete: "off", spellcheck: "false" });
+        const newRole = el("select", null, ["Reader", "Admin"].map((r) => el("option", { value: r }, r)));
+        const save = el("form", { class: "row" },
+          el("label", null, "Name", name),
+          el("label", null, "Temporary password (12+ characters)", password),
+          button("Generate", () => { password.value = randomPassword(); }, "secondary"),
+          el("label", null, "Role", newRole),
+          el("button", { type: "submit" }, "Save user"));
+        save.addEventListener("submit", guard(async () => {
+          await api("PUT", `/users/${enc(name.value)}`, { password: password.value, role: newRole.value });
+          await done(`${name.value} saved. They choose a new password at the next login.`);
+        }));
+
+        return [[grid(
+          panel("Users", "w12", "accounts of these pages and of the HTTP API", table(["Name", "Role", "Password", ""], rows)),
+          panel("Add a user, or give one a new password", "w12", "the password is shown here only: pass it on yourself", save))]];
+      },
+    },
+
     secrets: {
-      title: "Accounts and secrets", group: "Security", icon: "M17 8h-1V6a4 4 0 0 0-8 0v2H7a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2zm-7-2a2 2 0 0 1 4 0v2h-4z",
+      title: "Secrets", group: "Security", icon: "M17 8h-1V6a4 4 0 0 0-8 0v2H7a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V10a2 2 0 0 0-2-2zm-7-2a2 2 0 0 1 4 0v2h-4z",
       async build() {
         const names = (await api("GET", "/secrets")).names;
         return [[grid(

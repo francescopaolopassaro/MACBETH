@@ -44,6 +44,27 @@ public sealed class PartitionLogTests : IDisposable
     }
 
     [Fact]
+    public void Mqtt_properties_are_kept_and_the_vector_is_that_of_the_rust_log()
+    {
+        using (var log = new PartitionLog(_root))
+        {
+            for (var i = 0; i < 7; i++) log.Append(new MessageEnvelope("x", Array.Empty<byte>(), 1));
+            log.Append(new MessageEnvelope("a/b", "hi"u8.ToArray(), 1, "k") { Properties = new byte[] { 1, 2, 3 } });
+        }
+
+        using var reopened = new PartitionLog(_root);
+        var record = Assert.Single(reopened.Read(7, 10));
+        Assert.Equal(new byte[] { 1, 2, 3 }, record.Envelope.Properties.ToArray());
+        Assert.Equal(("a/b", "k"), (record.Envelope.Topic, record.Envelope.Key));
+        Assert.Equal("hi"u8.ToArray(), record.Envelope.Payload.ToArray());
+        var file = Directory.GetFiles(_root, "*.log").Single();
+        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var bytes = new byte[stream.Length];
+        stream.ReadExactly(bytes);
+        Assert.EndsWith("27000000e6b8a64207000000000000000100000000000000feffffff03000000010203010000006b0300612f626869", Convert.ToHexStringLower(bytes));
+    }
+
+    [Fact]
     public void Records_survive_reopen()
     {
         using (var log = new PartitionLog(_root))

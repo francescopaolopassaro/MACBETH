@@ -72,6 +72,18 @@ public sealed class TopicAcl
         }
     }
 
+    /// <summary>
+    /// Whether a rule allows this concrete name: the first rule of the user for the action whose filter matches it
+    /// decides, and with none the answer is no, whatever <see cref="DefaultAllow"/> says.
+    /// </summary>
+    public bool IsGranted(string user, AclAction action, string name)
+    {
+        lock (_gate)
+        {
+            return _rules.FirstOrDefault(r => r.User == user && r.Action == action && TopicMatcher.Matches(r.TopicFilter, name)) is { Allow: true };
+        }
+    }
+
     public bool IsAllowed(string? user, AclAction action, string topicOrFilter)
     {
         lock (_gate)

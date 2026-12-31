@@ -10,6 +10,9 @@ use std::time::Duration;
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
+mod http;
+pub use http::{http_request, json_quote, json_strings};
+
 pub fn b64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
@@ -235,6 +238,18 @@ impl Client {
         let reply = self.send(&format!("AUTH {token}"))?;
         if reply != "OK" {
             return Err(ClientError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "the server refused the token")));
+        }
+        Ok(())
+    }
+
+    /// Logs in as a user of the line protocol (`--line-users`): what the user may do is what the ACL allows. It is
+    /// the first thing to send on a connection, in place of the token.
+    pub fn login(&mut self, user: &str, password: &str) -> Result<()> {
+        if user.contains(char::is_whitespace) || password.contains(['\r', '\n']) {
+            return Err(ClientError::Server("a user name is one word and a password one line".to_string()));
+        }
+        if self.send(&format!("LOGIN {user} {password}"))? != "OK" {
+            return Err(ClientError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "the server refused the user or the password")));
         }
         Ok(())
     }

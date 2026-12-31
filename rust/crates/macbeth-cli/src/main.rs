@@ -11,6 +11,7 @@ const USAGE: &str = "usage: macbeth [options] <command>
 options
   --server <host:port>   default 127.0.0.1:1884, or MACBETH_SERVER
   --token-file <file>    token of the server; or MACBETH_TOKEN
+  --user <name> --password-file <file>   log in as a user (or MACBETH_PASSWORD), held to the ACL
   --tls-ca <file>        connect with TLS and trust this authority
   --tls-cert <file> --tls-key <file>   client certificate
   --server-name <name>   name checked against the server certificate (default: the host)
@@ -21,6 +22,7 @@ commands
   read [from] [max]                             read the log
   tail [from]                                   follow the log until stopped
   queue create <queue> [--deliveries <n>] [--lease <ms>] [--dead-letter-topic <topic>] [--ttl <ms>] [--max <n>]
+  queue set <queue> [the options of create] [--overflow <drop|reject>]
   queue publish <queue> <topic> <text> [--priority <0-9>]
   queue get <queue> [max] [--wait <ms>] [--ack]
   queue ack <queue> <token>
@@ -39,6 +41,10 @@ commands
   group list
   group lag <group>
   group commit <group> <next offset>
+  user list | user set <name> --password-file <file> [--role <Admin|Reader>] | user remove <name>
+  secret list | secret set <name> <value> | secret remove <name>
+                    (user and secret use the HTTP API: --http <url> --api-key-file <file>, or MACBETH_HTTP and
+                    MACBETH_API_KEY; --tls-ca for https)
   cluster [status | members | add <node> <host:port> | remove <node> | partitions <topic>]
   raw <line of the protocol...>
 
@@ -114,6 +120,12 @@ fn shown(base64: &str) -> String {
     }
 }
 
+/// A value given as it is, from standard input (`-`) or from a file (`@path`).
+fn text_of(value: &str) -> Result<String, Failure> {
+    let encoded = payload(value)?;
+    String::from_utf8(b64_decode(&encoded).unwrap_or_default()).map_err(|_| Failure("a secret is text".to_string()))
+}
+
 /// Prints `offset topic payload` for each record line and returns the offset after the last one.
 fn print_records(lines: &[String], out: &mut impl Write) -> Result<Option<u64>, Failure> {
     let mut next = None;
@@ -134,11 +146,28 @@ fn connect(args: &mut Vec<String>) -> Result<Client, Failure> {
     };
     let (ca, cert, key) = (option(args, "--tls-ca")?, option(args, "--tls-cert")?, option(args, "--tls-key")?);
     let name = option(args, "--server-name")?;
+    let login = match option(args, "--user")? {
+        Some(user) => {
+            let password = match option(args, "--password-file")? {
+                Some(path) => std::fs::read_to_string(path)?.trim_end_matches(['\r', '\n']).to_string(),
+                None => std::env::var("MACBETH_PASSWORD").map_err(|_| Failure("--user needs --password-file or MACBETH_PASSWORD".to_string()))?,
+            };
+            Some((user, password))
+        }
+        None => None,
+    };
+    let token = token.filter(|_| login.is_none());
+    let log_in = |mut client: Client| -> Result<Client, Failure> {
+        if let Some((user, password)) = &login {
+            client.login(user, password)?;
+        }
+        Ok(client)
+    };
     let Some(ca) = ca else {
         if cert.is_some() || key.is_some() || name.is_some() {
             return Err(Failure("--tls-cert, --tls-key and --server-name need --tls-ca".to_string()));
         }
-        return Ok(match token {
+        return log_in(match token {
             Some(token) => Client::connect_with_token(&server, &token)?,
             None => Client::connect(&server)?,
         });
@@ -150,7 +179,69 @@ fn connect(args: &mut Vec<String>) -> Result<Client, Failure> {
     };
     let config = tls_config(&std::fs::read(ca)?, client.as_ref().map(|(c, k)| (c.as_slice(), k.as_slice())))?;
     let host = server.rsplit_once(':').map_or(server.as_str(), |(host, _)| host).trim_matches(['[', ']']);
-    Ok(Client::connect_tls(&server, name.as_deref().unwrap_or(host), config, token.as_deref())?)
+    log_in(Client::connect_tls(&server, name.as_deref().unwrap_or(host), config, token.as_deref())?)
+}
+
+/// `user` and `secret`: the HTTP API. `None` when the words are of another command (a queue named "user", say).
+fn manage(args: &mut Vec<String>, url: Option<String>) -> Result<Option<String>, Failure> {
+    let Some(url) = url else { return Ok(None) };
+    let key = match option(args, "--api-key-file")? {
+        Some(path) => std::fs::read_to_string(path)?.trim().to_string(),
+        None => std::env::var("MACBETH_API_KEY").map_err(|_| Failure("--http needs --api-key-file or MACBETH_API_KEY".to_string()))?.trim().to_string(),
+    };
+    let ca = option(args, "--tls-ca")?.map(std::fs::read).transpose()?;
+    let password_file = option(args, "--password-file")?;
+    let role = option(args, "--role")?.unwrap_or_else(|| "Reader".to_string());
+    let call = |method: &str, path: &str, body: Option<String>| -> Result<String, Failure> {
+        let (status, text) = macbeth_client::http_request(&url, &key, method, path, body.as_deref(), ca.as_deref())?;
+        if status >= 300 {
+            let why = macbeth_client::json_strings(&text, "error").into_iter().next().unwrap_or(text);
+            return Err(Failure(format!("the server refused ({status}): {why}")));
+        }
+        Ok(text)
+    };
+    // Names go in the address as they are, so only what names may hold is let through.
+    let named = |name: &str| -> Result<(), Failure> {
+        if name.chars().all(|c| c.is_alphanumeric() || "._-".contains(c)) { Ok(()) } else { Err(Failure("a name is letters, digits, '.', '_' or '-'".to_string())) }
+    };
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = match words[..] {
+        ["user", "list"] => {
+            let text = call("GET", "/api/v1/users", None)?;
+            let (names, roles) = (macbeth_client::json_strings(&text, "name"), macbeth_client::json_strings(&text, "role"));
+            let change: Vec<bool> = text.split("\"mustChangePassword\":").skip(1).map(|rest| rest.starts_with("true")).collect();
+            names.iter().zip(&roles).zip(&change).map(|((name, role), change)| format!("{name}\t{role}{}", if *change { "\tmust change password" } else { "" })).collect::<Vec<_>>().join("\n")
+        }
+        ["user", "set", name] => {
+            named(name)?;
+            let path = password_file.ok_or_else(|| Failure("user set needs --password-file".to_string()))?;
+            let password = std::fs::read_to_string(path)?.trim_end_matches(['\r', '\n']).to_string();
+            call("PUT", &format!("/api/v1/users/{name}"), Some(format!("{{\"password\":{},\"role\":{}}}", macbeth_client::json_quote(&password), macbeth_client::json_quote(&role))))?;
+            "OK".to_string()
+        }
+        ["user", "remove", name] => {
+            named(name)?;
+            call("DELETE", &format!("/api/v1/users/{name}"), None)?;
+            "OK".to_string()
+        }
+        ["secret", "list"] => {
+            let text = call("GET", "/api/v1/secrets", None)?;
+            let inside = text.split_once('[').and_then(|(_, rest)| rest.rsplit_once(']')).map_or("", |(inside, _)| inside);
+            inside.split(',').filter(|n| !n.is_empty()).map(|n| n.trim().trim_matches('"')).collect::<Vec<_>>().join("\n")
+        }
+        ["secret", "set", name, value] => {
+            named(name)?;
+            call("PUT", &format!("/api/v1/secrets/{name}"), Some(format!("{{\"value\":{}}}", macbeth_client::json_quote(&text_of(value)?))))?;
+            "OK".to_string()
+        }
+        ["secret", "remove", name] => {
+            named(name)?;
+            call("DELETE", &format!("/api/v1/secrets/{name}"), None)?;
+            "OK".to_string()
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(out))
 }
 
 fn run(mut args: Vec<String>) -> Result<(), Failure> {
@@ -160,6 +251,13 @@ fn run(mut args: Vec<String>) -> Result<(), Failure> {
     }
     // `raw` takes what follows as it is, so options are read only before it.
     let raw = args.iter().position(|a| a == "raw").map(|at| args.split_off(at));
+    let http = option(&mut args, "--http")?.or_else(|| std::env::var("MACBETH_HTTP").ok());
+    if raw.is_none() && args.iter().any(|a| a == "user" || a == "secret") {
+        if let Some(out) = manage(&mut args, http)? {
+            println!("{out}");
+            return Ok(());
+        }
+    }
     let mut client = connect(&mut args)?;
     let out = &mut std::io::stdout().lock();
     if let Some(raw) = raw {
@@ -174,6 +272,7 @@ fn run(mut args: Vec<String>) -> Result<(), Failure> {
     let dead_letter = option(&mut args, "--dead-letter-topic")?;
     let ttl = option(&mut args, "--ttl")?;
     let max_length = option(&mut args, "--max")?;
+    let overflow = option(&mut args, "--overflow")?;
     let priority = option(&mut args, "--priority")?;
     let wait = option(&mut args, "--wait")?;
     let key = option(&mut args, "--key")?;
@@ -202,9 +301,10 @@ fn run(mut args: Vec<String>) -> Result<(), Failure> {
                 out.flush()?;
             }
         }
-        ["queue", "create", queue] => {
+        ["queue", verb @ ("create" | "set"), queue] => {
             let mut line = format!(
-                "QCREATE {} {} {}",
+                "{} {} {} {}",
+                if verb == "set" { "QSET" } else { "QCREATE" },
                 word(queue)?,
                 deliveries.as_deref().map_or(Ok(5), number)?,
                 lease.as_deref().map_or(Ok(30_000), number)?
@@ -217,6 +317,9 @@ fn run(mut args: Vec<String>) -> Result<(), Failure> {
             }
             if let Some(max) = max_length.as_deref() {
                 line.push_str(&format!(" max={}", number(max)?));
+            }
+            if let Some(overflow) = overflow.as_deref() {
+                line.push_str(&format!(" overflow={}", word(overflow)?));
             }
             line
         }
